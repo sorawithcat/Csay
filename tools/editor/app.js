@@ -120,6 +120,7 @@ var deferredEditorInstance = '';
 var applyingEditorUpdate = false;
 var resumeEditorUpdate = document.getElementById('resumeEditorUpdate');
 var editorPage = null;
+var checkingEditorPage = null;
 var editorSessionTimer = 0;
 
 function editorUpdateBlocked() {
@@ -171,20 +172,31 @@ resumeEditorUpdate.addEventListener('click', function () { applyEditorUpdate(tru
 
 function checkEditorSession() {
   var page = editorPage;
+  if (!page || checkingEditorPage === page) return;
+  checkingEditorPage = page;
+  var watched = collectEditorDiskFiles();
   fetch('/api/editor-session', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ page: page })
+    body: JSON.stringify({ page: page, files: watched.map(function (item) {
+      return { file: item.file, diskStamp: item.diskStamp };
+    }) })
   }).then(function (response) {
     return response.json();
   }).then(function (info) {
-    if (page !== editorPage || !info.instance || info.instance === editorInstance.content) return;
+    if (page !== editorPage || !info.instance) return;
+    if (info.instance === editorInstance.content) {
+      checkEditorDiskChanges(watched, info.changes);
+      return;
+    }
     if (pendingEditorInstance !== info.instance && debugSession) {
       setStatus('编辑器已更新，调试结束后会继续更新页面。');
     }
     pendingEditorInstance = info.instance;
-    return applyEditorUpdate(false);
+    void applyEditorUpdate(false);
   }).catch(function () {
     // 服务切换期间，等下一次轮询恢复连接。
+  }).finally(function () {
+    if (checkingEditorPage === page) checkingEditorPage = null;
   });
 }
 
@@ -198,6 +210,10 @@ function startEditorSession() {
 if (editorInstance) {
   startEditorSession();
   window.addEventListener('pageshow', startEditorSession);
+  window.addEventListener('focus', checkEditorSession);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) checkEditorSession();
+  });
   window.addEventListener('pagehide', function () {
     if (!editorPage) return;
     clearInterval(editorSessionTimer);

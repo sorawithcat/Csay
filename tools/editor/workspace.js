@@ -183,6 +183,7 @@ function renderTabs() {
   tabsEl.scrollTo(mainScroll[0], mainScroll[1]);
   panelTabsEl.scrollTo(panelScroll[0], panelScroll[1]);
   updateWelcome();
+  renderDiskChanges();
 }
 function activate(idx, focus) {
   if (idx < 0 || idx >= TABS.length) return;
@@ -230,6 +231,7 @@ function addTab(data, placement) {
   var t = {
     path: data.file, name: data.name, doc: new CodeMirror.Doc(tabDisplayText(data), data.preview ? 'text/plain' : 'csay'),
     savedContent: data.content, unityProject: data.unityProject, dirty: false,
+    diskStamp: data.diskStamp, imageStamp: data.diskStamp,
     preview: data.preview, truncated: data.truncated, textFormat: data.textFormat,
     readOnly: tabFileReadOnly(data),
     dock: placement && placement.dock === 'panel' ? 'panel' : 'main',
@@ -396,25 +398,45 @@ function openPath(path, line, col, placement) {
     .catch(function (e) { setStatus('打开失败：' + e, 'err'); return false; });
 }
 
+async function readEditorFile(path) {
+  var response = await fetch('/api/load?file=' + encodeURIComponent(path));
+  var data = await response.json();
+  if (!response.ok || data.error) {
+    var error = new Error(data.error || '无法读取文件。');
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+async function reloadEditorTab(t, allowDirty) {
+  if (t.pendingSave || (t.dirty && !allowDirty)) return false;
+  var path = t.path;
+  var original = t.doc.getValue();
+  var saved = t.savedContent;
+  var d = await readEditorFile(path);
+  if (!TABS.includes(t) || t.path !== path || t.pendingSave || t.doc.getValue() !== original || t.savedContent !== saved) return false;
+  if (t.dirty) clearEditorDraft(t);
+  t.dirty = false;
+  t.savedContent = d.content;
+  t.diskStamp = t.imageStamp = d.diskStamp;
+  t.diskChange = null;
+  t.preview = d.preview;
+  t.truncated = d.truncated;
+  t.textFormat = d.textFormat;
+  t.readOnly = tabFileReadOnly(d);
+  var text = tabDisplayText(d);
+  if (text.replace(/\r\n?/g, '\n') !== original) replaceTabText(t, text);
+  refreshTabFileView(t);
+  renderTabs();
+  if (timelineTab === t) refreshSavedTimeline(t);
+  if (current() === t) { updateTitle(); selectProblemTab(t); scheduleCheck(t); }
+  return true;
+}
+
 function reloadTabFile(path) {
   var t = TABS.find(function (tab) { return tab.path === path; });
-  if (!t || t.dirty) return;
-  fetch('/api/load?file=' + encodeURIComponent(path))
-    .then(function (r) { return r.json(); })
-    .then(function (d) {
-      if (typeof d.content !== 'string' || t.dirty || t.path !== path || !TABS.includes(t)) return;
-      t.savedContent = d.content;
-      t.preview = d.preview;
-      t.truncated = d.truncated;
-      t.textFormat = d.textFormat;
-      t.readOnly = tabFileReadOnly(d);
-      var text = tabDisplayText(d);
-      if (text.replace(/\r\n?/g, '\n') !== t.doc.getValue()) replaceTabText(t, text);
-      refreshTabFileView(t);
-      if (timelineTab === t) renderTimelinePanel();
-      if (current() === t) { updateTitle(); selectProblemTab(t); scheduleCheck(t); }
-    })
-    .catch(function () {});
+  if (t) return reloadEditorTab(t, false).catch(function () { return false; });
 }
 
 function replaceTabText(t, text) {
@@ -464,6 +486,10 @@ function saveTab(t, options) {
         .then(function (r) { return r.json(); })
         .then(function (d) {
           if (!d.ok) { setStatus(d.error || '保存失败', 'err'); return false; }
+          if (t.path === path && typeof d.diskStamp === 'string') {
+            t.diskStamp = d.diskStamp;
+            if (t.diskChange) { t.diskChange = null; renderDiskChanges(); }
+          }
           t.savedContent = typeof d.content === 'string' ? d.content : formatted;
           if (d.textFormat) t.textFormat = d.textFormat;
           var savedText = t.savedContent.replace(/\r\n?/g, '\n');

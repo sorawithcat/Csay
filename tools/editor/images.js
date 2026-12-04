@@ -152,9 +152,10 @@ function showImageView(editor, t) {
   wrapper.classList.toggle('image-source-hidden', !!imageTab);
   wrapper.parentElement.classList.toggle('image-file', !!imageTab);
   view.root.hidden = !imageTab;
-  if (view.tab === imageTab && view.path === imageTab?.path) return;
+  if (view.tab === imageTab && view.path === imageTab?.path && view.stamp === imageTab?.imageStamp) return;
   view.tab = imageTab;
   view.path = imageTab?.path;
+  view.stamp = imageTab?.imageStamp;
   if (!imageTab) {
     view.image.removeAttribute('src');
     return;
@@ -163,5 +164,5 @@ function showImageView(editor, t) {
   setEditorImageState(view, '正在加载图片…');
   view.stage.scrollTo(0, 0);
   view.image.alt = imageTab.name;
-  view.image.src = '/api/image?file=' + encodeURIComponent(imageTab.path);
+  view.image.src = '/api/image?' + new URLSearchParams({ file: imageTab.path, v: view.stamp || '' });
 }

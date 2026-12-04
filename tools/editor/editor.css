@@ -20,6 +20,12 @@
   header button.primary:hover { background: #1177bb; }
   .tab-strip { --tab-row-height: 32px; --tab-toggle-width: 32px; position: relative; display: flex; flex: none; min-width: 0; background: #252526; }
   #mainTabStrip { border-bottom: 1px solid #333; }
+  #diskChanges:not([hidden]) { flex: none; max-height: 24vh; overflow: auto; background: #30291c; color: #f2dba4; }
+  .disk-change { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 14px; border-bottom: 1px solid #59482a; font-size: 13px; }
+  .disk-change span { min-width: 0; overflow-wrap: anywhere; }
+  .disk-change button { flex: none; padding: 3px 8px; color: inherit; background: #3f3523; border: 1px solid #796438; cursor: pointer; }
+  .disk-change button:hover { background: #50422b; }
+  .disk-change button:disabled { opacity: .6; cursor: default; }
   .tab-list { display: flex; flex: 1; min-width: 0; min-height: var(--tab-row-height); overflow-x: auto; overflow-y: hidden; }
   .tab-list > .tab, .tab-list > .panel-tab { height: var(--tab-row-height); max-width: 100%; }
   body[data-tab-overflow="wrap"] .tab-list, .tab-strip.expanded .tab-list { flex-wrap: wrap; align-content: flex-start; overflow-x: hidden; overflow-y: auto; }

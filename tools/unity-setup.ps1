@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([Parameter(Position = 0)][string]$ProjectPath, [switch]$UpdateImporter, [string]$RestoreBackup)
+param([Parameter(Position = 0)][string]$ProjectPath, [switch]$UpdateImporter, [string]$RestoreBackup, [switch]$SkipBackup)
 
 $ErrorActionPreference = 'Stop'
 $CsayRoot = Split-Path -Parent $PSScriptRoot
@@ -31,7 +31,7 @@ if ($RestoreBackup) {
         throw '请选择该工程 UserSettings 内的 Csay 导入器备份。'
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-    $previous = if (Test-Path -LiteralPath $target -PathType Leaf) { Backup-Importer }
+    $previous = if (-not $SkipBackup -and (Test-Path -LiteralPath $target -PathType Leaf)) { Backup-Importer }
     try {
         [IO.File]::WriteAllText((Join-Path $settings 'CsayGenerate.pending'), '')
         [IO.File]::Copy($selectedBackup.FullName, $target, $true)
@@ -76,7 +76,7 @@ New-Item -ItemType Directory -Path $settings -Force | Out-Null
 if ($projectInfo.Action -ne 'Current') {
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
     $upgrading = $projectInfo.Action -eq 'Update'
-    if ($upgrading) { $null = Backup-Importer }
+    if ($upgrading -and -not $SkipBackup) { $null = Backup-Importer }
     [IO.File]::WriteAllText((Join-Path $settings 'CsayGenerate.pending'), '')
     [IO.File]::Copy($projectInfo.Importer, $target, $upgrading)
 }

@@ -300,7 +300,7 @@ function renameNode(node) {
           var nextExt = /\.[^.]+$/.exec(t.name)?.[0].toLowerCase();
           if (t.floatPanel) t.floatPanel.querySelector('.float-title').textContent = t.path;
           if (t.dirty) recordEditorDraft(t);
-          if (oldExt !== nextExt && !t.dirty) reloadTabFile(t.path);
+          if ((oldExt !== nextExt || t.readOnly) && !t.dirty) reloadTabFile(t.path);
           else refreshTabFileView(t);
           scheduleCheck(t);
         }

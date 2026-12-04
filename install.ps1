@@ -6,12 +6,19 @@ param(
     [switch]$NoShortcut,
     [switch]$BackupExisting,
     [switch]$KeepIntegration,
-    [string]$RestoreBackup
+    [string]$RestoreBackup,
+    [switch]$SkipBackup,
+    [string]$BackupDirectory,
+    [string]$PreviousPrefix,
+    [switch]$MigrateInstall,
+    [switch]$MigrateBackups,
+    [switch]$ConfigureBackups
 )
 
 $ErrorActionPreference = 'Stop'
 $Source = [IO.Path]::GetFullPath($PSScriptRoot)
 $Prefix = [IO.Path]::GetFullPath($Prefix)
+. (Join-Path $Source 'tools\csay-backups.ps1')
 $NodeVersion = 'v24.19.0'
 $NodeUrl = "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip"
 
@@ -31,14 +38,41 @@ function Get-NodeVersion([string]$Exe) {
 $directories = @('src', 'tools', 'docs', 'editors', 'selfhost', 'examples', 'tests')
 $files = @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat', '接入Unity.bat')
 $programItems = $directories + $files + @('bin')
-$backups = Join-Path $Prefix 'backups'
+$existing = Test-Path -LiteralPath (Join-Path $Prefix 'bin\csay.cmd') -PathType Leaf
+$oldPrefix = if ($PreviousPrefix) { [IO.Path]::GetFullPath($PreviousPrefix) }
+$switching = $oldPrefix -and ($oldPrefix.TrimEnd('\') -ine $Prefix.TrimEnd('\'))
+if ($MigrateInstall -and (-not $switching -or $existing -or
+        -not (Test-Path -LiteralPath (Join-Path $oldPrefix 'bin\csay.cmd') -PathType Leaf))) {
+    throw '请选择已有的 Csay 安装作为迁移来源，并选择新的空目录作为目标。'
+}
+$previousBackupOwner = if ($existing -or -not $switching) { $Prefix } else { $oldPrefix }
+$previousBackups = Get-CsayProgramBackupDirectory $previousBackupOwner
+$backups = if ($BackupDirectory) { [IO.Path]::GetFullPath($BackupDirectory) } else { Get-CsayProgramBackupDirectory $Prefix }
 
-function Backup-ProgramFiles {
+function Assert-ProgramBackupDirectory {
+    $directoryPath = $backups.TrimEnd('\')
+    $prefixPath = $Prefix.TrimEnd('\')
+    if ($prefixPath -ieq $directoryPath -or $prefixPath.StartsWith($directoryPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw '备份目录必须与安装目录分开，可使用安装目录下的 backups。'
+    }
+    foreach ($item in ($programItems + @('node'))) {
+        $managed = Join-Path $Prefix $item
+        if ($managed -ieq $directoryPath -or $directoryPath.StartsWith($managed + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "备份目录与程序文件重叠：$backups"
+        }
+    }
+    $directory = Get-Item -LiteralPath $backups -Force -ErrorAction SilentlyContinue
+    if ($directory -and (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "请选择可写的普通文件夹作为备份目录：$backups"
+    }
+}
+
+function Backup-ProgramFiles([string]$From = $Prefix) {
     $backup = Join-Path $backups (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
     New-Item -ItemType Directory -Path $backup | Out-Null
     Write-Step "正在备份现有程序：$backup"
     foreach ($name in $programItems) {
-        $previous = Join-Path $Prefix $name
+        $previous = Join-Path $From $name
         if (Test-Path -LiteralPath $previous) { Copy-Item -LiteralPath $previous -Destination $backup -Recurse }
     }
     Write-Step "备份已完成：$backup"
@@ -65,24 +99,42 @@ function Undo-ProgramChange([string]$Backup, $Failure) {
 }
 
 Write-Step "安装目录：$Prefix"
+Assert-ProgramBackupDirectory
+
+if ($ConfigureBackups) {
+    if (-not $existing) { throw '请先安装 Csay，再单独应用备份目录。' }
+    if ($MigrateBackups) { Copy-CsayProgramBackups $Prefix $previousBackups $backups }
+    New-Item -ItemType Directory -Path $backups -Force | Out-Null
+    Set-CsayProgramBackupDirectory $Prefix $backups
+    Write-Step "备份目录：$backups"
+    return
+}
 
 if ($RestoreBackup) {
-    $selectedBackup = (Get-Item -LiteralPath $RestoreBackup).FullName
-    if ((Split-Path -Parent $selectedBackup) -ine $backups -or
-        -not (Test-Path -LiteralPath (Join-Path $selectedBackup 'bin\csay.cmd') -PathType Leaf)) {
-        throw '请选择这个 Csay 安装目录的 backups 中的一份完整备份。'
+    if (-not $existing -and (Test-Path -LiteralPath $Prefix) -and
+        (-not (Test-Path -LiteralPath $Prefix -PathType Container) -or
+            (Get-ChildItem -LiteralPath $Prefix -Force | Select-Object -First 1))) {
+        throw '请选择已有的 Csay 安装或空目录作为恢复目标。'
     }
-    $current = Backup-ProgramFiles
+    $selectedBackup = (Get-Item -LiteralPath $RestoreBackup -Force).FullName
+    if ((Split-Path -Parent $selectedBackup).TrimEnd('\') -ine $backups.TrimEnd('\') -or
+        -not (Test-Path -LiteralPath (Join-Path $selectedBackup 'bin\csay.cmd') -PathType Leaf)) {
+        throw '请选择当前备份目录中的一份完整程序备份。'
+    }
+    Assert-CsayBackupTree $selectedBackup
+    New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
+    $current = if ($existing -and -not $SkipBackup) { Backup-ProgramFiles }
     try {
         Restore-ProgramFiles $selectedBackup
     } catch {
-        Undo-ProgramChange $current $_
+        if ($current) { Undo-ProgramChange $current $_ }
+        throw
     }
     Write-Step "已恢复程序文件：$selectedBackup"
     return
 }
 
-$required = @('src\cli.ts', 'tools\tcc\tcc.exe', 'tools\editor-workspace.mjs', 'tools\csay-setup-ui.ps1', 'tools\unity-project.ps1', 'tools\windows-path-dialog.ps1', 'selfhost\编译器.csay', 'editors\Unity\CsayImporter.cs')
+$required = @('src\cli.ts', 'tools\tcc\tcc.exe', 'tools\editor-workspace.mjs', 'tools\csay-setup-ui.ps1', 'tools\csay-backups.ps1', 'tools\unity-project.ps1', 'tools\windows-path-dialog.ps1', 'selfhost\编译器.csay', 'editors\Unity\CsayImporter.cs')
 foreach ($rel in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $Source $rel))) {
         throw "安装包不完整：缺少 $rel"
@@ -90,17 +142,38 @@ foreach ($rel in $required) {
 }
 
 # 复制编译器、文档与工具。node_modules 不需要，项目没有运行时依赖。
-$existing = Test-Path -LiteralPath (Join-Path $Prefix 'bin\csay.cmd') -PathType Leaf
 if ($KeepIntegration -and $existing) {
     $NoPath = $true
     $NoAssociation = $true
     $NoShortcut = $true
+} elseif ($KeepIntegration -and $MigrateInstall) {
+    $oldBin = Join-Path $oldPrefix 'bin'
+    $oldPathEntries = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | ForEach-Object {
+        [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\')
+    }
+    $NoPath = $NoPath -or ($oldPathEntries -notcontains $oldBin)
+    $association = Get-Item -LiteralPath 'HKCU:\Software\Classes\Csay.Source\shell\open\command' -ErrorAction SilentlyContinue
+    $oldLauncher = Join-Path $oldBin 'csay.cmd'
+    $extension = Get-Item -LiteralPath 'HKCU:\Software\Classes\.csay' -ErrorAction SilentlyContinue
+    $NoAssociation = $NoAssociation -or -not $extension -or $extension.GetValue('') -ne 'Csay.Source' -or
+        -not $association -or $association.GetValue('') -ine "`"$oldLauncher`" `"%1`""
+    $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Csay 编辑器.lnk'
+    if (-not $NoShortcut -and (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) {
+        $shell = New-Object -ComObject WScript.Shell
+        $NoShortcut = $shell.CreateShortcut($shortcutPath).TargetPath -ine (Join-Path $oldBin 'csay-editor.cmd')
+    } else {
+        $NoShortcut = $true
+    }
 }
 if (-not $existing -and (Test-Path -LiteralPath $Prefix -PathType Container) -and
     (Get-ChildItem -LiteralPath $Prefix -Force | Select-Object -First 1)) {
     throw '所选目录不是已有 Csay 安装，并且含有其他文件。请选择空目录或原 Csay 安装目录。'
 }
 if ($Source.TrimEnd('\') -eq $Prefix.TrimEnd('\')) { throw '请把 Csay 安装到解压目录之外。' }
+if ($MigrateInstall -and (($Prefix.TrimEnd('\') + '\').StartsWith($oldPrefix.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
+    ($oldPrefix.TrimEnd('\') + '\').StartsWith($Prefix.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))) {
+    throw '请选择与原安装目录互不包含的新目录。'
+}
 foreach ($item in $directories) {
     $from = (Join-Path $Source $item) + '\'
     $to = (Join-Path $Prefix $item) + '\'
@@ -108,6 +181,14 @@ foreach ($item in $directories) {
         ($Source + '\').StartsWith($to, [StringComparison]::OrdinalIgnoreCase)) {
         throw "安装目录与源文件目录重叠：$Prefix"
     }
+}
+# 旧版启动器可能依赖便携 Node，迁移后恢复旧版本也能继续使用它。
+if ($MigrateInstall -and (Test-Path -LiteralPath (Join-Path $oldPrefix 'node\node.exe') -PathType Leaf)) {
+    New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
+    $oldNode = Join-Path $oldPrefix 'node'
+    $newNode = Join-Path $Prefix 'node'
+    Assert-CsayBackupTree $oldNode
+    Copy-Item -LiteralPath $oldNode -Destination $newNode -Recurse
 }
 # 选择 Node：优先使用能运行 TypeScript 的系统 Node，否则下载官方便携版。
 $nodeExe = $null
@@ -162,6 +243,8 @@ $launcher = Join-Path $bin 'csay.cmd'
 $editorLauncher = Join-Path $bin 'csay-editor.cmd'
 $nodeCommand = 'node'
 if ($nodeExe -like "$Prefix*") { $nodeCommand = '"%~dp0..\node\node.exe"' }
+if ($MigrateBackups) { Copy-CsayProgramBackups $previousBackupOwner $previousBackups $backups }
+if ($BackupExisting -and $MigrateInstall) { $null = Backup-ProgramFiles $oldPrefix }
 $backup = if ($BackupExisting -and $existing) { Backup-ProgramFiles }
 try {
     Write-Step '正在复制程序文件'
@@ -195,6 +278,8 @@ $nodeCommand "%~dp0..\tools\editor.mjs" %*
 exit /b %errorlevel%
 "@
     Set-Content -LiteralPath $editorLauncher -Value $editorText -Encoding ASCII
+    New-Item -ItemType Directory -Path $backups -Force | Out-Null
+    Set-CsayProgramBackupDirectory $Prefix $backups
 } catch {
     if ($backup) { Undo-ProgramChange $backup $_ }
     throw
@@ -205,7 +290,23 @@ if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = @()
     if ($userPath) { $parts = $userPath.Split(';') | Where-Object { $_ -ne '' } }
-    if ($parts -notcontains $bin) {
+    if ($switching) {
+        $oldBin = Join-Path $oldPrefix 'bin'
+        $updated = @()
+        $inserted = $false
+        foreach ($part in $parts) {
+            $expanded = [Environment]::ExpandEnvironmentVariables($part.Trim('"')).TrimEnd('\')
+            if ($expanded -ieq $bin.TrimEnd('\')) { continue }
+            if ($expanded -ieq $oldBin.TrimEnd('\') -and -not $inserted) {
+                $updated += $bin
+                $inserted = $true
+            }
+            if (-not ($MigrateInstall -and $expanded -ieq $oldBin.TrimEnd('\'))) { $updated += $part }
+        }
+        if (-not $inserted) { $updated += $bin }
+        [Environment]::SetEnvironmentVariable('Path', ($updated -join ';'), 'User')
+        Write-Step "已切换用户 PATH 中的 Csay 入口：$bin"
+    } elseif ($parts -notcontains $bin) {
         $newPath = (@($parts) + $bin) -join ';'
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
         Write-Step "已把 $bin 加入用户 PATH（新开终端生效）"

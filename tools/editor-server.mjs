@@ -3,7 +3,7 @@
 // 工作区文件树、多标签、新建/删除文件与文件夹、实时诊断、一键编译运行。零依赖，只用 node 内置模块。
 
 import { constants as fsConstants, createReadStream, createWriteStream, readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, rmSync, renameSync, copyFileSync, cpSync } from 'node:fs'
-import { copyFile, mkdtemp, rm, open as openFileForRead, readdir as readDirectory, readFile as readTextFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm, open as openFileForRead, readdir as readDirectory, readFile as readTextFile, stat as statFile } from 'node:fs/promises'
 import { pipeline } from 'node:stream/promises'
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { resolve, basename, join, dirname, extname, isAbsolute, relative, sep } from 'node:path'
@@ -386,6 +386,26 @@ const binaryExtensions = /\.(?:pdf|png|jpe?g|gif|webp|bmp|ico|avif|heic|tiff?|mp
 const legacyTextExtensions = /\.(?:txt|md|log|csv|tsv|ini|cfg|conf|bat|cmd|ps1|json|xml|ya?ml|html?|css|js|ts|py|c|h|cpp|cs)$/i
 const reservedOnWindows = /[. ]$|^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])\s*(?:\.|$)/i
 
+function fileDiskStamp(entry) {
+  return entry?.isFile() ? `${entry.mtimeNs}:${entry.ctimeNs}:${entry.size}:${entry.ino}` : null
+}
+
+async function findChangedEditorFiles(files) {
+  if (!Array.isArray(files)) return []
+  const changes = await Promise.all(files.map(async (item) => {
+    if (typeof item?.file !== 'string' || !isAbsolute(item.file)) return
+    let diskStamp
+    try {
+      diskStamp = fileDiskStamp(await statFile(item.file, { bigint: true }))
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') return
+      diskStamp = null
+    }
+    if (diskStamp !== item.diskStamp) return { file: item.file, diskStamp }
+  }))
+  return changes.filter(Boolean)
+}
+
 async function readFilePreview(file, size) {
   const unsupported = { preview: 'unsupported', content: '此文件不可打开。' }
   if (binaryExtensions.test(file) || imageTypes.has(extname(file).toLowerCase())) return unsupported
@@ -516,6 +536,7 @@ function saveEditorText(file, content, textFormat, nextBytes, previousBytes, res
   if (nextBytes === null) return {}
   let version
   let historyError
+  let diskStamp
   try { version = prepareTimelineVersion(file, content, textFormat, restored) }
   catch (error) { historyError = error }
   try {
@@ -524,12 +545,13 @@ function saveEditorText(file, content, textFormat, nextBytes, previousBytes, res
     try { version?.discard() } catch {}
     throw error
   }
+  try { diskStamp = fileDiskStamp(statSync(file, { bigint: true, throwIfNoEntry: false })) } catch {}
   try {
     if (historyError) throw historyError
-    return { timelineVersion: version.commit() }
+    return { diskStamp, timelineVersion: version.commit() }
   } catch (error) {
     try { version?.discard() } catch {}
-    return { timelineError: '文件已保存，时间线记录未能完成：' + error.message }
+    return { diskStamp, timelineError: '文件已保存，时间线记录未能完成：' + error.message }
   }
 }
 
@@ -850,7 +872,7 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/editor-session') {
-    const { page, closed } = await readJson(req)
+    const { page, closed, files } = await readJson(req)
     if (typeof page !== 'string' || !/^[0-9a-f-]{36}$/.test(page)) {
       return json(res, 400, { error: '编辑器页面标识无效。' })
     }
@@ -865,7 +887,8 @@ async function handleRequest(req, res) {
       }
       scheduleEditorExit()
     }
-    return json(res, 200, { instance })
+    const changes = closed === true ? [] : await findChangedEditorFiles(files)
+    return json(res, 200, { instance, changes })
   }
 
   if (req.method === 'GET' && url.pathname === '/api/editor-events') {
@@ -933,17 +956,17 @@ async function handleRequest(req, res) {
     const requested = url.searchParams.get('file') ?? FILE
     if (!requested) return json(res, 404, { error: '没有打开文件' })
     const f = resolve(requested)
-    const entry = statSync(f, { throwIfNoEntry: false })
+    const entry = statSync(f, { bigint: true, throwIfNoEntry: false })
     if (!entry?.isFile()) return json(res, 404, { error: '文件不存在' })
     const dir = dirname(f)
     const unityProject = findUnityAssetProject(f)
     const type = extname(f).toLowerCase()
     const { bytes: _, ...data } = extname(f) === '.csay'
       ? { content: readFileSync(f, 'utf8').replace(/^\uFEFF/, '') }
-      : imageTypes.has(type) ? { preview: 'image', content: '' } : await readFilePreview(f, entry.size)
+      : imageTypes.has(type) ? { preview: 'image', content: '' } : await readFilePreview(f, Number(entry.size))
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
-    return json(res, 200, { file: f, name: basename(f), dir, unityProject, ...data })
+    return json(res, 200, { file: f, name: basename(f), dir, unityProject, diskStamp: fileDiskStamp(entry), ...data })
   }
 
   if (req.method === 'GET' && url.pathname === '/api/image') {
@@ -1029,13 +1052,13 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && url.pathname === '/api/save') {
     const body = await readJson(req)
     const f = resolve(String(body.file ?? ''))
-    const entry = statSync(f, { throwIfNoEntry: false })
+    const entry = statSync(f, { bigint: true, throwIfNoEntry: false })
     if (!entry?.isFile()) return json(res, 404, { error: '文件已移动或删除，请从文件树重新打开。' })
     const restored = body.restoreId === undefined ? null : readTimelineVersion(f, body.restoreId)
     const text = restored?.content ?? String(body.content ?? '')
     if (extname(f) !== '.csay') {
       if (imageTypes.has(extname(f).toLowerCase())) return json(res, 400, { error: '请在图片面板另存图片副本。' })
-      const data = await readFilePreview(f, entry.size)
+      const data = await readFilePreview(f, Number(entry.size))
       if (data.preview !== 'text' || data.truncated) return json(res, 400, { error: '此文件不能作为完整文本保存。' })
       if (data.content !== body.baseContent || data.textFormat.encoding !== body.textFormat?.encoding || data.textFormat.bom !== body.textFormat?.bom) {
         return json(res, 409, { error: '磁盘上的文件已修改，请重新打开后合并改动。' })
@@ -1045,7 +1068,7 @@ async function handleRequest(req, res) {
       const changed = content !== data.content || textFormat.encoding !== data.textFormat.encoding || textFormat.bom !== data.textFormat.bom
       const nextBytes = changed ? encodeTextFile(content, textFormat) : null
       const result = saveEditorText(f, content, textFormat, nextBytes, data.bytes, restored !== null)
-      return json(res, 200, { ok: true, file: f, content, textFormat, ...result })
+      return json(res, 200, { ok: true, file: f, content, textFormat, ...result, diskStamp: result.diskStamp ?? fileDiskStamp(entry) })
     }
     const previousBytes = readFileSync(f)
     const previous = previousBytes.toString('utf8').replace(/^\uFEFF/, '')
@@ -1057,7 +1080,7 @@ async function handleRequest(req, res) {
     }
     const nextBytes = previous === content ? null : content
     const result = saveEditorText(f, content, null, nextBytes, previousBytes, restored !== null)
-    return json(res, 200, { ok: true, file: f, content, ...result })
+    return json(res, 200, { ok: true, file: f, content, ...result, diskStamp: result.diskStamp ?? fileDiskStamp(entry) })
   }
 
   if (req.method === 'POST' && url.pathname === '/api/import-file') {

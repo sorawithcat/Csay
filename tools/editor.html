@@ -27,6 +27,8 @@
   <button type="button" class="tab-overflow" hidden aria-expanded="false" aria-controls="tabs" aria-label="展开文件标签"><span aria-hidden="true">▾</span></button>
 </nav>
 
+<div id="diskChanges" aria-label="磁盘文件变化" aria-live="polite" hidden></div>
+
 <div id="body">
   <aside id="sidebar">
     <input id="filter" placeholder="筛选文件或文件夹" aria-label="筛选文件或文件夹">
@@ -408,6 +410,7 @@
 <script src="/editor/timeline.js"></script>
 <script src="/editor/search.js"></script>
 <script src="/editor/unity-feedback.js"></script>
+<script src="/editor/disk-changes.js"></script>
 <script src="/editor/app.js"></script>
 </body>
 </html>
