@@ -396,11 +396,20 @@ static void csay_dbg_leave(void) {
     if (csay_dbg_depth > 0) csay_dbg_depth--;
 }
 static void csay_dbg_var_str(const char* name, CsayStr value) {
-    fprintf(stderr, "##CSAYDBG|V|%s|%.*s\n", name, (int)value.n, value.p == NULL ? "" : value.p);
+    fprintf(stderr, "##CSAYDBG|V|%s|", name);
+    for (size_t i = 0; value.p != NULL && i < value.n; i++) {
+        char ch = value.p[i];
+        if (ch == '\\') fputs("\\\\", stderr);
+        else if (ch == '\r') fputs("\\r", stderr);
+        else if (ch == '\n') fputs("\\n", stderr);
+        else fputc((unsigned char)ch, stderr);
+    }
+    fputc('\n', stderr);
     fflush(stderr);
 }
 static void csay_dbg_line(const char* file, int line, const char* func) {
     char cmd[16];
+    fflush(stdout);
     fprintf(stderr, "##CSAYDBG|%s|%d|%s|", file, line, func == NULL ? "" : func);
     for (int i = 0; i < csay_dbg_depth; i++) {
         fprintf(stderr, "%s%s", i == 0 ? "" : ">", csay_dbg_frames[i]);
@@ -1207,19 +1216,39 @@ static int csay_utf8_seq_len(unsigned char c) {
     return 1;
 }
 
+static CsayInt csay_utf8_advance(CsayStr s, CsayInt pos, CsayInt count) {
+    while (pos < s.n && count > 0) {
+        int len = csay_utf8_seq_len((unsigned char)s.p[pos]);
+        if (pos + len > s.n) len = 1;
+        pos += len;
+        count--;
+    }
+    return pos;
+}
+
 /* 按码点取一个字符，返回的是原字符串里的一片，不复制。越界返回空串。 */
 static CsayStr csay_char_at(CsayStr s, CsayInt index) {
     if (index < 0) return csay_str("", 0);
-    CsayInt pos = 0;
-    CsayInt n = 0;
-    while (pos < s.n) {
-        int len = csay_utf8_seq_len((unsigned char)s.p[pos]);
-        if (pos + len > s.n) len = 1;
-        if (n == index) return csay_str(s.p + pos, len);
-        pos += len;
-        n++;
-    }
-    return csay_str("", 0);
+    CsayInt start = csay_utf8_advance(s, 0, index);
+    if (start == s.n) return csay_str("", 0);
+    return csay_str(s.p + start, csay_utf8_advance(s, start, 1) - start);
+}
+
+static CsayBool csay_str_starts_with(CsayStr text, CsayStr prefix) {
+    return prefix.n == 0 || (prefix.n <= text.n && memcmp(text.p, prefix.p, (size_t)prefix.n) == 0);
+}
+
+static CsayBool csay_str_ends_with(CsayStr text, CsayStr suffix) {
+    return suffix.n == 0 || (suffix.n <= text.n && memcmp(text.p + text.n - suffix.n, suffix.p, (size_t)suffix.n) == 0);
+}
+
+static CsayStr csay_str_slice(CsayStr text, CsayInt from, CsayInt to) {
+    if (from < 0) from = 0;
+    if (to <= from) return csay_str("", 0);
+    CsayInt start = csay_utf8_advance(text, 0, from);
+    if (start == text.n) return csay_str("", 0);
+    CsayInt end = csay_utf8_advance(text, start, to - from);
+    return csay_str(text.p + start, end - start);
 }
 
 /* 把 Unicode 码点编码成 UTF-8 文本 */

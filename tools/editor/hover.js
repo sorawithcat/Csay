@@ -183,7 +183,7 @@ function detectReceiverType(text, receiver, pos) {
     if (types[paramType] || TYPE_MEMBERS[baseTypeName(paramType)] || HINT_TYPE_NAMES.indexOf(paramType) >= 0 || knownUnityType(paramType) || knownUnityStruct(paramType)) vars[m[2]] = m[1];
   }
   if (vars[receiver]) return vars[receiver];
-  if (/^["“]/.test(receiver)) return '文本';
+  if (/^["“＂]/.test(receiver)) return '文本';
   if (/^-?\d+$/.test(receiver)) return '整数';
   if (/^-?\d+\.\d+$/.test(receiver)) return '长小数';
   if (receiver === '真' || receiver === '假') return '真假';
@@ -257,7 +257,7 @@ function receiverInfo(text, receiver, pos) {
 
 // 链式调用：从右括号往前找对应的左括号，返回该调用结果的类型。
 function callResultTypeAt(text, end) {
-  if (end <= 0 || text.charAt(end - 1) !== ')') return null;
+  if (end <= 0 || !/[)）]/.test(text.charAt(end - 1))) return null;
   var depth = 0, open = -1, quote = null;
   for (var i = end - 1; i >= 0; i--) {
     var ch = text.charAt(i);
@@ -265,9 +265,9 @@ function callResultTypeAt(text, end) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === '“') { quote = ch === '“' ? '”' : ch; continue; }
-    if (ch === ')') depth++;
-    else if (ch === '(') {
+    if (/["”＂'’＇]/.test(ch)) { quote = ch === '”' ? '“' : ch === '’' ? '‘' : ch; continue; }
+    if (/[)）]/.test(ch)) depth++;
+    else if (/[（(]/.test(ch)) {
       depth--;
       if (depth === 0) { open = i; break; }
     }
@@ -285,7 +285,7 @@ function callResultTypeAt(text, end) {
 
   var k = j;
   while (k >= 0 && /\s/.test(text.charAt(k))) k--;
-  if (text.charAt(k) === '.') {
+  if (/[.．]/.test(text.charAt(k))) {
     var re = k - 1;
     while (re >= 0 && /\s/.test(text.charAt(re))) re--;
     var recvEnd = re + 1;
@@ -295,7 +295,7 @@ function callResultTypeAt(text, end) {
     if (!recvType) {
       var beforeDot = k;
       while (beforeDot > 0 && /\s/.test(text.charAt(beforeDot - 1))) beforeDot--;
-      if (beforeDot > 0 && text.charAt(beforeDot - 1) === ')') recvType = callResultTypeAt(text, beforeDot);
+      if (beforeDot > 0 && /[)）]/.test(text.charAt(beforeDot - 1))) recvType = callResultTypeAt(text, beforeDot);
     }
     var info = recvType && receiverInfoForType(text, recvType);
     if (!info) return null;
@@ -325,7 +325,7 @@ function callResultTypeAt(text, end) {
 // 顶层函数和方法的签名，供代码区悬浮提示使用。
 function scanFunctions(text) {
   var out = {};
-  var re = /(?:^|\n)[ \t]*([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*[（(]([^）)]*)[）)]\s*\{/g;
+  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部)\s+)*([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:[ \t]*[<＜][^()\r\n（）]*[>＞])?\s*[（(]([^）)]*)[）)]\s*\{/g;
   var m;
   while ((m = re.exec(text))) {
     var start = m.index + (m[0].charAt(0) === '\n' ? 1 : 0);
@@ -337,7 +337,7 @@ function scanFunctions(text) {
 // 函数/方法声明的参数表，带正文范围，用于悬浮参数时显示它属于哪个签名。
 function scanFunctionDecls(text) {
   var out = [];
-  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常|密封|异步)\s+)*([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*[（(]([^）)]*)[）)]\s*(\{|=>)/g;
+  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常|密封|异步)\s+)*([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:[ \t]*[<＜][^()\r\n（）]*[>＞])?\s*[（(]([^）)]*)[）)]\s*(\{|=>)/g;
   var m;
   while ((m = re.exec(text)) !== null) {
     var start = m.index + (m[0].charAt(0) === '\n' ? 1 : 0);
@@ -559,37 +559,32 @@ function codeWordAt(editor, pos) {
   return { word: line.slice(start, end), start: start, end: end, line: line };
 }
 
-function allSourceText() {
-  var text = cm.getValue();
-  var cur = current();
-  var curPath = cur ? cur.path : '';
-  for (var i = 0; i < WORKSPACE_SOURCES.length; i++) {
-    if (WORKSPACE_SOURCES[i].path === curPath) continue;
-    text += '\n' + WORKSPACE_SOURCES[i].text;
-  }
-  return text;
+function allSourceText(editor) {
+  var text = editor.getValue();
+  var t = editor.state.csayTab;
+  for (var file of t?.sourceContext?.files || []) text += '\n' + file.text;
+  return editorAnalysisText(text, false);
 }
 
-function refreshWorkspaceSources() {
-  var t = current();
-  if (!t) { WORKSPACE_SOURCES = []; WORKSPACE_PRIVATE_NAMES = {}; WORKSPACE_GLOBALS = []; return; }
+function refreshWorkspaceSources(t = current()) {
+  if (!t || t.preview) return;
+  var path = t.path;
+  var revision = t.sourceRevision = (t.sourceRevision || 0) + 1;
   fetch('/api/sources', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file: t.path, text: cm.getValue() })
+    body: JSON.stringify({ file: path, text: t.doc.getValue(), buffers: editorSourceBuffers(t) })
   }).then(function (r) { return r.json(); }).then(function (d) {
-    if (!d || !d.files) return;
-    WORKSPACE_SOURCES = d.files;
-    var hidden = {};
+    if (t.sourceRevision !== revision || !TABS.includes(t) || t.path !== path || d.error || !d.files) return;
+    var files = d.files.filter(function (file) { return editorPathKey(file.path) !== editorPathKey(path); });
+    var hidden = new Set();
     var globals = [];
-    for (var i = 0; i < d.files.length; i++) {
-      var f = d.files[i];
-      if (f.path === t.path) continue;
-      for (var p = 0; p < (f.private || []).length; p++) hidden[f.private[p]] = true;
-      for (var g = 0; g < (f.globals || []).length; g++) globals.push(f.globals[g]);
+    for (var file of files) {
+      for (var name of file.private || []) hidden.add(name);
+      globals.push(...(file.globals || []));
     }
-    WORKSPACE_PRIVATE_NAMES = hidden;
-    WORKSPACE_GLOBALS = globals;
+    t.sourceContext = { files: files, hidden: hidden, globals: globals };
+    refreshCsayHintSources(t.doc.getEditor());
   }).catch(function () {});
 }
 
@@ -597,10 +592,10 @@ function codeHoverItem(editor, pos) {
   var found = codeWordAt(editor, pos);
   if (!found) return null;
   var word = found.word;
-  var text = allSourceText();
+  var text = allSourceText(editor);
   var types = scanTypes(text);
   var before = found.line.slice(0, found.start);
-  var dot = /\.\s*$/.test(before);
+  var dot = /[.．]\s*$/.test(before);
 
   if (dot) {
     var recv = before.replace(/\s+$/, '').slice(0, -1);
@@ -615,7 +610,7 @@ function codeHoverItem(editor, pos) {
       info = receiverInfo(text, recv, editor.indexFromPos(pos));
     } else {
       // 链式调用：对象.取变换().成员
-      var dotAbs = editor.indexFromPos(pos) - pos.ch + before.lastIndexOf('.');
+      var dotAbs = editor.indexFromPos(pos) - pos.ch + before.trimEnd().length - 1;
       var resultType = callResultTypeAt(text, dotAbs);
       if (resultType) info = receiverInfoForType(text, resultType);
     }
@@ -741,4 +736,27 @@ function showCodeHover(editor, event) {
   if (top < 8) top = 8;
   tip.style.left = left + 'px';
   tip.style.top = top + 'px';
+}
+
+function bindEditorAssist(editor) {
+  var wrapper = editor.getWrapperElement();
+  bindCsayEditing(editor);
+  editor.on('scroll', function () {
+    hideHintTip();
+    hideProblemHover();
+    lastHoverKey = null;
+  });
+  wrapper.addEventListener('mousemove', function (event) {
+    if (!showProblemHover(editor, event) && !editor.state.csayTab?.preview && SETTINGS.hover) {
+      showCodeHover(editor, event);
+    } else {
+      hideHintTip();
+      lastHoverKey = null;
+    }
+  });
+  wrapper.addEventListener('mouseleave', function () {
+    hideHintTip();
+    queueHideProblemHover();
+    lastHoverKey = null;
+  });
 }

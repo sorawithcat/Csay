@@ -174,7 +174,11 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
       case 'unary': case 'postfix': rewriteExpr(e.operand, env); return
       case 'assign': rewriteExpr(e.target, env); rewriteExpr(e.value, env); return
       case 'cond': rewriteExpr(e.cond, env); rewriteExpr(e.then, env); rewriteExpr(e.else, env); return
-      case 'call': rewriteExpr(e.callee, env); e.args.forEach((x) => rewriteExpr(x, env)); return
+      case 'call':
+        rewriteExpr(e.callee, env)
+        e.args.forEach((x) => rewriteExpr(x, env))
+        if (e.listQuery && e.typeArgs !== undefined) e.typeArgs = e.typeArgs.map((t) => rewriteType(t, env))
+        return
       case 'member': rewriteExpr(e.target, env); return
       case 'index': rewriteExpr(e.target, env); rewriteExpr(e.index, env); return
       case 'copy':

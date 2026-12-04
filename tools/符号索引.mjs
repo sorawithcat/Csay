@@ -2,7 +2,7 @@
 // 只做名字级索引，不做类型推断；对 Csay 这种中文标识符已经足够实用。
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { resolve, dirname, basename, join } from 'node:path'
-import { parse } from '../src/parser.ts'
+import { parse, parseEditorImports } from '../src/parser.ts'
 import { tokenize } from '../src/lexer.ts'
 import { serialize, deserialize } from 'node:v8'
 
@@ -14,7 +14,7 @@ const SKIP_DIRS = new Set(['.git', 'build', 'release', 'node_modules', 'codemirr
 // 语言服务启动时用 setIndexCache() 指定磁盘缓存，恢复上次的解析结果。
 const unitCache = new Map()
 const tokenCache = new Map()
-const CACHE_VERSION = 1
+const CACHE_VERSION = 3
 let diskPath = ''
 let disk = { version: CACHE_VERSION, files: {} }
 let diskDirty = false
@@ -62,17 +62,17 @@ function flushIndex() {
   diskDirty = false
 }
 
-function cachedUnit(file, text) {
+function cachedUnit(file, text, readDiskCache) {
   const hit = unitCache.get(file)
   if (hit !== undefined && hit.text === text) return hit.unit
-  const stored = diskHit(file)
+  const stored = readDiskCache ? diskHit(file) : null
   if (stored?.unit) {
     unitCache.set(file, { text, unit: stored.unit })
     return stored.unit
   }
   const { unit } = parse(text)
   unitCache.set(file, { text, unit })
-  diskStore(file, { unit })
+  if (readDiskCache) diskStore(file, { unit })
   return unit
 }
 
@@ -130,8 +130,8 @@ function readLayer(path) {
   }
 }
 
-export function loadProgramSources(entry, source) {
-  const layers = loadLayers(entry, source)
+export function loadProgramSources(entry, source, sourceOverride) {
+  const layers = loadLayers(entry, source, sourceOverride, true)
   const publicNames = new Set()
   for (const layer of layers) {
     for (const d of layer.unit.decls) if (!(d.modifiers || []).includes('私有')) publicNames.add(d.name)
@@ -153,19 +153,21 @@ export function loadProgramSources(entry, source) {
   })
 }
 
-function loadLayers(entry, entrySource) {
+function loadLayers(entry, entrySource, sourceOverride, keepPartialImports = false) {
   const layers = []
   const seen = new Set()
   function visit(path, source) {
     const abs = resolve(path)
     if (seen.has(abs)) return
     seen.add(abs)
-    const src = source ?? readLayer(abs)
+    const buffer = source ?? sourceOverride?.(abs)
+    const src = buffer ?? readLayer(abs)
     if (src === null) return
-    const unit = cachedUnit(abs, src)
+    const unit = cachedUnit(abs, src, buffer === undefined)
     layers.push({ path: abs, source: src, unit })
-    for (const name of unit.usings) {
-      const dep = resolveImport(abs, name)
+    const imports = keepPartialImports && !unit.usings.length ? parseEditorImports(src) : unit.usings
+    for (const directive of imports) {
+      const dep = resolveImport(abs, directive.path)
       if (existsSync(dep)) visit(dep)
     }
   }

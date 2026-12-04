@@ -29,3 +29,7 @@ export const STDLIB = {
 } as const
 
 export const BUILTIN_NAMES = new Set<string>(Object.values(STDLIB).flat())
+export const BUILTIN_FUNCTION_NAMES = new Set([...BUILTIN_NAMES].filter((name) => !(STDLIB.literal as readonly string[]).includes(name)))
+
+export const LIST_QUERIES = new Set(['筛选', '映射', '任一', '全部', '归并', '分组'])
+export const TEXT_QUERIES = new Set(['开头是', '结尾是', '截取'])

@@ -2,7 +2,7 @@
 // 名称是否存在由 checker.ts 负责；这里不重复报未定义名字。
 import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from './ast.ts'
 import { arrangeArguments } from './arguments.ts'
-import { BUILTIN_NAMES, STDLIB } from './stdlib.ts'
+import { BUILTIN_NAMES, LIST_QUERIES, STDLIB, TEXT_QUERIES } from './stdlib.ts'
 import { collectRegionEffects } from './region-effects.ts'
 import type { Diagnostic } from './token.ts'
 
@@ -1152,6 +1152,9 @@ const TEXT_MEMBERS = new Map<string, BuiltinMember>([
   ['切分空白', { kind: 'method', type: '列表:文本', params: [], minArgs: 0, maxArgs: 0, desc: '按空白切分' }],
   ['替换', { kind: 'method', type: '文本', params: ['文本', '文本'], minArgs: 2, maxArgs: 2, desc: '替换子串' }],
   ['含', { kind: 'method', type: '真假', params: ['文本'], minArgs: 1, maxArgs: 1, desc: '是否包含子串' }],
+  ['开头是', { kind: 'method', type: '真假', params: ['文本'], minArgs: 1, maxArgs: 1 }],
+  ['结尾是', { kind: 'method', type: '真假', params: ['文本'], minArgs: 1, maxArgs: 1 }],
+  ['截取', { kind: 'method', type: '文本', params: ['整数', '整数'], minArgs: 2, maxArgs: 2 }],
   ['转大写', { kind: 'method', type: '文本', params: [], minArgs: 0, maxArgs: 0 }],
   ['转小写', { kind: 'method', type: '文本', params: [], minArgs: 0, maxArgs: 0 }],
   ['去除空白', { kind: 'method', type: '文本', params: [], minArgs: 0, maxArgs: 0 }],
@@ -1180,6 +1183,12 @@ const LIST_MEMBERS = new Map<string, BuiltinMember>([
   ['入栈', { kind: 'method', type: '无', params: [], minArgs: 1, maxArgs: 1 }],
   ['出队', { kind: 'method', type: '?', params: [], minArgs: 0, maxArgs: 0 }],
   ['出栈', { kind: 'method', type: '?', params: [], minArgs: 0, maxArgs: 0 }],
+  ...Array.from(LIST_QUERIES, (name): [string, BuiltinMember] => [
+    name, {
+      kind: 'method', type: name === '任一' || name === '全部' ? '真假' : '列表:?',
+      params: [], minArgs: name === '归并' ? 2 : 1, maxArgs: name === '归并' ? 2 : 1,
+    },
+  ]),
 ])
 
 const MAP_MEMBERS = new Map<string, BuiltinMember>([
@@ -1276,6 +1285,68 @@ function unknownMember(ctx: Ctx, t: Ty, name: string, line: number, col: number)
   let hint = ''
   if (names.length > 0) hint = `可用成员：${names.join('、')}`
   err(ctx, `类型「${label}」没有成员「${name}」`, line, col, hint || undefined)
+}
+
+function checkListQuery(
+  e: Extract<Expr, { kind: 'call' }>, recv: Ty, name: string, argTypes: (Ty | null)[],
+  env: Map<string, Ty>, ctx: Ctx,
+): Ty | null {
+  const typeArgs = e.typeArgs ?? []
+  const fold = name === '归并'
+  let result = '真假'
+  if (name === '映射' || name === '分组' || fold) {
+    if (typeArgs.length !== 1) {
+      err(ctx, `${name}需要指定一个${name === '分组' ? '键类型' : '结果类型'}`, e.line, e.col)
+      return null
+    }
+    checkTypeRef(ctx, typeArgs[0])
+    const declared = resolveTypeRef(typeArgs[0], ctx.shapes)
+    if (declared === null || declared === '无') {
+      err(ctx, `${name}需要有效的类型`, typeArgs[0].line, typeArgs[0].col)
+      return null
+    }
+    if (name === '分组' && declared !== '文本' && declared !== '真假' && !isInteger(declared)) {
+      err(ctx, '分组的键必须是文本、整数类型或真假', typeArgs[0].line, typeArgs[0].col)
+      return null
+    }
+    result = declared
+  } else if (typeArgs.length > 0) {
+    err(ctx, `「${name}」不接受类型实参`, e.line, e.col)
+    return null
+  }
+  const arity = fold ? 2 : 1
+  checkArgs(ctx, `「${name}」`, arity, arity, e.args.length, e.line, e.col)
+  if (e.args.length !== arity) return null
+  if (fold) {
+    if (e.args[0].kind === 'named' || e.args[0].kind === 'byref') {
+      err(ctx, '归并的初值使用普通位置参数', e.args[0].line, e.args[0].col)
+      return null
+    }
+    checkValue(ctx, '归并的初值', result, argTypes[0], e.args[0].line, e.args[0].col)
+  }
+  let callback = e.args[arity - 1]
+  while (callback.kind === 'paren') callback = callback.expr
+  const fn = callback.kind === 'name' && !env.has(callback.name) ? ctx.funcs.get(callback.name)?.[0] : undefined
+  const element = listElem(recv)
+  if (element?.endsWith('[]')) {
+    err(ctx, `「${name}」暂不支持数组作为列表元素`, e.line, e.col, '可以用 遍历 逐个处理')
+    return null
+  }
+  if (fold && result.endsWith('[]')) {
+    err(ctx, '归并暂不支持数组作为累计结果', e.line, e.col, '可以用列表作为累计结果')
+    return null
+  }
+  const parameters = fold ? `${result},${element}` : element
+  if ((callback.kind !== 'lambda' && callback.kind !== 'name') ||
+      argTypes[arity - 1] !== `函数:${parameters}->${result}` || fn?.modes.some((mode) => mode !== null)) {
+    err(ctx, `「${name}」需要接收（${parameters}）并返回「${result}」的 Lambda 或普通函数`, callback.line, callback.col)
+    return null
+  }
+  e.listQuery = true
+  if (name === '映射') return `列表:${result}`
+  if (name === '分组') return `表:${result}:${recv}`
+  if (fold) return result
+  return name === '筛选' ? recv : '真假'
 }
 
 function inferString(e: Expr, env: Map<string, Ty>, ctx: Ctx): void {
@@ -1532,6 +1603,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           return null
         }
         const name = e.callee.name
+        if (recv.startsWith('列表:') && LIST_QUERIES.has(name)) return checkListQuery(e, recv, name, argTypes, env, ctx)
         const b = builtinMember(recv, name)
         if (b !== null) {
           if (b.kind !== 'method') {
@@ -1549,6 +1621,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
             if (name === '插入') checkArgTypes(ctx, `「${name}」`, ['整数', elem], e.args, env, e.callee.line, e.callee.col)
           }
           checkArgTypes(ctx, `「${name}」`, b.params, e.args, env, e.callee.line, e.callee.col)
+          if (recv === '文本' && TEXT_QUERIES.has(name)) e.textQuery = true
           return b.type
         }
         if (recv.startsWith('枚举:')) return null

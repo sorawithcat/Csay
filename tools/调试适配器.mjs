@@ -1,6 +1,7 @@
-// 最小 DAP 适配器：通过 --debugger 行钩子提供断点、继续、单步和单帧调用栈。
-// 只支持当前文件的顶层语句和函数行；不支持变量查看和嵌套调用栈。
-import { spawn, spawnSync } from 'node:child_process'
+// 通过 --debugger 行钩子提供 DAP 断点、单步、调用栈和局部变量。
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -11,18 +12,25 @@ const varMarker = /^##CSAYDBG\|V\|([^|]*)\|(.*)$/
 
 let seq = 0
 let child = null
+let compiling = false
+let closing = false
+let buildDirectory
 let buffer = Buffer.alloc(0)
 let breakpoints = new Map() // 文件 -> Map(行 -> { 命中次数, 条件 })
 
 let waiting = false
+let inputSequence = 0
+let pendingInput = null
 let stepMode = null
 let stepTarget = 0
 let pauseRequested = false
-let current = { file: '', line: 0, func: '', vars: [] }
+let stopOnEntry = false
+let current = { file: '', line: 0, func: '', frames: [], vars: [] }
 let pendingVars = []
-const outBuffers = { stdout: '', stderr: '' }
+let stderrBuffer = ''
 
 function send(message) {
+  if (process.stdout.destroyed) return
   message.seq = ++seq
   const body = JSON.stringify(message)
   process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
@@ -295,8 +303,9 @@ function handleMarker(file, line, func, stack) {
   const stepStop = stepMode === 'stepIn'
     || (stepMode === 'next' && frames.length <= stepTarget)
     || (stepMode === 'stepOut' && frames.length < stepTarget)
-  if (bp || stepStop || pauseRequested) {
-    const reason = bp ? 'breakpoint' : (pauseRequested ? 'pause' : 'step')
+  if (bp || stepStop || pauseRequested || stopOnEntry) {
+    const reason = bp ? 'breakpoint' : (stopOnEntry ? 'entry' : (pauseRequested ? 'pause' : 'step'))
+    stopOnEntry = false
     pauseRequested = false
     stepMode = null
     waiting = true
@@ -306,45 +315,100 @@ function handleMarker(file, line, func, stack) {
   control('c\n')
 }
 
-function handleOutput(text, category) {
-  outBuffers[category] += text
+function handleStderr(text) {
+  stderrBuffer += text
   for (;;) {
-    const end = outBuffers[category].indexOf('\n')
+    const end = stderrBuffer.indexOf('\n')
     if (end < 0) return
-    const line = outBuffers[category].slice(0, end).replace(/\r$/, '')
-    outBuffers[category] = outBuffers[category].slice(end + 1)
-    if (line === '') continue
+    const line = stderrBuffer.slice(0, end).replace(/\r$/, '')
+    stderrBuffer = stderrBuffer.slice(end + 1)
+    if (line === '##CSAYDBG|INPUT') {
+      pendingInput = ++inputSequence
+      event('csayInput', { id: pendingInput })
+      continue
+    }
+    const v = varMarker.exec(line)
+    if (v !== null) {
+      const value = v[2].replace(/\\([rn\\])/g, (_, escape) => escape === 'r' ? '\r' : escape === 'n' ? '\n' : '\\')
+      pendingVars.push({ name: v[1], value, variablesReference: 0 })
+      continue
+    }
     const m = marker.exec(line)
     if (m !== null) handleMarker(m[1], m[2], m[3], m[4])
-    else {
-      const v = varMarker.exec(line)
-      if (v !== null) pendingVars.push({ name: v[1], value: v[2], variablesReference: 0 })
-      else event('output', { category, output: line + '\n' })
-    }
+    else event('output', { category: 'stderr', output: line + '\n' })
   }
+}
+
+function cleanBuildDirectory() {
+  if (!buildDirectory) return
+  rmSync(buildDirectory, { recursive: true, force: true, maxRetries: 4 })
+  buildDirectory = undefined
+}
+
+function finish(exitCode, error) {
+  child = null
+  waiting = false
+  pendingInput = null
+  if (stderrBuffer) event('output', { category: 'stderr', output: stderrBuffer })
+  stderrBuffer = ''
+  try { cleanBuildDirectory() }
+  catch (e) { event('output', { category: 'stderr', output: e.message + '\n' }) }
+  if (!closing) event('terminated', { exitCode, error })
 }
 
 function launch(request) {
+  if (compiling || child) return fail(request, '已有调试程序在运行')
+  if (typeof request.arguments?.program !== 'string' || !request.arguments.program) return fail(request, '缺少调试入口文件')
   const program = resolve(request.arguments.program)
-  const build = spawnSync(process.execPath, [CLI, program, '--build', '--debugger', '--fast', '--rebuild'], {
-    cwd: ROOT,
-    encoding: 'utf8',
-  })
-  if (build.status !== 0) {
-    event('output', { category: 'stderr', output: (build.stdout ?? '') + (build.stderr ?? '') })
-    event('terminated')
-    return
+  const cwd = typeof request.arguments.cwd === 'string' ? resolve(request.arguments.cwd) : ROOT
+  try {
+    buildDirectory = mkdtempSync(join(tmpdir(), 'csay-debug-'))
+  } catch (e) {
+    return fail(request, e.message)
   }
-  const exe = join(ROOT, 'build', basename(program, '.csay') + '.exe')
-  child = spawn(exe, [], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CSAY_NO_PAUSE: '1' } })
-  child.stdout.setEncoding('utf8')
-  child.stderr.setEncoding('utf8')
-  child.stdout.on('data', (text) => handleOutput(text, 'stdout'))
-  child.stderr.on('data', (text) => handleOutput(text, 'stderr'))
-  child.on('exit', () => event('terminated'))
+  stepMode = null
+  pauseRequested = false
+  pendingInput = null
+  stopOnEntry = request.arguments.stopOnEntry === true
+  pendingVars = []
+  current = { file: '', line: 0, func: '', frames: [], vars: [] }
+  compiling = true
+  const build = spawn(process.execPath, [CLI, program, '--build', '--debugger', '--fast', '--rebuild'], {
+    cwd: ROOT, windowsHide: true, env: { ...process.env, CSAY_BUILD_DIR: buildDirectory },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  for (const [stream, category] of [[build.stdout, 'stdout'], [build.stderr, 'stderr']]) {
+    stream.setEncoding('utf8')
+    stream.on('data', (output) => { if (!closing) event('output', { category, output }) })
+  }
+  let buildError
+  build.on('error', (e) => { buildError = e.message })
+  respond(request)
+  build.on('close', (code) => {
+    compiling = false
+    if (closing || code !== 0) return finish(code, buildError ?? '调试构建失败，详见调试输出。')
+    const exe = join(buildDirectory, basename(program, '.csay') + '.exe')
+    child = spawn(exe, [], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CSAY_NO_PAUSE: '1' } })
+    child.stdin.on('error', () => {})
+    child.stdout.setEncoding('utf8').on('data', (output) => event('output', { category: 'stdout', output }))
+    child.stderr.setEncoding('utf8').on('data', handleStderr)
+    child.on('spawn', () => event('process', { name: basename(program), systemProcessId: child.pid, isLocalProcess: true, startMethod: 'launch' }))
+    let childError
+    child.on('error', (e) => { childError = e.message })
+    child.on('close', (code, signal) => finish(code, childError ?? (signal ? '程序因信号 ' + signal + ' 退出' : undefined)))
+  })
+}
+
+function closeAdapter() {
+  if (closing) return
+  closing = true
+  child?.kill()
+  if (!child && !compiling) finish(null)
+  process.stdin.destroy()
 }
 
 function dispatch(request) {
+  if (closing) return
   switch (request.command) {
     case 'initialize':
       respond(request, {
@@ -352,11 +416,12 @@ function dispatch(request) {
         supportsTerminateRequest: true,
         supportsStepBack: false,
         supportsPauseRequest: true,
+        supportsConditionalBreakpoints: true,
+        supportsHitConditionalBreakpoints: true,
       })
       event('initialized')
       return
     case 'launch':
-      respond(request)
       launch(request)
       return
     case 'setBreakpoints': {
@@ -413,7 +478,21 @@ function dispatch(request) {
       pauseRequested = true
       respond(request)
       return
+    case 'csayInput': {
+      const { id, text } = request.arguments ?? {}
+      if (pendingInput === null || id !== pendingInput || !child?.stdin.writable) {
+        return fail(request, '程序没有在等待这次输入。')
+      }
+      if (typeof text !== 'string' || /[\r\n]/.test(text)) {
+        return fail(request, '一次只能提交一行输入。')
+      }
+      pendingInput = null
+      control(text + '\n')
+      respond(request)
+      return
+    }
     case 'continue':
+      if (!waiting) return fail(request, '可以在程序暂停后继续。')
       waiting = false
       stepMode = null
       control('c\n')
@@ -423,12 +502,11 @@ function dispatch(request) {
     case 'next':
     case 'stepIn':
     case 'stepOut':
+      if (!waiting) return fail(request, '可以在程序暂停后单步执行。')
       stepMode = request.command
       stepTarget = current.frames.length
-      if (waiting) {
-        waiting = false
-        control('c\n')
-      }
+      waiting = false
+      control('c\n')
       respond(request)
       event('continued', { threadId: 1, allThreadsContinued: true })
       return
@@ -438,9 +516,7 @@ function dispatch(request) {
     case 'disconnect':
     case 'terminate':
       respond(request)
-      child?.kill()
-      child = null
-      process.exit(0)
+      closeAdapter()
       return
     default:
       fail(request, `未知命令：${request.command}`)
@@ -465,3 +541,5 @@ process.stdin.on('data', (chunk) => {
     dispatch(JSON.parse(payload))
   }
 })
+process.stdin.on('end', closeAdapter)
+process.stdout.on('error', closeAdapter)

@@ -22,11 +22,14 @@ const cli = execFileSync(process.execPath, [join(root, 'src/cli.ts'), '--version
 if (cli !== `Csay ${version}`) fail(`--version 输出「${cli}」，应为「Csay ${version}」`)
 
 const changelog = readFileSync(join(root, 'docs/手册/38-更新日志.md'), 'utf8')
-if (!changelog.includes(`## ${version}`)) fail(`更新日志没有 ${version} 小节`)
+const versionHeadings = changelog.split(/\r?\n/).filter((line) => /^## \d+\.\d+\.\d+/.test(line))
+const invalidHeading = versionHeadings.find((line) => !/^## \d+\.\d+\.\d+$/.test(line))
+if (invalidHeading) fail(`更新日志的版本标题只写版本号：${invalidHeading}`)
+if (!versionHeadings.includes(`## ${version}`)) fail(`更新日志没有 ${version} 小节`)
 
 const wantHeader = '/* 由 tools/导出运行时.mjs 生成，勿手改 */\n' + RUNTIME_C + '\n'
 const headerPath = join(root, 'selfhost/csay_runtime.h')
-if (!existsSync(headerPath) || readFileSync(headerPath, 'utf8') !== wantHeader) {
+if (!existsSync(headerPath) || readFileSync(headerPath, 'utf8').replace(/\r\n/g, '\n') !== wantHeader) {
   fail('selfhost/csay_runtime.h 不是最新导出，请运行 node tools/导出运行时.mjs')
 }
 

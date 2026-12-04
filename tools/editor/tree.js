@@ -35,7 +35,8 @@ function renderTree() {
       box.appendChild(details);
     } else {
       var row = document.createElement('div');
-      row.className = 'tree-file';
+      var canOpen = node.name.endsWith('.csay') || /\.csayproj$/i.test(node.name);
+      row.className = 'tree-file' + (canOpen ? '' : ' other-file');
       row.dataset.path = node.path;
       row.textContent = node.name === '项目.csayproj' && duplicateProjects
         ? node.name + '  ·  ' + (relPath(parentPath(node.path)) || '根目录')
@@ -68,7 +69,7 @@ function renderTree() {
   if (!treeEl.children.length) {
     var empty = document.createElement('div');
     empty.className = 'tree-empty';
-    empty.textContent = FILTER ? '没有匹配的 .csay 文件' : '这个文件夹里还没有 .csay 文件';
+    empty.textContent = FILTER ? '没有匹配的文件或文件夹' : '这个文件夹里还没有可显示的内容';
     treeEl.appendChild(empty);
   }
   selectNode(SELECTED);
@@ -83,23 +84,29 @@ function selectNode(node) {
     if (rows[j].dataset.path === node.path) rows[j].classList.add('selected');
   }
 }
-function loadTree(dir) {
-  return fetch('/api/tree?dir=' + encodeURIComponent(dir))
+var treeRequest = 0;
+function loadTree(dir, picked) {
+  var request = ++treeRequest;
+  return fetch('/api/tree?dir=' + encodeURIComponent(dir) + (picked ? '&picked=1' : ''))
     .then(function (r) { return r.json(); })
     .then(function (d) {
+      if (request !== treeRequest) return;
       if (d.error) { setStatus(d.error, 'err'); return; }
       TREE = d;
       TREE_ROOT = d.dir;
       WORKSPACE = d.dir;
-      folderTitle.textContent = d.name + '  ·  ' + d.dir;
+      folderTitle.textContent = d.dir;
       SELECTED = null;
       renderTree();
       selectTreePath(FILE);
       loadProject();
+      connectEditorEvents();
       saveSession();
       setStatus('已打开 ' + d.name);
     })
-    .catch(function (e) { setStatus('打开文件夹失败：' + e, 'err'); });
+    .catch(function (e) {
+      if (request === treeRequest) setStatus('打开文件夹失败：' + e, 'err');
+    });
 }
 
 function relPath(p) {

@@ -7,30 +7,29 @@
 <link rel="stylesheet" href="/codemirror/show-hint.css">
 <link rel="stylesheet" href="/editor/editor.css">
 </head>
-<body>
+<body data-tab-overflow="wrap">
 <header>
   <span class="logo">Csay</span>
-  <span id="fileTitle">未打开文件</span>
+  <span id="folderTitle"></span>
   <span class="spacer"></span>
   <button id="btnSave">保存</button>
   <button id="btnOpen">打开</button>
   <button id="btnRun" class="primary">▶ 运行</button>
+  <button id="btnDebug">调试</button>
   <button id="btnProject">项目</button>
   <button id="btnPackage">打包</button>
   <button id="btnSettings">设置</button>
   <button id="btnDocs">文档</button>
-  <span id="status">就绪</span>
 </header>
 
-<nav id="tabs"></nav>
+<nav id="mainTabStrip" class="tab-strip" aria-label="文件标签">
+  <div id="tabs" class="tab-list"></div>
+  <button type="button" class="tab-overflow" hidden aria-expanded="false" aria-controls="tabs" aria-label="展开文件标签"><span aria-hidden="true">▾</span></button>
+</nav>
 
 <div id="body">
   <aside id="sidebar">
-    <div id="sideTop">
-      <span id="folderTitle">工作区</span>
-    </div>
-    <div id="projectInfo" class="projectbar" title="点击编辑项目">未配置项目</div>
-    <input id="filter" placeholder="筛选 .csay / .csayproj">
+    <input id="filter" placeholder="筛选文件或文件夹" aria-label="筛选文件或文件夹">
     <div id="tree"></div>
   </aside>
   <div id="vsplit" title="拖动调整侧栏宽度"></div>
@@ -41,39 +40,134 @@
       <div id="welcome">
         <div class="welcome-box">
           <h2>Csay 编辑器</h2>
-          <p>从左侧文件树打开文件，或在空白处右键新建文件。</p>
+          <p>从文件树打开文件，或把外部文件拖到这里导入。</p>
           <p class="muted">Ctrl+N 新建文件 · Ctrl+O 打开文件夹 · Ctrl+Shift+O 打开文件 · F1 查看文档</p>
         </div>
       </div>
+      <section id="timelineDiff" aria-label="版本差异" hidden>
+        <div class="timeline-diff-bar">
+          <span id="timelineDiffPath"></span>
+          <button type="button" id="closeTimelineDiff">返回编辑</button>
+        </div>
+        <div class="timeline-diff-head"><span id="timelineBefore"></span><span id="timelineAfter"></span></div>
+        <div id="timelineDiffLines" tabindex="0" aria-label="并排差异"></div>
+      </section>
     </div>
     <div id="hsplit" title="拖动调整面板高度"></div>
     <div id="panel">
-      <div class="tabbar">
-        <div id="tab-p" class="on">问题</div>
-        <div id="tab-o">输出</div>
-        <div id="tab-r">引用</div>
+      <div id="panelTabStrip" class="tab-strip">
+        <div id="panelTabs" class="tab-list">
+          <div id="tab-p" class="panel-tab on" data-panel="problems">
+            <span class="problem-tab-label">
+              <button type="button" class="problem-tab-open" title="拖动可浮动">问题</button>
+              <span class="problem-float-title">问题</span>
+              <span class="problem-counts" aria-live="polite" aria-atomic="true">
+                <button type="button" id="problemErrors" data-problem-filter="error" aria-pressed="true" hidden></button>
+                <button type="button" id="problemWarnings" data-problem-filter="warning" aria-pressed="true" hidden></button>
+              </span>
+            </span>
+          </div>
+          <button type="button" id="tab-o" class="panel-tab" data-panel="output" title="拖动可浮动"><span>输出</span></button>
+          <button type="button" id="tab-r" class="panel-tab" data-panel="refs" title="拖动可浮动"><span>引用</span></button>
+          <button type="button" id="tab-d" class="panel-tab" data-panel="debugger" title="拖动可浮动"><span>调试</span></button>
+          <button type="button" id="tab-s" class="panel-tab" data-panel="searchPanel" title="拖动可浮动"><span>搜索</span></button>
+          <button type="button" id="tab-a" class="panel-tab" data-panel="timelinePanel" title="拖动可浮动"><span>时间线</span></button>
+          <button type="button" id="tab-u" class="panel-tab" data-panel="unityFeedback" title="拖动可浮动" hidden><span>Unity</span></button>
+        </div>
+        <button type="button" class="tab-overflow" hidden aria-expanded="false" aria-controls="panelTabs" aria-label="展开面板标签"><span aria-hidden="true">▾</span></button>
       </div>
-      <div id="problems" class="show"></div>
-      <div id="output"></div>
-      <div id="refs"></div>
+      <div id="panelCmhost" hidden></div>
+      <div id="problems" class="tool-content show">
+        <div id="problemRows"></div>
+      </div>
+      <div id="output" class="tool-content"></div>
+      <div id="refs" class="tool-content"></div>
+      <div id="debugger" class="tool-content">
+        <div class="debug-actions">
+          <button type="button" id="debugStart">开始调试</button>
+          <button type="button" data-debug="continue" disabled>继续</button>
+          <button type="button" data-debug="pause" disabled>暂停</button>
+          <button type="button" data-debug="next" disabled>单步跳过</button>
+          <button type="button" data-debug="stepIn" disabled>单步进入</button>
+          <button type="button" data-debug="stepOut" disabled>单步跳出</button>
+          <button type="button" data-debug="stop" disabled>停止</button>
+          <span id="debugStatus" role="status">就绪</span>
+        </div>
+        <form id="debugInputForm" class="debug-input" hidden>
+          <input id="debugInput" type="text" aria-label="程序输入" placeholder="程序输入" autocomplete="off">
+          <button type="submit">发送</button>
+        </form>
+        <div class="debug-inspect">
+          <section><h3>调用栈</h3><div id="debugStack"></div></section>
+          <section><h3>局部变量</h3><dl id="debugVariables"></dl></section>
+          <section><h3>断点</h3><div id="debugBreakpoints"></div></section>
+        </div>
+        <details id="debugOutputBox" open><summary>调试输出</summary><pre id="debugOutput"></pre></details>
+      </div>
+      <div id="searchPanel" class="tool-content">
+        <form id="searchForm" class="search-fields">
+          <select id="searchScope" aria-label="搜索范围"><option value="project">整个项目</option><option value="file">当前文件</option></select>
+          <input id="searchText" aria-label="查找文字" placeholder="查找文字">
+          <label><input type="checkbox" id="searchCase"> 区分大小写</label>
+          <button type="submit">查找</button>
+        </form>
+        <div class="search-fields">
+          <input id="replaceText" aria-label="替换为" placeholder="替换为">
+          <button type="button" id="previewReplace" disabled>预览替换</button>
+          <button type="button" id="applyReplace" disabled>应用到编辑器</button>
+          <span id="searchStatus" role="status"></span>
+        </div>
+        <div id="searchResults"></div>
+      </div>
+      <div id="timelinePanel" class="tool-content">
+        <div id="timelineState" role="status"></div>
+        <div id="timelineList"></div>
+      </div>
+      <div id="unityFeedback" class="tool-content">
+        <div id="unityState" role="status"></div>
+        <div id="unityDiagnostics"></div>
+      </div>
     </div>
   </section>
 </div>
 
 <footer id="statusbar">
   <span id="pos">行 1，列 1</span>
+  <span id="status" role="status">就绪</span>
+  <button type="button" id="resumeEditorUpdate" hidden>继续更新</button>
   <span id="hint">Ctrl+S 保存 · Ctrl+Enter 运行 · F12 定义 · Shift+F12 引用 · Ctrl+N 新建</span>
 </footer>
 
+<div id="dockPreview" class="dock-preview" hidden aria-hidden="true"></div>
 <div id="ctxmenu" class="ctxmenu hidden"></div>
 
-<div id="modal" class="hidden">
+<div id="quickOpen" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="quickOpenTitle">
+    <h3 id="quickOpenTitle">快速打开</h3>
+    <input id="quickOpenInput" aria-label="文件名或路径" placeholder="文件名或路径" autocomplete="off">
+    <div id="quickOpenResults"></div>
+  </div>
+</div>
+
+<dialog id="editorDraftsDialog" class="modal-box" aria-labelledby="editorDraftsTitle">
+  <h3 id="editorDraftsTitle">未保存的草稿</h3>
+  <div id="draftList"></div>
+  <form method="dialog" class="modal-actions"><button>关闭</button></form>
+</dialog>
+
+<div id="modal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalMsg">
   <div class="modal-box">
     <h3 id="modalTitle">提示</h3>
     <p id="modalMsg"></p>
     <input id="modalInput">
+    <label id="modalDeleteOptions" class="modal-delete-option" hidden>
+      <input id="modalPermanentDelete" type="checkbox"> 彻底删除
+    </label>
     <div class="modal-actions">
       <button id="modalCancel">取消</button>
+      <button id="modalDiscardAll" hidden>全部舍弃</button>
+      <button id="modalSaveAll" hidden>全部保存</button>
+      <button id="modalDiscard" hidden>放弃更改</button>
       <button id="modalOk" class="ok">确定</button>
     </div>
   </div>
@@ -140,13 +234,34 @@
       <div class="settings-body">
         <section class="settings-page active" data-settings-panel="general">
           <h3>常规</h3>
-          <p class="settings-intro">控制保存文件时的默认行为。</p>
+          <p class="settings-intro">控制启动、保存和删除时的行为。</p>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setRestoreTabs">启动时恢复上次会话</label>
+              <p id="restoreTabsHelp">重新打开上次的工作区、文件标签和光标位置。</p>
+            </div>
+            <label class="settings-switch"><input id="setRestoreTabs" type="checkbox" aria-describedby="restoreTabsHelp"><span class="settings-slider"></span></label>
+          </div>
           <div class="settings-row">
             <div class="settings-copy">
               <label class="settings-label" for="setAutoFormat">保存时自动排版</label>
               <p>保存 .csay 文件前按标准格式重新打印；语法有错时保留原文并提示。</p>
             </div>
             <label class="settings-switch" aria-label="保存时自动排版"><input id="setAutoFormat" type="checkbox"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setPermanentDelete">默认勾选彻底删除</label>
+              <p id="permanentDeleteHelp">关闭此设置时，删除确认框默认选择移到回收站。</p>
+            </div>
+            <label class="settings-switch"><input id="setPermanentDelete" type="checkbox" aria-describedby="permanentDeleteHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setTimelineLimit">每个文件保留的保存记录</label>
+              <p id="timelineLimitHelp">默认 20 条。超过上限时清理最早的记录。</p>
+            </div>
+            <input id="setTimelineLimit" type="number" min="1" step="1" aria-describedby="timelineLimitHelp" disabled>
           </div>
         </section>
         <section class="settings-page" data-settings-panel="editing">
@@ -155,18 +270,31 @@
           <div class="settings-row settings-link-row" data-settings-goto="completion" tabindex="0" role="button">
             <div class="settings-copy">
               <span class="settings-label">自动补全与代码悬浮</span>
-              <p>括号、引号、注释模板，以及鼠标悬停时的签名和说明。</p>
+              <p>候选列表、符号配对和鼠标悬停时的签名说明。</p>
             </div>
             <span class="settings-chevron" aria-hidden="true">›</span>
           </div>
         </section>
         <section class="settings-page" data-settings-panel="completion">
           <h3>自动补全</h3>
-          <p class="settings-intro">这些选项只影响编辑器输入，不改变编译结果。</p>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setAutoSuggest">输入时弹出补全候选</label>
+              <p id="autoSuggestHelp">输入名称或成员访问符号时弹出候选。也可按 Ctrl+Space 手动呼出。</p>
+            </div>
+            <label class="settings-switch"><input id="setAutoSuggest" type="checkbox" aria-describedby="autoSuggestHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setTabCompletion">Tab 智能补全</label>
+              <p id="tabCompletionHelp">候选尚未弹出时，Tab 可补全当前名称或显示多个候选。空白处用 Tab 缩进。</p>
+            </div>
+            <label class="settings-switch"><input id="setTabCompletion" type="checkbox" aria-describedby="tabCompletionHelp"><span class="settings-slider"></span></label>
+          </div>
           <div class="settings-row">
             <div class="settings-copy">
               <label class="settings-label" for="setAutoClose">自动补全括号、引号和注释</label>
-              <p>输入 { ( [ " 时补右半边；输入 /// 生成文档注释模板；中文「」会纠正为花括号。</p>
+              <p>按输入的半角或全角样式配对括号和引号，输入 /// 可展开文档注释模板。</p>
             </div>
             <label class="settings-switch" aria-label="自动补全括号、引号和注释"><input id="setAutoClose" type="checkbox"><span class="settings-slider"></span></label>
           </div>
@@ -180,13 +308,38 @@
         </section>
         <section class="settings-page" data-settings-panel="appearance">
           <h3>外观</h3>
-          <p class="settings-intro">调整编辑区的显示大小。</p>
+          <p class="settings-intro">调整界面布局、编辑区显示和代码排版样式。</p>
           <div class="settings-row">
             <div class="settings-copy">
-              <label class="settings-label" for="setFormatBrace">格式化花括号</label>
-              <p>格式化时左花括号跟在同一行，还是另起一行。</p>
+              <label class="settings-label" for="setSidebarPosition">文件树位置</label>
             </div>
-            <select id="setFormatBrace"><option value="same">同一行</option><option value="next">下一行</option></select>
+            <select id="setSidebarPosition"><option value="left">左侧</option><option value="right">右侧</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setPanelPosition">工具面板位置</label>
+              <p>移动「问题」「输出」「引用」和停靠在工具面板中的文件。</p>
+            </div>
+            <select id="setPanelPosition"><option value="bottom">下方</option><option value="top">上方</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setTabOverflow">标签栏收起时</label>
+            </div>
+            <select id="setTabOverflow"><option value="wrap">多行滚动</option><option value="scroll">横向滚动条</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setLineNumbers">显示行号</label>
+            </div>
+            <label class="settings-switch"><input id="setLineNumbers" type="checkbox"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setLineWrapping">长行自动换行</label>
+              <p id="lineWrappingHelp">长行在编辑区内折行显示，源码行数保持原样。</p>
+            </div>
+            <label class="settings-switch"><input id="setLineWrapping" type="checkbox" aria-describedby="lineWrappingHelp"><span class="settings-slider"></span></label>
           </div>
           <div class="settings-row">
             <div class="settings-copy">
@@ -201,6 +354,20 @@
               <p>按 Tab 或自动缩进时使用的空格数。</p>
             </div>
             <select id="setTabSize"><option value="2">2</option><option value="4">4</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setFormatBrace">格式化花括号</label>
+              <p>格式化时左花括号跟在同一行，还是另起一行。</p>
+            </div>
+            <select id="setFormatBrace"><option value="same">同一行</option><option value="next">下一行</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setFormatBlankLines">排版时添加空行</label>
+              <p>用空行分隔导入区、类型、函数和类的成员声明。</p>
+            </div>
+            <label class="settings-switch" aria-label="排版时添加空行"><input id="setFormatBlankLines" type="checkbox"><span class="settings-slider"></span></label>
           </div>
         </section>
       </div>
@@ -217,6 +384,7 @@
 <script src="/codemirror/show-hint.js"></script>
 <script src="/codemirror/comment.js"></script>
 <script src="/editor/core.js"></script>
+<script src="/editor/layout.js"></script>
 <script src="/editor/settings.js"></script>
 <script src="/editor/hints-data.js"></script>
 <script src="/editor/unity-hints.js"></script>
@@ -224,13 +392,22 @@
 <script src="/editor/hints.js"></script>
 <script src="/editor/hover.js"></script>
 <script src="/editor/editing.js"></script>
-<script src="/editor/layout.js"></script>
+<script src="/editor/markdown.js"></script>
+<script src="/editor/images.js"></script>
 <script src="/editor/floating.js"></script>
 <script src="/editor/workspace.js"></script>
+<script src="/editor/diagnostics.js"></script>
 <script src="/editor/tree.js"></script>
+<script src="/editor/file-drop.js"></script>
 <script src="/editor/project.js"></script>
 <script src="/editor/menus.js"></script>
 <script src="/editor/symbols.js"></script>
+<script src="/editor/debug.js"></script>
+<script src="/editor/timeline-diff.js"></script>
+<script src="/editor/drafts.js"></script>
+<script src="/editor/timeline.js"></script>
+<script src="/editor/search.js"></script>
+<script src="/editor/unity-feedback.js"></script>
 <script src="/editor/app.js"></script>
 </body>
 </html>

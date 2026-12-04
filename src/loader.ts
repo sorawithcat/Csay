@@ -6,13 +6,14 @@
 // 重复引用会去重；同名类型不做冲突检查（教学规模用不上）。
 
 import { readFileSync, existsSync } from 'node:fs'
-import { resolve, dirname, basename } from 'node:path'
+import { resolve, dirname, basename, relative } from 'node:path'
 import { parse } from './parser.ts'
 import { checkNames, collectNames, checkTypeVisibility } from './checker.ts'
 import { checkSemantics, collectNullArgs } from './semantics.ts'
 import { inferGenericArgs } from './generic-infer.ts'
 import { expandMethodGenerics, MethodGenericError } from './method-generics.ts'
 import { UNITY_PRELUDE } from './unity-prelude.ts'
+import { BUILTIN_FUNCTION_NAMES } from './stdlib.ts'
 import type { CompilationUnit, Decl, Stmt } from './ast.ts'
 import type { Diagnostic } from './token.ts'
 
@@ -34,6 +35,17 @@ export interface LoadOptions {
   unity?: boolean
   /** 在读取每个源文件前记录编译所用的输入。 */
   beforeRead?: (path: string) => void
+  trackSources?: boolean
+  quickFixes?: boolean
+  /** 编辑器中的依赖缓冲区。未提供的路径仍从磁盘读取。 */
+  sourceOverride?: (path: string) => string | undefined
+}
+
+function trackSource(node: unknown, file: string): void {
+  if (node === null || typeof node !== 'object') return
+  const fields = node as Record<string, unknown>
+  if (typeof fields.line === 'number' && typeof fields.col === 'number') fields.sourceFile = file
+  for (const child of Object.values(node)) trackSource(child, file)
 }
 
 function isFunc(s: Stmt): s is Extract<Stmt, { kind: 'localFunc' }> {
@@ -46,7 +58,7 @@ function withoutBom(src: string): string {
 }
 
 /** 引 的路径相对当前文件；不带扩展名时补 .csay。 */
-function resolveImport(from: string, name: string): string {
+export function resolveImport(from: string, name: string): string {
   const dir = dirname(from)
   if (name.endsWith('.csay')) return resolve(dir, name)
   if (name.includes('/') || name.includes('\\')) return resolve(dir, name + '.csay')
@@ -68,6 +80,8 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
   const files: string[] = []
   const seen = new Set<string>()
   const cache = new Map<string, CompilationUnit>()
+  const diagnosticSources = options.quickFixes ? new Map<string, string>() : undefined
+  const brokenSources = new Set<string>()
   const extDecls: Decl[] = []
   const extFuncs: Stmt[] = []
   const depTop: Stmt[] = []
@@ -81,7 +95,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     let src: string
     try {
       options.beforeRead?.(path)
-      src = withoutBom(isEntry && entrySource !== undefined ? entrySource : readFileSync(path, 'utf8'))
+      src = withoutBom(isEntry && entrySource !== undefined ? entrySource : options.sourceOverride?.(path) ?? readFileSync(path, 'utf8'))
     } catch {
       diags.push({
         severity: 'error', line: 1, col: 1, file: isEntry ? undefined : basename(path), filePath: path,
@@ -91,23 +105,29 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
       return null
     }
 
-    const { unit, diags: d } = parse(src)
+    diagnosticSources?.set(path, src)
+    const { unit, diags: d } = parse(src, options.quickFixes, options.quickFixes)
     cache.set(path, unit)
     if (d.length > 0) {      for (const x of d) {
         diags.push({ ...x, file: isEntry ? undefined : basename(path), filePath: path })
       }
-      if (d.some((x) => x.severity === 'error')) return null
+      if (d.some((x) => x.severity === 'error')) {
+        if (!options.quickFixes) return null
+        brokenSources.add(path)
+      }
     }
-    inferGenericArgs(unit)
+    if (options.trackSources) trackSource(unit, path)
+    if (!brokenSources.has(path)) inferGenericArgs(unit)
 
     // 先递归处理依赖，保证被引文件排在被引者前面
-    for (const u of unit.usings) {
-      const dep = resolveImport(path, u)
+    for (const directive of unit.usings) {
+      const dep = resolveImport(path, directive.path)
       if (!existsSync(dep)) {
         diags.push({
-          severity: 'error', line: 1, col: 1, file: basename(path), filePath: path,
-          message: `引「${u}」找不到对应文件`,
+          severity: 'error', line: directive.line, col: directive.col, file: basename(path), filePath: path,
+          message: `引「${directive.path}」找不到对应文件`,
           hint: `期望的文件：${dep}`,
+          ...(directive.range ? { range: directive.range, quickFix: { kind: 'import', ...directive.range } as const } : {}),
         })
         continue
       }
@@ -129,7 +149,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
   // 名字与成员检查：所有依赖都加载完后，被 引 文件的顶层名和类型也对主文件可见
   {
     const syntaxErr = diags.some((x) => x.severity === 'error')
-    if (!syntaxErr) {
+    if (!syntaxErr || brokenSources.size > 0) {
       const allNames = new Set<string>()
       const allDecls: Decl[] = []
       const allFuncs: Stmt[] = []
@@ -142,6 +162,16 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
         s.kind === 'localFunc' && (s.modifiers ?? []).includes('私有')
       const isPrivateDecl = (d: Decl): boolean =>
         'modifiers' in d && d.modifiers.includes('私有')
+      const registerFunc = (file: string, f: Extract<Stmt, { kind: 'localFunc' }>): void => {
+        allFuncs.push(f)
+        funcOwner.set(f, file)
+        allNames.add(f.name)
+        if (isPrivateFunc(f)) {
+          const names = privateNames.get(file) ?? new Set<string>()
+          names.add(f.name)
+          privateNames.set(file, names)
+        } else publicNames.add(f.name)
+      }
       if (prelude !== null) {
         collectNames(prelude.stmts, allNames)
         for (const d of prelude.decls) {
@@ -157,7 +187,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
         }
       }
       for (const [file, u] of cache) {
-        collectNames(u.stmts, allNames)
+        collectNames(u.stmts.filter((s) => !isFunc(s) || !s.typeParams?.length), allNames)
         for (const ud of u.decls) {
           allDecls.push(ud)
           declOwner.set(ud, file)
@@ -171,16 +201,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
           }
         }
         for (const f of u.stmts.filter(isFunc)) {
-          allFuncs.push(f)
-          funcOwner.set(f, file)
-          allNames.add(f.name)
-          if (isPrivateFunc(f)) {
-            const set = privateNames.get(file) ?? new Set<string>()
-            set.add(f.name)
-            privateNames.set(file, set)
-          } else {
-            publicNames.add(f.name)
-          }
+          if (!f.typeParams?.length) registerFunc(file, f)
         }
         allTop.push(...u.stmts.filter((s) => !isFunc(s)))
       }
@@ -196,19 +217,57 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
         allDecls.filter((d) => !isPrivateDecl(d) || declOwner.get(d) === file)
       const funcsFor = (file: string): Stmt[] =>
         allFuncs.filter((f) => !isPrivateFunc(f) || funcOwner.get(f) === file)
-      const globalNullParams = collectNullArgs({ usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls })
+      if (syntaxErr) {
+        for (const file of brokenSources) {
+          const unit = cache.get(file)
+          const source = diagnosticSources?.get(file)
+          if (!unit || source === undefined) continue
+          const functions = new Set(funcsFor(file).filter(isFunc).map((f) => f.name))
+          const errorLines = new Set<number>()
+          for (const diagnostic of diags) {
+            if (diagnostic.filePath !== file || diagnostic.severity !== 'error') continue
+            errorLines.add(diagnostic.line)
+            const name = diagnostic.repairRequiresCallable
+            if (name && !functions.has(name) && !BUILTIN_FUNCTION_NAMES.has(name)) {
+              delete diagnostic.quickFix
+            }
+          }
+          // 有语法错误的单元只报告其余位置有明确建议的名称，避免构造不完整的类型上下文。
+          for (const d of checkNames(unit, namesFor(file), source, functions)) {
+            if (!errorLines.has(d.line) && d.quickFix) {
+              diags.push({ ...d, file: file === entry ? undefined : basename(file), filePath: file })
+            }
+          }
+        }
+        return { unit: main, entry, files, diags, preludeUnit: prelude ?? undefined }
+      }
+      let globalNullParams = collectNullArgs({ usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls })
       const nullUnit: CompilationUnit = { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }
       try {
         expandMethodGenerics([...cache.values()])
       } catch (e) {
         const at = e instanceof MethodGenericError ? e : null
+        const location = at?.unit === undefined ? undefined : [...cache].find(([, u]) => u === at.unit)?.[0]
         diags.push({
           severity: 'error', line: at?.line ?? 1, col: at?.col ?? 1,
+          file: location === undefined || location === entry ? undefined : basename(location), filePath: location,
           message: e instanceof Error ? e.message : String(e),
         })
+        if (location !== undefined) {
+          return { unit: main, entry, files, diags, preludeUnit: prelude ?? undefined }
+        }
+      }
+      const countBeforeExpansion = allFuncs.length
+      for (const [file, u] of cache) {
+        for (const f of u.stmts.filter(isFunc)) if (f.genericInstance) registerFunc(file, f)
+      }
+      if (allFuncs.length !== countBeforeExpansion) {
+        nullUnit.stmts = [...allFuncs, ...allTop]
+        globalNullParams = collectNullArgs(nullUnit)
       }
       for (const [file, u] of cache) {
-        for (const nd of checkNames(u, namesFor(file))) {
+        const functions = diagnosticSources ? funcsFor(file).filter(isFunc).filter((f) => !f.genericInstance).map((f) => f.name) : undefined
+        for (const nd of checkNames(u, namesFor(file), diagnosticSources?.get(file), functions)) {
           diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
         }
         const hiddenTypes = new Set(
@@ -232,13 +291,20 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     }
   }
 
+  // Unity 每次只输出入口文件，将本次用到的外部泛型实例带进该文件。
+  const unityInstances: Stmt[] = []
   // files 里除了 entry 都是依赖；按加载顺序取它们的声明与函数
   for (const f of files) {
     if (f === entry) continue
     const dep = cache.get(f)
     if (dep === undefined) continue
     extDecls.push(...dep.decls)
-    extFuncs.push(...dep.stmts.filter(isFunc))
+    for (const fn of dep.stmts.filter(isFunc)) {
+      extFuncs.push(fn)
+      if (options.unity && fn.genericInstance) {
+        unityInstances.push({ ...fn, genericOrigin: relative(dirname(entry), f).replace(/\\/g, '/') })
+      }
+    }
   }
   extFuncs.push(...main.stmts.filter(isFunc))
 
@@ -253,7 +319,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     entry,
     files,
     diags,
-    entryUnit: main,
+    entryUnit: unityInstances.length === 0 ? main : { ...main, stmts: [...main.stmts, ...unityInstances] },
     preludeUnit: prelude ?? undefined,
   }
 }

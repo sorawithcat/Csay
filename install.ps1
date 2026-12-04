@@ -3,7 +3,10 @@ param(
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'Csay'),
     [switch]$NoPath,
     [switch]$NoAssociation,
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    [switch]$BackupExisting,
+    [switch]$KeepIntegration,
+    [string]$RestoreBackup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,9 +28,61 @@ function Get-NodeVersion([string]$Exe) {
     }
 }
 
+$directories = @('src', 'tools', 'docs', 'editors', 'selfhost', 'examples', 'tests')
+$files = @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat', '接入Unity.bat')
+$programItems = $directories + $files + @('bin')
+$backups = Join-Path $Prefix 'backups'
+
+function Backup-ProgramFiles {
+    $backup = Join-Path $backups (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+    New-Item -ItemType Directory -Path $backup | Out-Null
+    Write-Step "正在备份现有程序：$backup"
+    foreach ($name in $programItems) {
+        $previous = Join-Path $Prefix $name
+        if (Test-Path -LiteralPath $previous) { Copy-Item -LiteralPath $previous -Destination $backup -Recurse }
+    }
+    Write-Step "备份已完成：$backup"
+    return $backup
+}
+
+function Restore-ProgramFiles([string]$Backup) {
+    foreach ($name in $programItems) {
+        $target = Join-Path $Prefix $name
+        $saved = Join-Path $Backup $name
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        if (Test-Path -LiteralPath $saved) { Copy-Item -LiteralPath $saved -Destination $Prefix -Recurse }
+    }
+}
+
+function Undo-ProgramChange([string]$Backup, $Failure) {
+    try {
+        Restore-ProgramFiles $Backup
+    } catch {
+        throw "操作失败：$($Failure.Exception.Message)。自动恢复失败：$($_.Exception.Message)。备份目录：$Backup"
+    }
+    Write-Step "已恢复操作前的程序文件：$Backup"
+    throw $Failure
+}
+
 Write-Step "安装目录：$Prefix"
 
-$required = @('src\cli.ts', 'tools\tcc\tcc.exe', 'tools\editor-workspace.mjs', 'selfhost\编译器.csay', 'editors\Unity\CsayImporter.cs')
+if ($RestoreBackup) {
+    $selectedBackup = (Get-Item -LiteralPath $RestoreBackup).FullName
+    if ((Split-Path -Parent $selectedBackup) -ine $backups -or
+        -not (Test-Path -LiteralPath (Join-Path $selectedBackup 'bin\csay.cmd') -PathType Leaf)) {
+        throw '请选择这个 Csay 安装目录的 backups 中的一份完整备份。'
+    }
+    $current = Backup-ProgramFiles
+    try {
+        Restore-ProgramFiles $selectedBackup
+    } catch {
+        Undo-ProgramChange $current $_
+    }
+    Write-Step "已恢复程序文件：$selectedBackup"
+    return
+}
+
+$required = @('src\cli.ts', 'tools\tcc\tcc.exe', 'tools\editor-workspace.mjs', 'tools\csay-setup-ui.ps1', 'tools\unity-project.ps1', 'tools\windows-path-dialog.ps1', 'selfhost\编译器.csay', 'editors\Unity\CsayImporter.cs')
 foreach ($rel in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $Source $rel))) {
         throw "安装包不完整：缺少 $rel"
@@ -35,7 +90,16 @@ foreach ($rel in $required) {
 }
 
 # 复制编译器、文档与工具。node_modules 不需要，项目没有运行时依赖。
-$directories = @('src', 'tools', 'docs', 'editors', 'selfhost', 'examples', 'tests')
+$existing = Test-Path -LiteralPath (Join-Path $Prefix 'bin\csay.cmd') -PathType Leaf
+if ($KeepIntegration -and $existing) {
+    $NoPath = $true
+    $NoAssociation = $true
+    $NoShortcut = $true
+}
+if (-not $existing -and (Test-Path -LiteralPath $Prefix -PathType Container) -and
+    (Get-ChildItem -LiteralPath $Prefix -Force | Select-Object -First 1)) {
+    throw '所选目录不是已有 Csay 安装，并且含有其他文件。请选择空目录或原 Csay 安装目录。'
+}
 if ($Source.TrimEnd('\') -eq $Prefix.TrimEnd('\')) { throw '请把 Csay 安装到解压目录之外。' }
 foreach ($item in $directories) {
     $from = (Join-Path $Source $item) + '\'
@@ -92,41 +156,49 @@ if (($selectedNodeVersion.Major -eq 22 -and $selectedNodeVersion.Minor -lt 18) -
 }
 
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
-foreach ($item in $directories) {
-    $from = Join-Path $Source $item
-    if (-not (Test-Path -LiteralPath $from)) { continue }
-    $to = Join-Path $Prefix $item
-    if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
-    Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
-}
-foreach ($file in @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat', '接入Unity.bat')) {
-    $from = Join-Path $Source $file
-    if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $Prefix -Force }
-}
-
 # 启动器
 $bin = Join-Path $Prefix 'bin'
-New-Item -ItemType Directory -Force -Path $bin | Out-Null
 $launcher = Join-Path $bin 'csay.cmd'
+$editorLauncher = Join-Path $bin 'csay-editor.cmd'
 $nodeCommand = 'node'
 if ($nodeExe -like "$Prefix*") { $nodeCommand = '"%~dp0..\node\node.exe"' }
-$launcherText = @"
+$backup = if ($BackupExisting -and $existing) { Backup-ProgramFiles }
+try {
+    Write-Step '正在复制程序文件'
+    foreach ($item in $directories) {
+        $from = Join-Path $Source $item
+        if (-not (Test-Path -LiteralPath $from)) { continue }
+        $to = Join-Path $Prefix $item
+        if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
+        Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
+    }
+    foreach ($file in $files) {
+        $from = Join-Path $Source $file
+        if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $Prefix -Force }
+    }
+    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    $launcherText = @"
 @echo off
 setlocal
 chcp 65001 >nul
 $nodeOptions
 $nodeCommand "%~dp0..\src\cli.ts" %*
+exit /b %errorlevel%
 "@
-Set-Content -LiteralPath $launcher -Value $launcherText -Encoding ASCII
-$editorLauncher = Join-Path $bin 'csay-editor.cmd'
-$editorText = @"
+    Set-Content -LiteralPath $launcher -Value $launcherText -Encoding ASCII
+    $editorText = @"
 @echo off
 setlocal
 chcp 65001 >nul
 $nodeOptions
 $nodeCommand "%~dp0..\tools\editor.mjs" %*
+exit /b %errorlevel%
 "@
-Set-Content -LiteralPath $editorLauncher -Value $editorText -Encoding ASCII
+    Set-Content -LiteralPath $editorLauncher -Value $editorText -Encoding ASCII
+} catch {
+    if ($backup) { Undo-ProgramChange $backup $_ }
+    throw
+}
 
 # 用户 PATH
 if (-not $NoPath) {

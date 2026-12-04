@@ -1,8 +1,9 @@
 // Csay 编辑器：状态与编辑器实例
 var cmhost = document.getElementById('cmhost');
 var tabsEl = document.getElementById('tabs');
+var panelCmhost = document.getElementById('panelCmhost');
+var panelTabsEl = document.getElementById('panelTabs');
 var treeEl = document.getElementById('tree');
-var fileTitle = document.getElementById('fileTitle');
 var folderTitle = document.getElementById('folderTitle');
 var statusEl = document.getElementById('status');
 var welcome = document.getElementById('welcome');
@@ -25,14 +26,18 @@ var PROJECT = null;
 var PROJECT_PATH = '';
 var PROJECT_EXISTS = false;
 var LAST_PROJECT_ERROR = '';
-var WORKSPACE_SOURCES = [];
-var WORKSPACE_PRIVATE_NAMES = {};
-var WORKSPACE_GLOBALS = [];
 var SESSION_KEY = 'csay.editor.session.v1';
 var modalResolve = null;
 var modalInputMode = false;
 var loading = false;
-var checkTimer = null;
+
+var csayQuotePairs = { '"': '"', "'": "'", '“': '”', '‘': '’', '＂': '＂', '＇': '＇' };
+var csayCodeAliases = {
+  '（': '(', '）': ')', '［': '[', '］': ']', '【': '[', '】': ']',
+  '｛': '{', '｝': '}', '「': '{', '」': '}', '＜': '<', '＞': '>', '《': '<', '》': '>',
+  '，': ',', '、': ',', '；': ';', '。': ';', '：': ':', '＝': '=', '？': '?', '．': '.',
+  '＋': '+', '－': '-', '＊': '*', '／': '/', '％': '%', '！': '!', '＆': '&', '｜': '|', '×': '*', '÷': '/'
+};
 
 CodeMirror.defineMode('csay', function () {
   var types = {
@@ -44,13 +49,40 @@ CodeMirror.defineMode('csay', function () {
   var mods = { '公开': 1, '私有': 1, '保护': 1, '内部': 1, '静态': 1, '虚拟': 1, '覆盖': 1 };
   var ctl = { '若': 1, '否则若': 1, '否则': 1, '选择': 1, '情况': 1, '默认': 1, '循环': 1, '遍历': 1, '只要': 1, '做': 1, '在': 1, '返回': 1, '跳出': 1, '跳过': 1, '区域': 1, '使用': 1, '命名空间': 1, '试': 1, '捕获': 1, '最终': 1, '抛出': 1 };
   var atoms = { '新': 1, '空': 1, '真': 1, '假': 1, '自': 1, '基': 1, '取': 1, '写': 1 };
+
+  function readBlockComment(stream, state) {
+    while (!stream.eol()) {
+      if (stream.match(/^[*＊][/／]/)) { state.blockComment = false; break; }
+      stream.next();
+    }
+    return 'comment';
+  }
+
+  function readLiteral(stream, state) {
+    while (!stream.eol()) {
+      if (stream.match(state.quote)) { state.quote = ''; break; }
+      var ch = stream.next();
+      if (ch === '\\' && state.quote !== '"""') stream.next();
+    }
+    return 'string';
+  }
+
   return {
-    token: function (stream) {
+    startState: function () { return { blockComment: false, lineComment: false, quote: '' }; },
+    token: function (stream, state) {
+      if (stream.sol()) {
+        state.lineComment = false;
+        if (state.quote !== '"""') state.quote = '';
+      }
+      if (state.blockComment) return readBlockComment(stream, state);
+      if (state.quote) return readLiteral(stream, state);
       if (stream.eatSpace()) return null;
-      if (stream.match('//')) { stream.skipToEnd(); return 'comment'; }
-      if (stream.match(/'(?:\\.|[^'\\])*'/)) return 'string';
-      if (stream.match(/\$?"(?:\\.|[^"\\])*"/)) return 'string';
-      if (stream.match(/\d+(?:\.\d+)?/)) return 'number';
+      if (stream.match(/^[/／]{2}/)) { state.lineComment = true; stream.skipToEnd(); return 'comment'; }
+      if (stream.match(/^[/／][*＊]/)) { state.blockComment = true; return readBlockComment(stream, state); }
+      if (stream.match('"""')) { state.quote = '"""'; return readLiteral(stream, state); }
+      var literal = stream.match(/^(?:[$＄](?=["“＂]))?(["'“‘＂＇])/);
+      if (literal) { state.quote = csayQuotePairs[literal[1]]; return readLiteral(stream, state); }
+      if (stream.match(/^\d+(?:[.．]\d+)?/)) return 'number';
       var word = stream.match(/[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*/);
       if (word) {
         if (types[word]) return 'type';
@@ -66,15 +98,40 @@ CodeMirror.defineMode('csay', function () {
   };
 });
 
-var cm = CodeMirror(cmhost, {
-  value: '',
-  mode: 'csay',
-  lineNumbers: true,
-  lineWrapping: false,
-  indentUnit: 4,
-  tabSize: 4,
-  indentWithTabs: false,
-  smartIndent: true,
-  viewportMargin: 10,
-  theme: 'csay'
-});
+function createDockEditor(host) {
+  var editor = CodeMirror(host, {
+    value: '',
+    mode: 'csay',
+    indentWithTabs: false,
+    theme: 'csay'
+  });
+  editor.state.csayTab = null;
+  return editor;
+}
+
+var mainEditor = createDockEditor(cmhost);
+var panelEditor = null;
+var cm = mainEditor;
+
+// 类型提示使用等长的代码副本，保留光标偏移和字面内容。
+function editorAnalysisText(text, maskLiterals) {
+  var punctuation = /[（）［］【】｛｝「」＜＞《》，、；。：＝？．＋－＊／％！＆｜×÷]/g;
+  if (!maskLiterals && text.search(punctuation) < 0) return text;
+  var mode = CodeMirror.getMode({}, 'csay');
+  var state = CodeMirror.startState(mode);
+  return text.split('\n').map(function (line) {
+    var stream = new CodeMirror.StringStream(line);
+    var pieces = [];
+    while (!stream.eol()) {
+      stream.start = stream.pos;
+      var type = mode.token(stream, state);
+      var value = stream.current();
+      if (type === 'comment' || type === 'string') {
+        pieces.push(maskLiterals ? value.replace(/[^\t ]/g, ' ') : value);
+      } else {
+        pieces.push(value.replace(punctuation, function (ch) { return csayCodeAliases[ch]; }));
+      }
+    }
+    return pieces.join('');
+  }).join('\n');
+}

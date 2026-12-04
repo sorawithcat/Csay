@@ -1,11 +1,13 @@
-// 方法级泛型的编译期单态化：只处理显式写出类型实参的调用，例如 对象.取<整数>(值)。
-// 类/结构上的泛型由 generics.ts 处理；这里专门把泛型方法展开成普通方法。
+// 泛型函数和方法的编译期单态化。类和结构的泛型另由 generics.ts 展开。
 import type {
   CompilationUnit, Decl, TypeRef, Expr, Stmt, Member, Param,
 } from './ast.ts'
+import { LIST_QUERIES, TEXT_QUERIES } from './stdlib.ts'
+import { arrangeArguments } from './arguments.ts'
 
 type Owner = Extract<Decl, { kind: 'class' | 'struct' | 'interface' }>
 type Method = Extract<Member, { kind: 'method' }>
+type TopFunction = Extract<Stmt, { kind: 'localFunc' }>
 type TypeEnv = Map<string, TypeRef>
 
 interface Template {
@@ -13,15 +15,24 @@ interface Template {
   method: Method
 }
 
+interface FunctionTemplate {
+  fn: TopFunction
+  unit: CompilationUnit
+  parameters: string[]
+  instances: Map<string, TopFunction>
+}
+
 export class MethodGenericError extends Error {
   line: number
   col: number
+  unit?: CompilationUnit
 
-  constructor(message: string, line: number, col: number) {
+  constructor(message: string, line: number, col: number, unit?: CompilationUnit) {
     super(message)
     this.name = 'MethodGenericError'
     this.line = line
     this.col = col
+    this.unit = unit
   }
 }
 
@@ -48,7 +59,7 @@ function mangle(t: TypeRef): string {
 
 function substType(t: TypeRef, env: TypeEnv): TypeRef {
   if (t.kind === 'array') return { ...t, elem: substType(t.elem, env) }
-  if (env.has(t.name) && t.typeArgs.length === 0) return substType(env.get(t.name)!, env)
+  if (env.has(t.name) && t.typeArgs.length === 0) return cloneType(env.get(t.name)!)
   return { ...t, typeArgs: t.typeArgs.map((a) => substType(a, env)) }
 }
 
@@ -84,6 +95,8 @@ function substExpr(e: Expr, env: TypeEnv): void {
       for (const a of e.args) substExpr(a, env)
       if (e.typeArgs !== undefined) e.typeArgs = e.typeArgs.map((a) => substType(a, env))
       return
+    case 'named': substExpr(e.value, env); return
+    case 'byref': substExpr(e.expr, env); return
     case 'member': substExpr(e.target, env); return
     case 'index': substExpr(e.target, env); substExpr(e.index, env); return
     case 'copy':
@@ -93,6 +106,7 @@ function substExpr(e: Expr, env: TypeEnv): void {
     case 'new':
       e.type = substType(e.type, env)
       for (const a of e.args) substExpr(a, env)
+      for (const init of e.inits ?? []) substExpr(init.value, env)
       return
     case 'array': for (const a of e.elems) substExpr(a, env); return
     case 'paren': substExpr(e.expr, env); return
@@ -148,6 +162,7 @@ function substStmt(s: Stmt, env: TypeEnv): void {
       for (const c of s.catches) {
         c.type = substType(c.type, env)
         substStmt(c.body, env)
+        if (c.filter != null) substExpr(c.filter, env)
       }
       if (s.fin !== null) substStmt(s.fin, env)
       return
@@ -155,7 +170,10 @@ function substStmt(s: Stmt, env: TypeEnv): void {
     case 'using': substExpr(s.target, env); substStmt(s.body, env); return
     case 'localFunc':
       s.ret = substType(s.ret, env)
-      for (const p of s.params) p.type = substType(p.type, env)
+      for (const p of s.params) {
+        p.type = substType(p.type, env)
+        if (p.def !== null) substExpr(p.def, env)
+      }
       substStmt(s.body, env)
       return
     default: return
@@ -241,10 +259,11 @@ interface InferScope {
   vars: Map<string, TypeRef>
   funcs: Map<string, FuncSig[]>
   owner: Owner | null
+  unit?: CompilationUnit
 }
 
 function childScope(scope: InferScope): InferScope {
-  return { vars: new Map(scope.vars), funcs: scope.funcs, owner: scope.owner }
+  return { ...scope, vars: new Map(scope.vars) }
 }
 
 function unify(param: TypeRef, actual: TypeRef, params: string[], inferred: Map<string, TypeRef>): boolean {
@@ -267,7 +286,13 @@ function unify(param: TypeRef, actual: TypeRef, params: string[], inferred: Map<
 }
 
 function unwrap(e: Expr): Expr {
-  return e.kind === 'named' ? e.value : e
+  if (e.kind === 'named') return unwrap(e.value)
+  return e.kind === 'byref' ? e.expr : e
+}
+
+function containsTypeParam(type: TypeRef, parameters: string[]): boolean {
+  if (type.kind === 'array') return containsTypeParam(type.elem, parameters)
+  return parameters.includes(type.name) || type.typeArgs.some((t) => containsTypeParam(t, parameters))
 }
 
 function fieldType(owners: Map<string, Owner>, ownerName: string, name: string): TypeRef | null {
@@ -289,14 +314,19 @@ function builtinType(name: string, e: Extract<Expr, { kind: 'call' }>, scope: In
 }
 
 export function expandMethodGenerics(units: CompilationUnit[]): void {
+  const listQueries = new WeakSet<Expr>()
   const owners: Owner[] = []
-  const collectOwners = (decls: Decl[]): void => {
+  const ownerUnits = new Map<Owner, CompilationUnit>()
+  const collectOwners = (decls: Decl[], unit: CompilationUnit): void => {
     for (const d of decls) {
-      if (d.kind === 'namespace') collectOwners(d.decls)
-      else if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface') owners.push(d)
+      if (d.kind === 'namespace') collectOwners(d.decls, unit)
+      else if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface') {
+        owners.push(d)
+        ownerUnits.set(d, unit)
+      }
     }
   }
-  for (const u of units) collectOwners(u.decls)
+  for (const u of units) collectOwners(u.decls, u)
   const ownerByName = new Map(owners.map((o) => [o.name, o]))
 
   const templates = new Map<string, Template[]>()
@@ -308,7 +338,42 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
       templates.set(m.name, list)
     }
   }
-  if (templates.size === 0) return
+  if (templates.size === 0 && !units.some((unit) =>
+    unit.stmts.some((s) => s.kind === 'localFunc' && s.typeParams?.length))) return
+  const genericFunctions = new Map<string, FunctionTemplate[]>()
+  const ordinaryFunctions: { fn: TopFunction; unit: CompilationUnit }[] = []
+  const usedFunctionNames = new Set<string>()
+  for (const unit of units) {
+    for (const s of unit.stmts) {
+      if (s.kind === 'var') usedFunctionNames.add(s.name)
+      if (s.kind !== 'localFunc') continue
+      usedFunctionNames.add(s.name)
+      if (!s.typeParams?.length) {
+        ordinaryFunctions.push({ fn: s, unit })
+        continue
+      }
+      const declared = genericFunctions.get(s.name) ?? []
+      const isPrivate = s.modifiers?.includes('私有') === true
+      if (declared.some((t) => t.unit === unit || (!isPrivate && !t.fn.modifiers?.includes('私有')))) {
+        throw new MethodGenericError(`泛型函数「${s.name}」只能有一个可见声明`, s.line, s.col, unit)
+      }
+      declared.push({ fn: s, unit, parameters: s.typeParams, instances: new Map() })
+      genericFunctions.set(s.name, declared)
+    }
+  }
+  const functionReturns = new Map<string, TypeRef>()
+  let functionDepth = 0
+
+  const visibleFunctions = (unit: CompilationUnit | undefined): Map<string, FuncSig[]> => {
+    const out = new Map<string, FuncSig[]>()
+    for (const entry of ordinaryFunctions) {
+      if (entry.unit !== unit && (genericFunctions.size === 0 || entry.fn.modifiers?.includes('私有'))) continue
+      const overloads = out.get(entry.fn.name) ?? []
+      overloads.push(entry.fn)
+      out.set(entry.fn.name, overloads)
+    }
+    return out
+  }
 
   const typeOfExpr = (e: Expr, scope: InferScope): TypeRef | null => {
     const v = unwrap(e)
@@ -350,6 +415,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
         return null
       }
       case 'binary': {
+        if (v.op === '..') return { ...named('列表', v.line, v.col), typeArgs: [named('整数', v.line, v.col)] }
         if (['==', '!=', '<', '<=', '>', '>=', '&&', '||'].includes(v.op)) return named('真假', v.line, v.col)
         if (v.op === '??') return typeOfExpr(v.left, scope)
         const l = typeOfExpr(v.left, scope)
@@ -388,8 +454,118 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
     return list.filter((t) => t.owner.name === receiver.name)
   }
 
+  function specializeFunction(
+    template: FunctionTemplate, args: TypeRef[], call: Expr, caller: InferScope,
+  ): TopFunction {
+    const key = args.map(typeKey).join(',')
+    const existing = template.instances.get(key)
+    if (existing !== undefined) return existing
+    const fn = template.fn
+    const env = new Map(template.parameters.map((parameter, index) => [parameter, args[index]]))
+    for (const [parameter, actual] of env) {
+      for (const constraint of fn.typeConstraints?.[parameter] ?? []) {
+        const expected = substType(constraint, env)
+        if (!satisfiesConstraint(actual, expected, ownerByName)) {
+          throw new MethodGenericError(
+            `类型实参「${typeKey(actual)}」不满足泛型参数「${parameter}」的约束「${typeKey(expected)}」`,
+            call.line, call.col, caller.unit,
+          )
+        }
+      }
+    }
+    if (functionDepth === 64) {
+      throw new MethodGenericError('泛型函数反复使用新的类型实参，无法完成展开', call.line, call.col, caller.unit)
+    }
+    const base = `${fn.name}__${args.map(mangle).join('_')}`
+    let name = base
+    let suffix = 2
+    while (usedFunctionNames.has(name)) name = `${base}_${suffix++}`
+    usedFunctionNames.add(name)
+    const clone: TopFunction = {
+      ...structuredClone(fn), name, typeParams: undefined, typeConstraints: undefined, genericInstance: true,
+    }
+    substStmt(clone, env)
+    template.instances.set(key, clone)
+    functionReturns.set(name, clone.ret)
+    template.unit.stmts.push(clone)
+    const scope: InferScope = { owner: null, unit: template.unit, vars: new Map(), funcs: visibleFunctions(template.unit) }
+    for (const s of template.unit.stmts) if (s.kind === 'var') scope.vars.set(s.name, s.type)
+    for (const param of clone.params) scope.vars.set(param.name, param.type)
+    functionDepth++
+    try {
+      walkInferStmt(clone.body, scope)
+    } finally {
+      functionDepth--
+    }
+    return clone
+  }
+
+  function callGenericFunction(e: Extract<Expr, { kind: 'call' }>, scope: InferScope): TypeRef | undefined {
+    if (e.callee.kind !== 'name' || scope.vars.has(e.callee.name)) return undefined
+    const name = e.callee.name
+    const specializedReturn = functionReturns.get(name)
+    if (specializedReturn !== undefined) return specializedReturn
+    const candidates = genericFunctions.get(name)
+    if (candidates === undefined) return undefined
+    const template = candidates.find((candidate) => candidate.unit === scope.unit)
+      ?? candidates.find((candidate) => !candidate.fn.modifiers?.includes('私有'))
+    if (template === undefined) {
+      if (e.typeArgs !== undefined) {
+        throw new MethodGenericError(`泛型函数「${name}」是另一个文件的私有函数`, e.line, e.col, scope.unit)
+      }
+      return undefined
+    }
+
+    const arranged = (params: Param[]) => arrangeArguments(e.args, params.map((p) => p.name), params.map((p) => p.def))
+    if (e.typeArgs === undefined) {
+      const ordinary = scope.funcs.get(name)?.find((fn) => {
+        const bound = arranged(fn.params)
+        if (bound.error !== undefined || bound.args.length > fn.params.length ||
+            bound.args.length < fn.params.filter((p) => p.def === null).length) return false
+        return bound.args.every((arg, index) => {
+          const actual = typeOfExpr(arg, scope)
+          return actual !== null && typeKey(actual) === typeKey(fn.params[index].type)
+        })
+      })
+      if (ordinary !== undefined) return ordinary.ret
+    }
+
+    const { params } = template.fn
+    const { parameters } = template
+    const bound = arranged(params)
+    if (bound.error !== undefined || bound.args.length > params.length ||
+        bound.args.length < params.filter((p) => p.def === null).length) {
+      throw new MethodGenericError(`泛型函数「${name}」的实参不匹配${bound.error ? '。' + bound.error : ''}`, e.line, e.col, scope.unit)
+    }
+    let args = e.typeArgs
+    if (args !== undefined && args.length !== parameters.length) {
+      throw new MethodGenericError(`泛型函数「${name}」需要 ${parameters.length} 个类型实参`, e.line, e.col, scope.unit)
+    }
+    if (args === undefined) {
+      const inferred: TypeEnv = new Map()
+      for (let i = 0; i < bound.args.length; i++) {
+        const parameter = params[i].type
+        if (!containsTypeParam(parameter, parameters)) continue
+        const actual = typeOfExpr(bound.args[i], scope)
+        if (actual !== null && !unify(parameter, actual, parameters, inferred)) {
+          throw new MethodGenericError(`泛型函数「${name}」的实参推断出不同或不匹配的类型，请直接指定类型实参`, e.line, e.col, scope.unit)
+        }
+      }
+      if (inferred.size !== parameters.length) {
+        throw new MethodGenericError(`无法推断泛型函数「${name}」的类型实参，请用尖括号指定`, e.line, e.col, scope.unit)
+      }
+      args = parameters.map((p) => inferred.get(p)!)
+    }
+    const clone = specializeFunction(template, args, e, scope)
+    e.callee = { ...e.callee, name: clone.name }
+    e.typeArgs = undefined
+    return clone.ret
+  }
+
   const callType = (e: Extract<Expr, { kind: 'call' }>, scope: InferScope): TypeRef | null => {
     for (const a of e.args) typeOfExpr(a, scope)
+    const topReturn = callGenericFunction(e, scope)
+    if (topReturn !== undefined) return topReturn
     const signatureMatches = (params: Param[]): boolean => {
       for (let i = 0; i < e.args.length; i++) {
         const actual = typeOfExpr(e.args[i], scope)
@@ -399,9 +575,27 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
       }
       return true
     }
-    const candidates = findCallee(e, scope)
     const callName = e.callee.kind === 'name' || e.callee.kind === 'member' ? e.callee.name : null
     const receiverType = e.callee.kind === 'member' ? typeOfExpr(e.callee.target, scope) : null
+    if (callName !== null && TEXT_QUERIES.has(callName) && receiverType?.kind === 'named' && receiverType.name === '文本') {
+      return named(callName === '截取' ? '文本' : '真假', e.line, e.col)
+    }
+    if (callName !== null && LIST_QUERIES.has(callName) && receiverType?.kind === 'named' &&
+        ['列表', '集合', '队列', '栈'].includes(receiverType.name)) {
+      listQueries.add(e)
+      if (callName === '筛选') return receiverType
+      const output = e.typeArgs?.[0]
+      if (callName === '归并') return output ?? null
+      if (callName === '映射' || callName === '分组') {
+        if (output === undefined) return null
+        const base = named('列表', e.line, e.col)
+        if (callName === '映射') return { ...base, typeArgs: [output] }
+        const values = { ...base, typeArgs: receiverType.typeArgs }
+        return { ...named('表', e.line, e.col), typeArgs: [output, values] }
+      }
+      return named('真假', e.line, e.col)
+    }
+    const candidates = findCallee(e, scope)
     if (candidates.length === 0) {
       if (callName !== null) {
         const sigs = scope.funcs.get(callName)
@@ -526,6 +720,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
         for (const c of s.catches) {
           const inner = childScope(scope)
           inner.vars.set(c.name, c.type)
+          if (c.filter != null) walkInferExpr(c.filter, inner)
           walkInferStmt(c.body, inner)
         }
         if (s.fin !== null) walkInferStmt(s.fin, scope)
@@ -534,6 +729,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
       case 'region': walkInferStmt(s.body, childScope(scope)); return
       case 'using': walkInferExpr(s.target, scope); walkInferStmt(s.body, childScope(scope)); return
       case 'localFunc': {
+        if (s.typeParams?.length) return
         const list = scope.funcs.get(s.name) ?? []
         list.push({ ret: s.ret, params: s.params })
         scope.funcs.set(s.name, list)
@@ -568,6 +764,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
         return
       case 'new':
         for (const a of e.args) walkInferExpr(a, scope)
+        for (const i of e.inits ?? []) walkInferExpr(i.value, scope)
         return
       case 'cast': walkInferExpr(e.expr, scope); return
       case 'array': for (const a of e.elems) walkInferExpr(a, scope); return
@@ -584,18 +781,15 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
   }
 
   const inferForUnit = (u: CompilationUnit): void => {
-    const global: InferScope = { vars: new Map(), funcs: new Map(), owner: null }
-    for (const s of u.stmts) {
-      if (s.kind !== 'localFunc') continue
-      const list = global.funcs.get(s.name) ?? []
-      list.push({ ret: s.ret, params: s.params })
-      global.funcs.set(s.name, list)
+    const global: InferScope = { vars: new Map(), funcs: visibleFunctions(u), owner: null, unit: u }
+    for (const s of [...u.stmts]) {
+      if (s.kind !== 'localFunc' || (!s.typeParams?.length && !s.genericInstance)) walkInferStmt(s, global)
     }
-    for (const s of u.stmts) walkInferStmt(s, global)
   }
 
   const inferForOwner = (owner: Owner): void => {
-    const funcs = new Map<string, FuncSig[]>()
+    const unit = ownerUnits.get(owner)
+    const funcs = genericFunctions.size === 0 ? new Map<string, FuncSig[]>() : visibleFunctions(unit)
     for (const m of owner.members) {
       if (m.kind === 'method') {
         const list = funcs.get(m.name) ?? []
@@ -604,11 +798,13 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
       }
     }
     for (const m of owner.members) {
-      const scope: InferScope = { vars: new Map(), funcs, owner }
+      const scope: InferScope = { vars: new Map(), funcs, owner, unit }
       if (owner.typeParams !== undefined) for (const p of owner.typeParams) scope.vars.set(p, named(p, m.line, m.col))
       const fields = owner.members.filter((x): x is Extract<Member, { kind: 'field' }> => x.kind === 'field')
       for (const f of fields) scope.vars.set(f.name, f.type)
-      if (m.kind === 'method') {
+      if (m.kind === 'field') {
+        if (m.init !== null) walkInferExpr(m.init, scope)
+      } else if (m.kind === 'method') {
         if ((m.typeParams?.length ?? 0) > 0) continue
         for (const p of m.params) scope.vars.set(p.name, p.type)
         if (m.body !== null) walkInferStmt(m.body, scope)
@@ -671,7 +867,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
       list.push({ ret: m.ret, params: m.params })
       cloneFuncs.set(m.name, list)
     }
-    const cloneScope: InferScope = { vars: new Map(), funcs: cloneFuncs, owner: tpl.owner }
+    const cloneScope: InferScope = { vars: new Map(), funcs: cloneFuncs, owner: tpl.owner, unit: ownerUnits.get(tpl.owner) }
     for (const f of tpl.owner.members) if (f.kind === 'field') cloneScope.vars.set(f.name, f.type)
     for (const p of clone.params) cloneScope.vars.set(p.name, p.type)
     if (clone.body !== null) walkInferStmt(clone.body, cloneScope)
@@ -682,7 +878,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
   }
 
   function visitExpr(e: Expr): void {
-    if (e.kind === 'call' && e.typeArgs !== undefined) {
+    if (e.kind === 'call' && e.typeArgs !== undefined && !listQueries.has(e)) {
       const name = e.callee.kind === 'name' || e.callee.kind === 'member' ? e.callee.name : null
       const list = name === null ? undefined : templates.get(name)
       const tpl = list?.find((t) => t.method.params.length >= e.args.length)
@@ -699,7 +895,7 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
   }
 
   for (const u of units) {
-    for (const s of u.stmts) walkStmt(s, visitExpr)
+    for (const s of u.stmts) if (s.kind !== 'localFunc' || !s.typeParams?.length) walkStmt(s, visitExpr)
     for (const owner of owners) {
       for (const m of owner.members) {
         if (m.kind === 'field' && m.init !== null) walkExpr(m.init, visitExpr)
@@ -721,4 +917,5 @@ export function expandMethodGenerics(units: CompilationUnit[]): void {
   for (const owner of owners) {
     owner.members = owner.members.filter((m) => m.kind !== 'method' || (m.typeParams?.length ?? 0) === 0)
   }
+  for (const u of units) u.stmts = u.stmts.filter((s) => s.kind !== 'localFunc' || !s.typeParams?.length)
 }

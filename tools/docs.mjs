@@ -1,12 +1,13 @@
-// Csay 文档页：把 docs/手册/*.md 渲染成带分类、编号和可编辑示例的文档。
+// Csay 文档页：把 docs/手册/ 下的 Markdown 渲染成带分类、编号和可编辑示例的文档。
 // 只处理本站用到的 Markdown 子集，不引第三方依赖。
 
 import { readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DOCS_DIR = join(ROOT, 'docs', '手册')
+const CONTENTS_PATH = join(DOCS_DIR, '00-导读.md')
 const REFERENCE_FILES = ['语言规范.md', 'EBNF与词法-v1.md', '未来计划.md']
 const CSS_PATH = join(ROOT, 'tools', 'docs.css')
 const JS_PATH = join(ROOT, 'tools', 'docs.js')
@@ -107,20 +108,29 @@ function splitRow(row) {
   return cells
 }
 
-function tableBlock(rows, resolveHref) {
+function sourceRange(start, end) {
+  return ' data-md-start="' + start + '" data-md-end="' + end + '"'
+}
+
+function tableBlock(rows, resolveHref, firstLine) {
   const cells = rows.map(splitRow)
   let head = ''
   let body = cells
+  let offset = 0
+  const rowAttributes = (index) => firstLine === undefined ? '' : sourceRange(firstLine + index, firstLine + index + 1)
   if (cells.length >= 2 && cells[1].every((c) => /^:?-{2,}:?$/.test(c))) {
-    head = '<thead><tr>' + cells[0].map((c) => '<th>' + inline(c, resolveHref) + '</th>').join('') + '</tr></thead>'
+    head = '<thead><tr' + rowAttributes(0) + '>' + cells[0].map((c) => '<th>' + inline(c, resolveHref) + '</th>').join('') + '</tr></thead>'
     body = cells.slice(2)
+    offset = 2
   }
-  const bodyHtml = body.map((row) => '<tr>' + row.map((c) => '<td>' + inline(c, resolveHref) + '</td>').join('') + '</tr>').join('')
+  const bodyHtml = body.map((row, index) => '<tr' + rowAttributes(index + offset) + '>' +
+    row.map((c) => '<td>' + inline(c, resolveHref) + '</td>').join('') + '</tr>').join('')
   return '<div class="table-wrap"><table>' + head + '<tbody>' + bodyHtml + '</tbody></table></div>'
 }
 
-function startsBlock(line) {
-  return /^```/.test(line) || /^#{2,4}\s/.test(line) || /^\|/.test(line) ||
+function startsBlock(line, preview) {
+  const heading = preview ? /^#{1,6}\s/ : /^#{2,4}\s/
+  return /^```/.test(line) || heading.test(line) || (preview && /^\s*<!--/.test(line)) || /^\|/.test(line) ||
     /^>\s?/.test(line) || /^---+\s*$/.test(line) || /^(\s*)([-*]|\d+\.)\s+/.test(line)
 }
 
@@ -128,8 +138,8 @@ function startsBlock(line) {
  * 简易 Markdown → HTML。
  * 标题自动编号（章.节），并收集侧栏用的二级标题。
  */
-function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
-  const lines = source.split(/\r?\n/)
+function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true, preview = false) {
+  const lines = source.split(/\r\n?|\n/)
   const out = []
   const sections = []
   let demoNo = 0
@@ -137,6 +147,7 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
   let h3No = 0
   let i = 0
   const usedIds = new Map()
+  const range = (start, end) => preview ? sourceRange(start, end) : ''
 
   const anchor = (id) => '<a class="anchor" href="#' + id + '" aria-label="本节链接">#</a>'
   const headingId = (title) => {
@@ -147,8 +158,14 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
   }
 
   while (i < lines.length) {
+    const start = i
     const line = lines[i]
     if (!line.trim()) { i++; continue }
+
+    if (preview && /^\s*<!--/.test(line)) {
+      while (i < lines.length && !lines[i++].includes('-->')) {}
+      continue
+    }
 
     if (/^```/.test(line)) {
       const info = line.slice(3).trim()
@@ -161,9 +178,13 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
         code.push(lines[i])
         i++
       }
+      const codeEnd = i
       if (i < lines.length) i++
       const text = code.join('\n')
-      if (lang === 'csay') {
+      if (preview) {
+        const block = staticBlock(text, lang === 'csay-unity' || lang === 'csay-static' ? 'csay' : lang)
+        out.push(block.replace(/^<pre/, '<pre' + range(start + 1, Math.max(start + 2, codeEnd))))
+      } else if (lang === 'csay') {
         demoNo++
         out.push(demoBlock(text, title, demoNo))
       } else if (lang === 'csay-unity') {
@@ -179,7 +200,7 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
       continue
     }
 
-    const heading = line.match(/^(#{2,4})\s+(.*)$/)
+    const heading = line.match(preview ? /^(#{1,6})\s+(.*)$/ : /^(#{2,4})\s+(.*)$/)
     if (heading) {
       const level = heading[1].length
       const title = heading[2]
@@ -189,15 +210,15 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
         h3No = 0
         const num = numberHeadings ? chapterNo + '.' + h2No : ''
         sections.push({ id, num, title })
-        out.push('<h2 id="' + id + '">' + (num ? '<span class="h-no">' + num + '</span>' : '') +
+        out.push('<h2 id="' + id + '"' + range(start, start + 1) + '>' + (num ? '<span class="h-no">' + num + '</span>' : '') +
           inline(title, resolveHref) + anchor(id) + '</h2>')
       } else if (level === 3) {
         h3No++
         const num = numberHeadings ? chapterNo + '.' + (h2No || 1) + '.' + h3No : ''
-        out.push('<h3 id="' + id + '">' + (num ? '<span class="h-no">' + num + '</span>' : '') +
+        out.push('<h3 id="' + id + '"' + range(start, start + 1) + '>' + (num ? '<span class="h-no">' + num + '</span>' : '') +
           inline(title, resolveHref) + anchor(id) + '</h3>')
       } else {
-        out.push('<h4 id="' + id + '">' + inline(title, resolveHref) + anchor(id) + '</h4>')
+        out.push('<h' + level + ' id="' + id + '"' + range(start, start + 1) + '>' + inline(title, resolveHref) + anchor(id) + '</h' + level + '>')
       }
       i++
       continue
@@ -209,7 +230,7 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
         rows.push(lines[i])
         i++
       }
-      out.push(tableBlock(rows, resolveHref))
+      out.push(tableBlock(rows, resolveHref, preview ? start : undefined))
       continue
     }
 
@@ -219,12 +240,12 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
         quote.push(lines[i].replace(/^>\s?/, ''))
         i++
       }
-      out.push('<div class="note">' + inline(quote.join(' '), resolveHref) + '</div>')
+      out.push('<div class="note"' + range(start, i) + '>' + inline(quote.join(' '), resolveHref) + '</div>')
       continue
     }
 
     if (/^---+\s*$/.test(line)) {
-      out.push('<hr>')
+      out.push('<hr' + range(start, start + 1) + '>')
       i++
       continue
     }
@@ -241,20 +262,39 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
       }
       const tag = ordered ? 'ol' : 'ul'
       out.push('<' + tag + ' class="doc-list">' +
-        items.map((item) => '<li>' + inline(item, resolveHref) + '</li>').join('') +
+        items.map((item, index) => '<li' + range(start + index, start + index + 1) + '>' + inline(item, resolveHref) + '</li>').join('') +
         '</' + tag + '>')
       continue
     }
 
     const para = []
-    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i], preview)) {
       para.push(lines[i].trim())
       i++
     }
-    out.push('<p>' + inline(para.join(''), resolveHref) + '</p>')
+    out.push('<p' + range(start, i) + '>' + inline(para.join(preview ? ' ' : ''), resolveHref) + '</p>')
   }
 
   return { html: out.join('\n'), sections }
+}
+
+export function renderMarkdownPreview(source, file) {
+  const resolveHref = (escaped) => {
+    // inline() 已转义行内内容，先还原链接地址，再按 HTML 属性重新转义。
+    const href = escaped.replace(/&(amp|lt|gt|quot);/g, (_, key) => ({ amp: '&', lt: '<', gt: '>', quot: '"' })[key])
+    if (href.startsWith('#')) return escapeHtml(href)
+    if (/^(https?:\/\/|mailto:)/i.test(href)) return escapeHtml(href)
+    if (/^[a-z][\w+.-]*:/i.test(href) || href.startsWith('//')) return '#'
+
+    const hashAt = href.indexOf('#')
+    const fragment = hashAt < 0 ? '' : href.slice(hashAt)
+    const encodedPath = hashAt < 0 ? href : href.slice(0, hashAt)
+    let path
+    try { path = decodeURIComponent(encodedPath) } catch { return '#' }
+    const query = new URLSearchParams({ [/[\\/]$/.test(path) ? 'workspace' : 'file']: resolve(dirname(file), path) })
+    return escapeHtml('/?' + query + fragment)
+  }
+  return renderMarkdown(source, '', resolveHref, false, true).html
 }
 
 function parseDoc(path, groupFallback, kind) {
@@ -266,9 +306,11 @@ function parseDoc(path, groupFallback, kind) {
     .replace(/^#\s+.*$/m, '')
     .replace(/^\s*\n/, '')
   const file = path.split(/[\\/]/).pop()
+  const id = kind === 'tutorial' ? file.replace(/^\d+(?:\.\d+)?[-_]/, '') : file
   return {
-    id: kind === 'tutorial' ? file.replace(/^\d+(?:\.\d+)?[-_]/, '').replace(/\.md$/, '') : file.replace(/\.md$/, ''),
+    id: path === CONTENTS_PATH ? '目录' : id.replace(/\.md$/, ''),
     file,
+    path,
     title: (titleMatch ? titleMatch[1] : file).trim(),
     group: (groupMatch ? groupMatch[1] : groupFallback).trim(),
     kind,
@@ -276,14 +318,44 @@ function parseDoc(path, groupFallback, kind) {
   }
 }
 
+function orderChapters(docs) {
+  const contents = docs.find((doc) => doc.path === CONTENTS_PATH)
+  const ordered = new Map()
+  if (contents) {
+    const byPath = new Map(docs.map((doc) => [doc.path, doc]))
+    let group = contents.body.match(/^##\s+(.+)$/m)?.[1].trim() ?? contents.group
+    ordered.set(contents.path, { ...contents, group })
+    for (const line of contents.body.split(/\r?\n/)) {
+      const heading = line.match(/^##\s+(.+)$/)
+      if (heading) group = heading[1].trim()
+      const link = line.match(/^-\s+\[[^\]]+\]\(([^#)\s]+\.md)\)/)
+      if (!link) continue
+      const path = resolve(DOCS_DIR, decodeURIComponent(link[1]))
+      const chapter = byPath.get(path)
+      if (chapter && !ordered.has(path)) ordered.set(path, { ...chapter, group })
+    }
+  }
+
+  const categories = ['概述', '语言', '类型', '标准库', '工具', '参考', '示例', '更新日志']
+  const rank = (doc) => {
+    const index = categories.indexOf(doc.group)
+    return index < 0 ? categories.length : index
+  }
+  const unlisted = docs.filter((doc) => !ordered.has(doc.path))
+  unlisted.sort((a, b) => rank(a) - rank(b) || a.file.localeCompare(b.file, 'zh'))
+  return [...ordered.values(), ...unlisted]
+}
+
 function loadChapters() {
-  let files = []
+  let paths
   try {
-    files = readdirSync(DOCS_DIR).filter((f) => f.endsWith('.md')).sort()
+    paths = readdirSync(DOCS_DIR, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+      .map((entry) => join(entry.parentPath, entry.name))
   } catch {
     return []
   }
-  const docs = files.map((file) => parseDoc(join(DOCS_DIR, file), '其他', 'tutorial'))
+  const docs = paths.map((path) => parseDoc(path, '其他', path === CONTENTS_PATH ? 'reference' : 'tutorial'))
   for (const file of REFERENCE_FILES) {
     const path = join(ROOT, 'docs', file)
     try {
@@ -291,26 +363,18 @@ function loadChapters() {
     } catch {}
   }
 
-  const categories = ['概述', '语言', '类型', '标准库', '工具', '参考', '示例', '更新日志']
-  const rank = (doc) => {
-    const i = categories.indexOf(doc.group)
-    return i < 0 ? categories.length : i
-  }
-  docs.sort((a, b) => rank(a) - rank(b) || a.file.localeCompare(b.file, 'zh'))
-
-  const byFile = new Map()
-  for (const doc of docs) byFile.set(doc.file, doc)
-  const resolveHref = (href) => {
-    if (/^(https?:|mailto:|#|\/)/.test(href)) return href
-    const [rawPath, hash] = href.split('#')
-    const base = decodeURIComponent(rawPath).split(/[\\/]/).pop()
-    const target = byFile.get(base)
-    if (!target) return href
-    return '/docs/' + encodeURIComponent(target.id) + (hash ? '#' + hash : '')
-  }
-
-  const tutorialOrder = new Map(docs.filter((doc) => doc.kind === 'tutorial').map((doc, i) => [doc, i + 1]))
-  return docs.map((doc) => {
+  const ordered = orderChapters(docs)
+  const byPath = new Map(docs.map((doc) => [doc.path, doc]))
+  const tutorialOrder = new Map(ordered.filter((doc) => doc.kind === 'tutorial').map((doc, i) => [doc, i + 1]))
+  return ordered.map((doc) => {
+    const directory = dirname(doc.path)
+    const resolveHref = (href) => {
+      if (/^(https?:|mailto:|#|\/)/.test(href)) return href
+      const [rawPath, hash] = href.split('#')
+      const target = byPath.get(resolve(directory, decodeURIComponent(rawPath)))
+      if (!target) return href
+      return chapterHref(target) + (hash ? '#' + hash : '')
+    }
     const number = doc.kind === 'tutorial' ? String(tutorialOrder.get(doc)) : ''
     const rendered = renderMarkdown(doc.body, number, resolveHref, doc.kind === 'tutorial')
     return { ...doc, number, html: rendered.html, sections: rendered.sections }
@@ -350,7 +414,7 @@ export function renderDocsPage(chapterId) {
     )
     let html = '<a class="side-link' + (i === index ? ' on' : '') + '" href="' + chapterHref(c) + '" data-search="' + searchText + '">' +
       (c.number ? '<span class="side-no">' + c.number + '.</span>' : '') + escapeHtml(c.title) + '</a>'
-    if (i === index && c.sections.length) {
+    if (i === index && c.path !== CONTENTS_PATH && c.sections.length) {
       html += '<div class="side-sections">' + c.sections.map(sectionLink).join('') + '</div>'
     }
     return html

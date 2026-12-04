@@ -27,11 +27,35 @@ public static class CsayEditor
     private const string CliSettings = "UserSettings/CsayCli.txt";
     private const string InitialGeneration = "UserSettings/CsayGenerate.pending";
     private const string CacheFile = "Library/CsayGeneration.json";
+    private const string GenerationFeedback = "Library/CsayEditorGeneration.json";
+    private const string CompilationFeedback = "Library/CsayEditorCompilation.json";
     private static readonly Regex DiagnosticPattern = new Regex(
         @"^(?:(?:错误|提示)：(?:(?<source>.+?)：)?|C# 后端暂时不支持：)?第\s*(?<line>\d+)\s*行，第\s*(?<column>\d+)\s*列\s*—\s*(?<message>.+)");
     private static readonly HashSet<string> ChangedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private static bool regenerate;
     private static bool forceNext;
+    private static readonly List<EditorDiagnostic> CompilerFeedback = new List<EditorDiagnostic>();
+    private static bool compilerHasErrors;
+
+    [Serializable]
+    private sealed class EditorDiagnostic
+    {
+        public string file;
+        public int line;
+        public int column;
+        public string message;
+        public string severity;
+    }
+
+    [Serializable]
+    private sealed class EditorFeedback
+    {
+        public string state;
+        public string message;
+        public string[] files;
+        public EditorDiagnostic[] diagnostics;
+        public long time;
+    }
 
     [Serializable]
     private sealed class InputStamp
@@ -58,13 +82,76 @@ public static class CsayEditor
         public GeneratedSource[] scripts;
     }
 
-    internal static string ProjectRoot => Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+    private static string AssetsRoot => Path.GetFullPath(Application.dataPath);
+    internal static string ProjectRoot => Path.GetDirectoryName(AssetsRoot);
     internal static bool IsGenerating { get; private set; }
 
     [InitializeOnLoadMethod]
     private static void GenerateAfterSetup()
     {
+        CompilationPipeline.compilationStarted += _ =>
+        {
+            CompilerFeedback.Clear();
+            compilerHasErrors = false;
+            WriteFeedback(CompilationFeedback, "compiling", "Unity 正在编译 C#");
+        };
+        CompilationPipeline.assemblyCompilationFinished += RecordCompilerFeedback;
+        CompilationPipeline.compilationFinished += _ => WriteFeedback(CompilationFeedback,
+            compilerHasErrors ? "error" : "ready", compilerHasErrors ? "Unity 编译有错误" : "Unity 编译完成", diagnostics: CompilerFeedback);
         if (File.Exists(Path.Combine(ProjectRoot, InitialGeneration))) QueueGeneration();
+    }
+
+    private static void WriteFeedback(string relativePath, string state, string message,
+        IEnumerable<string> files = null, IEnumerable<EditorDiagnostic> diagnostics = null)
+    {
+        var path = Path.Combine(ProjectRoot, relativePath);
+        var temporary = path + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(temporary, JsonUtility.ToJson(new EditorFeedback
+            {
+                state = state, message = message, files = files?.ToArray() ?? Array.Empty<string>(),
+                diagnostics = diagnostics?.ToArray() ?? Array.Empty<EditorDiagnostic>(),
+                time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            }));
+            if (File.Exists(path)) File.Replace(temporary, path, null);
+            else File.Move(temporary, path);
+        }
+        catch (IOException error) { Debug.LogWarning($"Csay 编辑器无法记录 Unity 反馈：{error.Message}"); }
+        catch (UnauthorizedAccessException error) { Debug.LogWarning($"Csay 编辑器无法记录 Unity 反馈：{error.Message}"); }
+    }
+
+    private static void RecordCompilerFeedback(string assembly, CompilerMessage[] messages)
+    {
+        foreach (var message in messages)
+        {
+            var isError = message.type == CompilerMessageType.Error;
+            compilerHasErrors |= isError;
+            if (string.IsNullOrEmpty(message.file)) continue;
+            string file;
+            try { file = Path.GetFullPath(Path.Combine(ProjectRoot, message.file)); }
+            catch (ArgumentException) { continue; }
+            catch (NotSupportedException) { continue; }
+            var line = message.line;
+            var csay = file.EndsWith(".csay", StringComparison.OrdinalIgnoreCase);
+            if (!csay)
+            {
+                var path = AssetPath(file);
+                if (!path.StartsWith(OutputDirectory + "/", StringComparison.OrdinalIgnoreCase)) continue;
+                if (File.Exists(file) && ReadOwnership(file, out var owner) && !string.IsNullOrEmpty(owner))
+                {
+                    var source = AssetDatabase.GUIDToAssetPath(owner);
+                    if (!string.IsNullOrEmpty(source)) file = Path.Combine(ProjectRoot, source);
+                }
+                line = 0;
+            }
+            CompilerFeedback.Add(new EditorDiagnostic
+            {
+                file = file, line = line, column = 1, severity = isError ? "error" : "warning",
+                message = csay ? message.message : $"{message.file}:{message.line} · {message.message}"
+            });
+        }
     }
 
     internal static string AssetPath(string file) => Path.GetRelativePath(ProjectRoot, file).Replace('\\', '/');
@@ -110,10 +197,12 @@ public static class CsayEditor
         }
 
         var root = ProjectRoot;
-        var destination = Path.Combine(root, OutputDirectory);
+        var destination = Path.GetFullPath(Path.Combine(root, OutputDirectory));
         var staging = Path.Combine(root, "Temp", "Csay-" + Guid.NewGuid().ToString("N"));
         var interactive = !Application.isBatchMode;
         var reloadLocked = false;
+        var progress = -1;
+        var generatedSuccessfully = false;
         IsGenerating = true;
 
         try
@@ -121,7 +210,7 @@ public static class CsayEditor
             var pending = Path.Combine(root, InitialGeneration);
             force = force || forceNext || File.Exists(pending);
             forceNext = false;
-            var sources = Directory.GetFiles(Application.dataPath, "*.csay", SearchOption.AllDirectories);
+            var sources = Directory.GetFiles(AssetsRoot, "*.csay", SearchOption.AllDirectories);
             Array.Sort(sources, StringComparer.Ordinal);
             var owners = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in sources)
@@ -144,6 +233,7 @@ public static class CsayEditor
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             if (previous != null && selected.Count == 0)
             {
+                WriteFeedback(GenerationFeedback, "ready", "现有 C# 生成文件已是最新", sources);
                 ChangedSources.Clear();
                 return;
             }
@@ -160,9 +250,11 @@ public static class CsayEditor
                 if (File.Exists(cacheFile)) File.Delete(cacheFile);
             }
             Directory.CreateDirectory(staging);
+            WriteFeedback(GenerationFeedback, "generating", $"正在为 {selected.Count} 个源码文件生成 C#", selected.Values);
             var windows = Application.platform == RuntimePlatform.WindowsEditor;
             if (interactive)
             {
+                progress = Progress.Start("Csay 正在生成 C#", $"处理 {selected.Count} 个 .csay 文件", Progress.Options.Indefinite);
                 EditorApplication.LockReloadAssemblies();
                 reloadLocked = true;
             }
@@ -175,7 +267,9 @@ public static class CsayEditor
             }
             if (failures.Count > 0)
             {
-                foreach (var failure in failures) LogFailure(failure.File, failure.Output, failure.Error);
+                var diagnostics = new List<EditorDiagnostic>();
+                foreach (var failure in failures) LogFailure(failure.File, failure.Output, failure.Error, diagnostics);
+                WriteFeedback(GenerationFeedback, "error", $"{failures.Count} 个源码文件生成失败", selected.Values, diagnostics);
                 Debug.LogError($"Csay：{failures.Count} 个源码文件生成失败，已保留上次生成的脚本。");
                 return;
             }
@@ -206,7 +300,11 @@ public static class CsayEditor
 
             var priorOutputs = previous?.Values.Where(script => selected.ContainsKey(script.guid)).SelectMany(script => script.outputs);
             var outputs = PublishScripts(staging, destination, selected, priorOutputs, out var written);
-            if (written) AssetDatabase.Refresh();
+            if (written)
+            {
+                if (progress >= 0) Progress.SetDescription(progress, "已生成 C#，交给 Unity 编译");
+                AssetDatabase.Refresh();
+            }
             if (hasDependencyInfo)
             {
                 foreach (var script in generated) script.outputs = outputs[script.guid].ToArray();
@@ -220,6 +318,8 @@ public static class CsayEditor
             }
             if (File.Exists(pending)) File.Delete(pending);
             if (!regenerate) ChangedSources.Clear();
+            generatedSuccessfully = true;
+            WriteFeedback(GenerationFeedback, "ready", $"已为 {selected.Count}/{sources.Length} 个源码文件生成 C#", selected.Values);
             Debug.Log($"Csay：已生成 {selected.Count}/{sources.Length} 个源码文件");
 
             List<(string File, string Output, string Error)> CompileSources()
@@ -235,26 +335,35 @@ public static class CsayEditor
         }
         catch (Exception error)
         {
+            WriteFeedback(GenerationFeedback, "error", error.Message);
             Debug.LogError($"Csay 生成失败：{error.Message}");
         }
         finally
         {
             IsGenerating = false;
-            if (regenerate)
-            {
-                regenerate = false;
-                QueueGeneration();
-            }
             try
             {
-                if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
-            }
-            catch (IOException error)
-            {
-                Debug.LogWarning($"无法清理 Csay 临时目录 {staging}：{error.Message}");
+                if (progress >= 0)
+                {
+                    if (regenerate) Progress.Remove(progress);
+                    else Progress.Finish(progress, generatedSuccessfully ? Progress.Status.Succeeded : Progress.Status.Failed);
+                }
+                try
+                {
+                    if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
+                }
+                catch (IOException error)
+                {
+                    Debug.LogWarning($"无法清理 Csay 临时目录 {staging}：{error.Message}");
+                }
             }
             finally
             {
+                if (regenerate)
+                {
+                    regenerate = false;
+                    QueueGeneration();
+                }
                 if (reloadLocked) EditorApplication.UnlockReloadAssemblies();
             }
         }
@@ -300,10 +409,11 @@ public static class CsayEditor
         var runtime = Path.Combine(destination, RuntimeFile);
         var prior = new Dictionary<string, string>(StringComparer.Ordinal);
         var obsolete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var existing = priorOutputs == null ? Directory.EnumerateFiles(Application.dataPath, "*.cs", SearchOption.AllDirectories)
+        var existing = priorOutputs == null ? Directory.EnumerateFiles(AssetsRoot, "*.cs", SearchOption.AllDirectories)
             : priorOutputs.Append(runtime).Where(File.Exists);
-        foreach (var script in existing)
+        foreach (var candidate in existing)
         {
+            var script = Path.GetFullPath(candidate);
             if (!ReadOwnership(script, out var owner)) continue;
             if (owner != null)
             {
@@ -447,7 +557,7 @@ public static class CsayEditor
         return null;
     }
 
-    internal static void OpenBundledEditor(string file)
+    internal static void OpenBundledEditor(string file, int line, int column)
     {
         var launcher = ResolveEditorLauncher();
         if (launcher == null)
@@ -459,7 +569,7 @@ public static class CsayEditor
         var start = new ProcessStartInfo
         {
             FileName = "cmd.exe",
-            Arguments = "/d /v:off /s /c \"\"%CSAY_EDITOR_COMMAND%\" \"%CSAY_EDITOR_SOURCE%\"\"",
+            Arguments = FormattableString.Invariant($"/d /v:off /s /c \"\"%CSAY_EDITOR_COMMAND%\" \"%CSAY_EDITOR_SOURCE%\" --line={line} --column={column}\""),
             WorkingDirectory = ProjectRoot,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -506,6 +616,7 @@ public static class CsayEditor
         psi.EnvironmentVariables["CSAY_BUILD_DIR"] = output;
         psi.EnvironmentVariables["CSAY_UNITY_RUNTIME_DIR"] = staging;
         psi.EnvironmentVariables["CSAY_OUTPUT_NAME"] = name;
+        psi.EnvironmentVariables["CSAY_UNITY_SOURCE_PATH"] = Path.GetRelativePath(root, file).Replace('\\', '/');
         psi.EnvironmentVariables["CSAY_UNITY_DEPENDENCY_FILE"] = Path.Combine(output, "dependencies.json");
 
         using var process = Process.Start(psi);
@@ -519,7 +630,7 @@ public static class CsayEditor
 
     private static string LegacyOutputName(string file)
     {
-        var relative = Path.GetRelativePath(Application.dataPath, file);
+        var relative = Path.GetRelativePath(AssetsRoot, file);
         var stem = relative.Substring(0, relative.Length - ".csay".Length);
         var name = new StringBuilder(stem.Length);
         foreach (var c in stem) name.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
@@ -527,7 +638,7 @@ public static class CsayEditor
         return normalized.Length == 0 ? "Csay脚本" : normalized;
     }
 
-    private static void LogFailure(string file, string stdout, string stderr)
+    private static void LogFailure(string file, string stdout, string stderr, List<EditorDiagnostic> diagnostics)
     {
         var seen = new HashSet<string>();
         foreach (var text in new[] { stdout, stderr })
@@ -538,15 +649,33 @@ public static class CsayEditor
                 if (!match.Success) continue;
                 var source = match.Groups["source"].Value;
                 if (!Path.IsPathRooted(source)) source = file;
-                var message = $"{source}:{match.Groups["line"].Value}:{match.Groups["column"].Value}: {match.Groups["message"].Value}";
-                if (seen.Add(message))
+                var lineNumber = match.Groups["line"].Value;
+                var column = match.Groups["column"].Value;
+                var location = $"{source}:{lineNumber}:{column}";
+                var detail = match.Groups["message"].Value;
+                if (seen.Add(location + detail))
                 {
-                    if (line.StartsWith("提示：", StringComparison.Ordinal)) Debug.LogWarning(message);
+                    var warning = line.StartsWith("提示：", StringComparison.Ordinal);
+                    diagnostics.Add(new EditorDiagnostic
+                    {
+                        file = source, line = int.TryParse(lineNumber, out var row) ? row : 0,
+                        column = int.TryParse(column, out var col) ? col : 1,
+                        message = detail, severity = warning ? "warning" : "error"
+                    });
+                    var encodedFile = Uri.EscapeDataString(source);
+                    var fileName = System.Net.WebUtility.HtmlEncode(Path.GetFileName(source));
+                    var message = $"<a csay-file=\"{encodedFile}\" line=\"{lineNumber}\" column=\"{column}\">{fileName}:{lineNumber}:{column}</a>：{detail}";
+                    if (warning) Debug.LogWarning(message);
                     else Debug.LogError(message);
                 }
             }
         }
-        if (seen.Count == 0) Debug.LogError($"Csay 生成失败：{file}\n{stdout}\n{stderr}");
+        if (seen.Count == 0)
+        {
+            var message = $"Csay 生成失败：{file}\n{stdout}\n{stderr}";
+            diagnostics.Add(new EditorDiagnostic { file = file, message = message, severity = "error" });
+            Debug.LogError(message);
+        }
     }
 }
 
@@ -563,6 +692,19 @@ internal static class CsayScript
     private const string DragKey = "Csay.Component";
     private const string UseExternalEditorPreference = "Csay.Unity.UseExternalScriptEditor";
     private static readonly string[] EditorChoices = { "Csay 自带编辑器", "Unity 外部脚本编辑器" };
+
+    [InitializeOnLoadMethod]
+    private static void RegisterDiagnosticLinks() => EditorGUI.hyperLinkClicked += OpenDiagnostic;
+
+    private static void OpenDiagnostic(EditorWindow window, HyperLinkClickedEventArgs args)
+    {
+        var data = args.hyperLinkData;
+        if (!data.TryGetValue("csay-file", out var encodedFile) ||
+            !data.TryGetValue("line", out var lineText) || !int.TryParse(lineText, out var line)) return;
+        var column = data.TryGetValue("column", out var columnText) && int.TryParse(columnText, out var value) ? value : 1;
+        var file = Uri.UnescapeDataString(encodedFile);
+        if (file.EndsWith(".csay", StringComparison.OrdinalIgnoreCase) && File.Exists(file)) OpenSourceFile(file, line, column);
+    }
 
     [SettingsProvider]
     public static SettingsProvider CreateEditorPreferences()
@@ -736,19 +878,23 @@ internal static class CsayScript
             line = 1;
         }
         if (string.IsNullOrEmpty(path) || !path.EndsWith(".csay", StringComparison.OrdinalIgnoreCase)) return false;
-        var file = Path.Combine(CsayEditor.ProjectRoot, path);
+        OpenSourceFile(Path.Combine(CsayEditor.ProjectRoot, path), line, -1);
+        return true;
+    }
+
+    private static void OpenSourceFile(string file, int line, int column)
+    {
         if (Application.platform == RuntimePlatform.WindowsEditor && !EditorPrefs.GetBool(UseExternalEditorPreference))
         {
-            CsayEditor.OpenBundledEditor(file);
-            return true;
+            CsayEditor.OpenBundledEditor(file, line, column);
+            return;
         }
 
         var editor = global::Unity.CodeEditor.CodeEditor.CurrentEditor;
         if (string.IsNullOrEmpty(global::Unity.CodeEditor.CodeEditor.CurrentEditorPath))
             Debug.LogWarning("请在 Unity 的 Preferences → External Tools 中选择脚本编辑器，再打开 Csay 源码。");
-        else if (!editor.OpenProject(file, line))
-            Debug.LogWarning($"当前外部编辑器无法打开 {path}");
-        return true;
+        else if (!editor.OpenProject(file, line, column))
+            Debug.LogWarning($"当前外部编辑器无法打开 {file}");
     }
 }
 #endif

@@ -411,6 +411,7 @@ function main(argv: string[]): number {
   const inputs: Array<{ path: string; modified: number; size: number }> = []
   const loaded = loadProgram(path, {
     unity,
+    trackSources: flags.includes('--debugger'),
     beforeRead: dependencyFile ? (file) => {
       const stat = statSync(file, { bigint: true })
       inputs.push({ path: file, modified: Number(stat.mtimeNs / 1_000_000n), size: Number(stat.size) })
@@ -467,7 +468,9 @@ function main(argv: string[]): number {
         const runtimePath = join(runtimeDir, 'CsayUnity运行时.cs')
         const preludeNames = new Set((preludeUnit?.decls ?? []).map((d) => d.name))
         const entryName = `Csay入口_${name.replace(/[^\p{L}\p{N}_]/gu, '_')}`
-        const output = new CSharpGen(loaded.entryUnit ?? unit, { unity: true, runtime: false, skipDecls: preludeNames, entryName })
+        const output = new CSharpGen(loaded.entryUnit ?? unit, {
+          unity: true, runtime: false, skipDecls: preludeNames, entryName, sourcePath: process.env.CSAY_UNITY_SOURCE_PATH,
+        })
         const scripts = projectOutput === undefined
           ? [{ name: basename(outPath), code: output.generate() }]
           : output.generateUnityFiles()
@@ -577,7 +580,8 @@ function build(
 
   let code: string
   try {
-    code = generate(unit, file, flags.includes('--debug') || flags.includes('--debugger'), flags.includes('--debugger')).code
+    const debugging = flags.includes('--debugger')
+    code = generate(unit, file, flags.includes('--debug') || debugging, debugging).code
   } catch (e) {
     if (e instanceof Unsupported) {
       console.log('')

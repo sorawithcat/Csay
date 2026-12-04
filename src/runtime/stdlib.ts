@@ -141,6 +141,12 @@ static void csay_random_seed(CsayInt seed) {
     srand((unsigned)seed);
 }
 static CsayStr csay_read_line(void) {
+#ifdef CSAY_DEBUGGER
+    // 调试适配器此时只会转交用户输入，直到程序继续执行。
+    fflush(stdout);
+    fputs("##CSAYDBG|INPUT\n", stderr);
+    fflush(stderr);
+#endif
 #ifdef _WIN32
     void* h = GetStdHandle((unsigned long)-10);
     unsigned long mode = 0;

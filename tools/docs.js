@@ -23,7 +23,7 @@
   // 轻量分词，只给编辑框背后那层上色，不当作真正的词法器。
   function highlight(code) {
     var out = '';
-    var re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(\$?"(?:\\.|[^"\\\n])*"|“(?:[^”\\\n])*”)|(\d+(?:\.\d+)?)|([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)|([\s\S])/g;
+    var re = /([/／]{2}[^\n]*|[/／][*＊][\s\S]*?[*＊][/／])|("""[\s\S]*?"""|[$＄]?(?:"(?:\\.|[^"\\\n])*"|“(?:\\.|[^”\\\n])*”|＂(?:\\.|[^＂\\\n])*＂)|'(?:\\.|[^'\\\n])*'|‘(?:\\.|[^’\\\n])*’|＇(?:\\.|[^＇\\\n])*＇)|(\d+(?:[.．]\d+)?)|([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)|([\s\S])/g;
     var m;
     var lastEnd = 0;
     var pieces = [];
@@ -39,7 +39,7 @@
         if (k) cls = k;
         else {
           var rest = code.slice(m.index + text.length);
-          cls = /^\s*\(/.test(rest) ? 'fn' : 'id';
+          cls = /^\s*[(（]/.test(rest) ? 'fn' : 'id';
         }
       }
       pieces.push({ t: text, c: cls });

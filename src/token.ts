@@ -47,7 +47,7 @@ export type TokenKind =
 /** 字符串插值的片段 */
 export type StringSegment =
   | { kind: 'text'; text: string }
-  | { kind: 'expr'; tokens: Token[] }
+  | { kind: 'expr'; tokens: Token[]; end: { line: number; col: number } }
 
 export interface Token {
   kind: TokenKind
@@ -61,9 +61,13 @@ export interface Token {
   segments?: StringSegment[]
   /** 仅 string：是否带 $ 前缀 */
   interpolated?: boolean
+  /** 可选：统一换行并去掉 BOM 后的源文本范围，供编辑工具使用。 */
+  range?: { start: number; end: number }
 }
 
 export type Severity = 'error' | 'warning'
+
+export type SourceEdit = { kind: 'insert' | 'replace' | 'remove'; start: number; end: number; text: string; symbol?: string }
 
 export interface Diagnostic {
   severity: Severity
@@ -77,36 +81,21 @@ export interface Diagnostic {
   file?: string
   /** 出错文件的绝对路径；编辑器按这个路径打开依赖文件 */
   filePath?: string
+  range?: Token['range']
+  quickFix?: SourceEdit | { kind: 'import'; start: number; end: number }
+  syntax?: boolean
+  repairAlternatives?: SourceEdit[]
+  repairRequiresCallable?: string
 }
 
-/**
- * 全角字符 → 半角替换建议。
- * 中文输入法混入全角是高频事故，必须在词法层单独拦截给出提示。
- */
-export const FULLWIDTH_MAP = new Map<string, { half: string; hint: string }>([
-  ['（', { half: '(', hint: '请改用半角括号 ( ' }],
-  ['）', { half: ')', hint: '请改用半角括号 )' }],
-  ['｛', { half: '{', hint: '请改用半角花括号 {' }],
-  ['｝', { half: '}', hint: '请改用半角花括号 }' }],
-  ['「', { half: '{', hint: '代码块请改用半角花括号 {' }],
-  ['」', { half: '}', hint: '代码块请改用半角花括号 }' }],
-  ['，', { half: ',', hint: '代码里不用中文逗号，请改用 ,' }],
-  ['；', { half: ';', hint: '代码里不用中文分号，请改用 ;' }],
-  ['：', { half: ':', hint: '代码里不用中文冒号，请改用 :' }],
-  ['＝', { half: '=', hint: '请改用半角等号 =' }],
-  ['＋', { half: '+', hint: '请改用半角加号 +' }],
-  ['－', { half: '-', hint: '请改用半角减号 -' }],
-  ['＊', { half: '*', hint: '请改用半角星号 *' }],
-  ['／', { half: '/', hint: '请改用半角斜杠 /' }],
-  ['＜', { half: '<', hint: '请改用半角小于号 <' }],
-  ['＞', { half: '>', hint: '请改用半角大于号 >' }],
-  ['！', { half: '!', hint: '请改用半角叹号 !' }],
-  ['　', { half: ' ', hint: '全角空格不能用作分隔，请改用半角空格' }],
-  ['。', { half: ';', hint: '语句以 ; 结束，不需要句号' }],
-  ['×', { half: '*', hint: '请改用半角乘号 *' }],
-  ['÷', { half: '/', hint: '请改用半角除号 /' }],
-  ['【', { half: '[', hint: '请改用半角方括号 [ ' }],
-  ['】', { half: ']', hint: '请改用半角方括号 ]' }],
+/** 代码区接受的中文标点别名。 */
+export const FULLWIDTH_MAP = new Map<string, string>([
+  ['（', '('], ['）', ')'], ['｛', '{'], ['｝', '}'], ['「', '{'], ['」', '}'],
+  ['【', '['], ['】', ']'], ['［', '['], ['］', ']'],
+  ['，', ','], ['、', ','], ['；', ';'], ['。', ';'], ['：', ':'],
+  ['＝', '='], ['＋', '+'], ['－', '-'], ['＊', '*'], ['／', '/'],
+  ['＜', '<'], ['＞', '>'], ['《', '<'], ['》', '>'], ['！', '!'],
+  ['％', '%'], ['＆', '&'], ['｜', '|'], ['？', '?'], ['．', '.'], ['×', '*'], ['÷', '/'],
 ])
 
 /** 多字符运算符，按长度降序匹配 */

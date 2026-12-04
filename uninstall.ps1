@@ -4,7 +4,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Prefix = [IO.Path]::GetFullPath($Prefix)
 $bin = Join-Path $Prefix 'bin'
+$manifest = Join-Path $Prefix 'package.json'
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'csay.cmd') -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $Prefix 'src\cli.ts') -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $manifest -PathType Leaf) -or
+    (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).name -ne 'csay') {
+    throw "没有找到 Csay 安装：$Prefix"
+}
 
 Write-Host "[Csay] 卸载：$Prefix" -ForegroundColor Cyan
 

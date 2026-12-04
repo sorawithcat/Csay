@@ -3,14 +3,51 @@
 // 调用不存在的函数这类问题在编辑期报出来。
 import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from './ast.ts'
 import type { Diagnostic } from './token.ts'
-import { BUILTIN_NAMES } from './stdlib.ts'
+import { BUILTIN_FUNCTION_NAMES, BUILTIN_NAMES } from './stdlib.ts'
+import { matchName, readDottedName } from './name-match.js'
+
+type MemberExpr = Extract<Expr, { kind: 'member' }>
+type NameCorrection = Pick<Diagnostic, 'hint' | 'range' | 'quickFix'>
+
+interface NameSuggestions {
+  functions: Set<string>
+  lines: string[]
+  offsets: number[]
+}
 
 interface Ctx {
   diags: Diagnostic[]
   reported: Set<string>
+  suggestions?: NameSuggestions
 }
 
-function err(ctx: Ctx, name: string, line: number, col: number): void {
+function nameSuggestion(ctx: Ctx, scope: Set<string>, name: string, line: number, col: number, call: boolean): NameCorrection {
+  const resources = ctx.suggestions
+  if (!resources) return {}
+  const candidates = call
+    ? new Set([...BUILTIN_FUNCTION_NAMES, ...[...scope].filter((word) => resources.functions.has(word))])
+    : scope
+  const matches = []
+  for (const word of candidates) {
+    const match = matchName(name, word)
+    if (match) matches.push({ name: word, score: match.score })
+  }
+  matches.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name, 'zh'))
+  const best = matches[0]
+  if (!best) return {}
+  const likely = matches.filter((match) => match.score <= best.score + 3).slice(0, 3)
+  const clearBest = likely.length === 1 || likely[1].score - best.score >= 2
+  const hint = clearBest ? `是否想写「${best.name}」？` : `可能是${likely.map((item) => `「${item.name}」`).join('、')}`
+  const row = resources.lines[line - 1]
+  if (row === undefined) return { hint }
+  const ch = Array.from(row).slice(0, col - 1).join('').length
+  if (row.slice(ch, ch + name.length) !== name) return { hint }
+  const start = resources.offsets[line - 1] + ch
+  const range = { start, end: start + name.length }
+  return clearBest ? { hint, range, quickFix: { kind: 'replace', ...range, text: best.name } } : { hint, range }
+}
+
+function reportUnknownName(ctx: Ctx, name: string, line: number, col: number, correction: NameCorrection): void {
   const key = name + ':' + line + ':' + col
   if (ctx.reported.has(key)) return
   ctx.reported.add(key)
@@ -18,36 +55,76 @@ function err(ctx: Ctx, name: string, line: number, col: number): void {
     severity: 'error', line, col,
     message: `未定义的名字「${name}」`,
     hint: '检查拼写；如果是变量，先声明它；如果是函数，确认它在当前文件或 引 进来的文件里',
+    ...correction,
   })
+}
+
+function err(ctx: Ctx, scope: Set<string>, name: string, line: number, col: number, call = false): void {
+  reportUnknownName(ctx, name, line, col, nameSuggestion(ctx, scope, name, line, col, call))
+}
+
+function checkMemberTarget(e: MemberExpr, scope: Set<string>, ctx: Ctx, call = false): void {
+  const resources = ctx.suggestions
+  if (resources) {
+    const members: MemberExpr[] = []
+    let root: Expr = e
+    while (root.kind === 'member') {
+      members.unshift(root)
+      root = root.target
+    }
+    if (root.kind === 'name' && !scope.has(root.name) && !BUILTIN_NAMES.has(root.name)) {
+      const line = resources.lines[root.line - 1] ?? ''
+      const ch = Array.from(line).slice(0, root.col - 1).join('').length
+      const expression = readDottedName(line.slice(ch))
+      const parts = [root.name, ...members.map((member) => member.name)]
+      const joined = parts.join('')
+      const visible = call ? BUILTIN_FUNCTION_NAMES.has(joined) || (scope.has(joined) && resources.functions.has(joined)) : scope.has(joined)
+      if (visible && !members.some((member) => member.nullSafe) && expression?.parts.length === parts.length &&
+          parts.every((name, i) => name === expression.parts[i])) {
+        const offset = resources.offsets[root.line - 1]
+        const range = { start: offset + ch, end: offset + ch + expression.ends[parts.length - 1] }
+        reportUnknownName(ctx, line.slice(ch, ch + expression.ends[parts.length - 1]), root.line, root.col, {
+          hint: `名称可能被点号分开，是否想写「${joined}」？`,
+          range,
+          quickFix: { kind: 'replace', ...range, text: joined },
+        })
+      } else {
+        reportUnknownName(ctx, root.name, root.line, root.col, { hint: '核对点号前的接收者名称，或检查这里是否多写了点号。' })
+      }
+      return
+    }
+  }
+  // 成员名由语义检查处理，这里检查接收者是否可见。
+  checkExpr(e.target, scope, ctx)
 }
 
 /**
  * 收集一段语句里声明的所有名字（函数级并集，不做块级区分）。
  */
-export function collectNames(stmts: Stmt[], scope: Set<string>): void {
+export function collectNames(stmts: Stmt[], scope: Set<string>, functions?: Set<string>): void {
   for (const s of stmts) {
     switch (s.kind) {
       case 'var': scope.add(s.name); break
-      case 'localFunc': scope.add(s.name); break
+      case 'localFunc': scope.add(s.name); functions?.add(s.name); break
       case 'foreach': if (s.name) scope.add(s.name); break
-      case 'block': collectNames(s.stmts, scope); break
+      case 'block': collectNames(s.stmts, scope, functions); break
       case 'if':
-        collectNames([s.then], scope)
-        if (s.els !== null) collectNames([s.els], scope)
+        collectNames([s.then], scope, functions)
+        if (s.els !== null) collectNames([s.els], scope, functions)
         break
-      case 'while': case 'dowhile': case 'region': collectNames([s.body], scope); break
-      case 'using': collectNames([s.body], scope); break
-      case 'for': collectNames([s.body], scope); break
+      case 'while': case 'dowhile': case 'region': collectNames([s.body], scope, functions); break
+      case 'using': collectNames([s.body], scope, functions); break
+      case 'for': collectNames([s.body], scope, functions); break
       case 'try':
-        collectNames([s.body], scope)
+        collectNames([s.body], scope, functions)
         for (const c of s.catches) {
           scope.add(c.name)
-          collectNames([c.body], scope)
+          collectNames([c.body], scope, functions)
         }
-        if (s.fin !== null) collectNames([s.fin], scope)
+        if (s.fin !== null) collectNames([s.fin], scope, functions)
         break
       case 'switch':
-        for (const c of s.clauses) collectNames(c.stmts, scope)
+        for (const c of s.clauses) collectNames(c.stmts, scope, functions)
         break
       default: break
     }
@@ -57,7 +134,7 @@ export function collectNames(stmts: Stmt[], scope: Set<string>): void {
 function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
   switch (e.kind) {
     case 'name':
-      if (!scope.has(e.name) && !BUILTIN_NAMES.has(e.name)) err(ctx, e.name, e.line, e.col)
+      if (!scope.has(e.name) && !BUILTIN_NAMES.has(e.name)) err(ctx, scope, e.name, e.line, e.col)
       return
     case 'binary':
       checkExpr(e.left, scope, ctx)
@@ -72,8 +149,10 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
     case 'call':
       if (e.callee.kind === 'name') {
         if (!scope.has(e.callee.name) && !BUILTIN_NAMES.has(e.callee.name)) {
-          err(ctx, e.callee.name, e.callee.line, e.callee.col)
+          err(ctx, scope, e.callee.name, e.callee.line, e.callee.col, true)
         }
+      } else if (e.callee.kind === 'member') {
+        checkMemberTarget(e.callee, scope, ctx, true)
       } else {
         checkExpr(e.callee, scope, ctx)
       }
@@ -82,8 +161,7 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
     case 'named': checkExpr(e.value, scope, ctx); return
     case 'byref': checkExpr(e.expr, scope, ctx); return
     case 'member':
-      // 成员名不是作用域引用，只检查接收者
-      checkExpr(e.target, scope, ctx); return
+      checkMemberTarget(e, scope, ctx); return
     case 'index':
       checkExpr(e.target, scope, ctx); checkExpr(e.index, scope, ctx); return
     case 'copy':
@@ -100,7 +178,7 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
       const inner = new Set(scope)
       for (const p of e.params) inner.add(p.name)
       if (e.body.kind === 'block') {
-        collectNames(e.body.stmts, inner)
+        collectNames(e.body.stmts, inner, ctx.suggestions?.functions)
         checkStmts(e.body.stmts, inner, ctx)
       } else {
         checkExpr(e.body, inner, ctx)
@@ -172,7 +250,7 @@ function checkStmt(s: Stmt, scope: Set<string>, ctx: Ctx): void {
     case 'localFunc':
       scope.add(s.name)
       for (const p of s.params) scope.add(p.name)
-      if (s.body.kind === 'block') collectNames(s.body.stmts, scope)
+      if (s.body.kind === 'block') collectNames(s.body.stmts, scope, ctx.suggestions?.functions)
       checkStmt(s.body, scope, ctx)
       return
     default: return
@@ -189,7 +267,7 @@ function checkMember(m: Member, outerScope: Set<string>, ctx: Ctx): void {
     case 'method': case 'ctor': {
       for (const p of m.params) locals.add(p.name)
       if (m.body === null) return
-      if (m.body.kind === 'block') collectNames(m.body.stmts, locals)
+      if (m.body.kind === 'block') collectNames(m.body.stmts, locals, ctx.suggestions?.functions)
       checkStmt(m.body, locals, ctx)
       return
     }
@@ -222,6 +300,7 @@ function checkDecl(
         if (m.kind === 'field' || m.kind === 'prop' || m.kind === 'method' || m.kind === 'ctor') {
           members.add(m.name)
         }
+        if (m.kind === 'method') ctx.suggestions?.functions.add(m.name)
       }
       for (const m of d.members) checkMember(m, members, ctx)
       return
@@ -241,8 +320,18 @@ function checkDecl(
   }
 }
 
-export function checkNames(unit: CompilationUnit, extraNames: Iterable<string> = []): Diagnostic[] {
+export function checkNames(unit: CompilationUnit, extraNames: Iterable<string> = [], source?: string, functions: Iterable<string> = []): Diagnostic[] {
   const ctx: Ctx = { diags: [], reported: new Set() }
+  if (source !== undefined) {
+    const lines = source.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '').split('\n')
+    let offset = 0
+    const offsets = lines.map((line) => {
+      const start = offset
+      offset += line.length + 1
+      return start
+    })
+    ctx.suggestions = { lines, offsets, functions: new Set(functions) }
+  }
   const globals = new Set<string>(extraNames)
 
   const addGlobals = (decls: Decl[]): void => {
@@ -256,7 +345,7 @@ export function checkNames(unit: CompilationUnit, extraNames: Iterable<string> =
   addGlobals(unit.decls)
 
   const topScope = new Set(globals)
-  collectNames(unit.stmts, topScope)
+  collectNames(unit.stmts, topScope, ctx.suggestions?.functions)
   checkStmts(unit.stmts, topScope, ctx)
 
   const classMembers = new Map<string, Set<string>>()

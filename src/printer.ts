@@ -8,15 +8,39 @@ import type {
 
 let indentUnit = '    '
 let braceStyle: 'same' | 'next' = 'same'
+let blankLines: boolean | undefined
 
 function ind(n: number): string {
   return indentUnit.repeat(n)
+}
+
+function joinCodeLines<T>(items: readonly T[], print: (item: T) => string, isDeclaration: (item: T) => boolean): string {
+  const lines: string[] = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (blankLines && i > 0 && (isDeclaration(items[i - 1]) || isDeclaration(item))) lines.push('')
+    lines.push(print(item))
+  }
+  return lines.join('\n')
+}
+
+function printStatements(stmts: readonly Stmt[], depth: number): string {
+  return joinCodeLines(stmts, (item) => stmt(item, depth), (item) => item.kind === 'localFunc')
 }
 
 function typeRef(t: TypeRef): string {
   if (t.kind === 'array') return typeRef(t.elem) + '[]'
   if (t.typeArgs.length > 0) return `${t.name}<${t.typeArgs.map(typeRef).join(', ')}>`
   return t.name
+}
+
+function typeParameters(node: { typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]> }): string {
+  if (!node.typeParams?.length) return ''
+  const parameters = node.typeParams.map((name) => {
+    const constraints = node.typeConstraints?.[name]
+    return constraints === undefined ? name : `${name}: ${constraints.map(typeRef).join(' & ')}`
+  })
+  return `<${parameters.join(', ')}>`
 }
 
 function stringLit(segs: StringSeg[], interpolated: boolean): string {
@@ -26,6 +50,7 @@ function stringLit(segs: StringSeg[], interpolated: boolean): string {
       .replace(/\\/g, '\\\\')
       .replace(/"/g, '\\"')
       .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
       .replace(/\t/g, '\\t')
       .replace(/\{/g, '\\{')
       .replace(/\}/g, '\\}')
@@ -133,7 +158,7 @@ export function stmt(s: Stmt, depth: number): string {
   switch (s.kind) {
     case 'block': {
       if (s.stmts.length === 0) return p + '{ }'
-      return p + '{\n' + s.stmts.map((x) => stmt(x, depth + 1)).join('\n') + '\n' + p + '}'
+      return p + '{\n' + printStatements(s.stmts, depth + 1) + '\n' + p + '}'
     }
     case 'var':
       return `${p}${typeRef(s.type)} ${s.name}${s.init === null ? '' : ' = ' + expr(s.init)};`
@@ -150,7 +175,7 @@ export function stmt(s: Stmt, depth: number): string {
     case 'empty':
       return `${p};`
     case 'localFunc':
-      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${typeRef(s.ret)} ${s.name}(${params(s.params)})${blockBody(s.body, depth)}`
+      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${typeRef(s.ret)} ${s.name}${typeParameters(s)}(${params(s.params)})${blockBody(s.body, depth)}`
     case 'if': {
       let out = `${p}若 (${expr(s.cond)})${blockBody(s.then, depth)}`
       let els = s.els
@@ -181,8 +206,13 @@ export function stmt(s: Stmt, depth: number): string {
     }
     case 'switch': {
       const lines = [p + `选择 (${expr(s.subject)}) {`]
+      let labels: Expr[] = []
       for (const c of s.clauses) {
-        lines.push(...clause(c, depth + 1))
+        if (c.nextLabel && c.label !== null) labels.push(c.label)
+        else {
+          lines.push(...clause(c, depth + 1, labels))
+          labels = []
+        }
       }
       lines.push(p + '}')
       return lines.join('\n')
@@ -202,11 +232,11 @@ export function stmt(s: Stmt, depth: number): string {
   }
 }
 
-function clause(c: CaseClause, depth: number): string[] {
+function clause(c: CaseClause, depth: number, labels: Expr[]): string[] {
   const p = ind(depth)
-  const head = c.label === null ? `${p}默认:` : `${p}情况 ${expr(c.label)}:`
+  const head = c.label === null ? `${p}默认:` : `${p}情况 ${[...labels, c.label].map(expr).join(', ')}:`
   if (c.stmts.length === 0) return [head]
-  return [head, ...c.stmts.map((s) => stmt(s, depth + 1))]
+  return [head, printStatements(c.stmts, depth + 1)]
 }
 
 /** 控制语句的体：块直接跟在关键字后，单语句也补成块，保证打印结果可再解析 */
@@ -223,9 +253,7 @@ function member(m: Member, depth: number): string {
       return `${p}${modifiers(m.modifiers)}${typeRef(m.type)} ${m.name}${m.init === null ? '' : ' = ' + expr(m.init)};`
     case 'method': {
       const body = m.body === null ? ';' : m.exprBody != null ? ` => ${expr(m.exprBody)};` : blockBody(m.body, depth)
-      const tps = m.typeParams === undefined || m.typeParams.length === 0
-        ? ''
-        : `<${m.typeParams.map((p) => m.typeConstraints?.[p] === undefined ? p : `${p}: ${m.typeConstraints[p].map(typeRef).join(' & ')}`).join(', ')}>`
+      const tps = typeParameters(m)
       return `${p}${modifiers(m.modifiers)}${typeRef(m.ret)} ${m.name}${tps}(${params(m.params)})${body}`
     }
     case 'ctor': {
@@ -253,15 +281,13 @@ export function decl(d: Decl, depth: number): string {
     case 'struct':
     case 'interface': {
       const kw = d.kind === 'class' ? '类' : d.kind === 'struct' ? '结构' : '接口'
-      const tparams = d.typeParams === undefined || d.typeParams.length === 0
-        ? ''
-        : `<${d.typeParams.map((p) => { const cs = d.typeConstraints?.[p]; return cs === undefined ? p : `${p}: ${cs.map(typeRef).join(' & ')}` }).join(', ')}>`
+      const tparams = typeParameters(d)
       const bases = d.bases.length > 0 ? ' : ' + d.bases.map(typeRef).join(', ') : ''
       const nl = braceStyle === 'next' ? '\n' + p : ' '
       if (d.members.length === 0) {
         return `${p}${modifiers(d.modifiers)}${kw} ${d.name}${tparams}${bases}${nl}{ }`
       }
-      const body = d.members.map((m) => member(m, depth + 1)).join('\n')
+      const body = joinCodeLines(d.members, (item) => member(item, depth + 1), (item) => item.kind !== 'field')
       return `${p}${modifiers(d.modifiers)}${kw} ${d.name}${tparams}${bases}${nl}{\n${body}\n${p}}`
     }
     case 'enum': {
@@ -271,24 +297,29 @@ export function decl(d: Decl, depth: number): string {
     case 'delegate':
       return `${p}${modifiers(d.modifiers)}委托 ${d.name}(${params(d.params)}): ${typeRef(d.ret)};`
     case 'namespace': {
-      const body = d.decls.map((x) => decl(x, depth + 1)).join('\n\n')
+      const body = d.decls.map((x) => decl(x, depth + 1)).join(blankLines === false ? '\n' : '\n\n')
       return `${p}命名空间 ${d.name} {\n${body}\n${p}}`
     }
   }
 }
 
-export function printUnit(u: CompilationUnit, options?: { indent?: string; braceStyle?: 'same' | 'next' }): string {
+export function printUnit(u: CompilationUnit, options?: { indent?: string; braceStyle?: 'same' | 'next'; blankLines?: boolean }): string {
   indentUnit = options?.indent ?? '    '
   braceStyle = options?.braceStyle === 'next' ? 'next' : 'same'
+  blankLines = options?.blankLines
+  const sectionSeparator = blankLines === false ? '\n' : '\n\n'
   const parts: string[] = []
   if (u.usings.length > 0) {
-    parts.push(u.usings.map((x) => `引 ${x};`).join('\n'))
+    parts.push(u.usings.map(({ path, quoted }) => {
+      const name = quoted ? stringLit([{ kind: 'text', text: path }], false) : path
+      return `引 ${name};`
+    }).join('\n'))
   }
   if (u.stmts.length > 0) {
-    parts.push(u.stmts.map((s) => stmt(s, 0)).join('\n'))
+    parts.push(printStatements(u.stmts, 0))
   }
   if (u.decls.length > 0) {
-    parts.push(u.decls.map((d) => decl(d, 0)).join('\n\n'))
+    parts.push(u.decls.map((d) => decl(d, 0)).join(sectionSeparator))
   }
-  return parts.join('\n\n') + '\n'
+  return parts.join(sectionSeparator) + '\n'
 }

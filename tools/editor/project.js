@@ -1,25 +1,13 @@
 // Csay 编辑器：project.js
 function currentUnityProject() { return TREE && TREE.unityProject; }
 function renderProject() {
-  var box = document.getElementById('projectInfo');
   var unity = currentUnityProject();
+  updateUnityFeedbackProject(unity);
   document.getElementById('btnRun').hidden = !!unity;
+  document.getElementById('btnDebug').hidden = !!unity;
   document.getElementById('btnPackage').hidden = !!unity;
   document.getElementById('hint').textContent = 'Ctrl+S 保存' + (unity ? '' : ' · Ctrl+Enter 运行')
     + ' · F12 定义 · Shift+F12 引用 · Ctrl+N 新建';
-  if (unity) {
-    box.textContent = 'Unity 项目 · ' + unity.name;
-    box.title = unity.root;
-    return;
-  }
-  if (!PROJECT || !PROJECT_EXISTS || !PROJECT.entry) {
-    box.textContent = '未配置项目 · 点击设置';
-    box.title = '点击选择项目入口和打包设置';
-    return;
-  }
-  var count = (PROJECT.targets || []).length;
-  box.textContent = '项目：' + PROJECT.name + (count > 1 ? '  ·  ' + count + ' 个目标' : '  ·  ' + PROJECT.entry);
-  box.title = '当前项目文件：' + (PROJECT_PATH || '') + '\n点击编辑项目设置（入口、输出名、多目标、版本）';
 }
 function loadProject() {
   if (!TREE_ROOT) return Promise.resolve(null);
@@ -64,7 +52,7 @@ function saveProject(project) {
     .catch(function (e) { LAST_PROJECT_ERROR = '项目保存失败：' + e; setStatus(LAST_PROJECT_ERROR, 'err'); return false; });
 }
 function chooseProjectEntry() {
-  nativePick('file', TREE_ROOT).then(function (p) {
+  nativePick('source', TREE_ROOT).then(function (p) {
     if (!p) return;
     document.getElementById('projEntry').value = relPath(p);
     document.getElementById('projError').textContent = '';
@@ -207,61 +195,74 @@ function nativePick(kind, dir) {
     .catch(function (e) { setStatus('选择失败：' + e, 'err'); return null; });
 }
 function openFolder() {
-  nativePick('folder').then(function (p) { if (p) loadTree(p); });
+  return nativePick('folder').then(function (path) {
+    if (path) return loadTree(path, true);
+  });
 }
 function openFileDialog() {
   nativePick('file').then(function (p) { if (p) openPath(p); });
 }
-function newFile(dir) {
+function newFile(dir, suggestedName) {
   dir = dir || targetDir();
-  askText('新建文件', '在 ' + dir + ' 中新建 .csay 文件：', '新程序.csay').then(function (name) {
+  return askText('新建文件', '将新文件建在 ' + dir, suggestedName || '新程序.csay').then(function (name) {
     if (!name) return;
-    fetch('/api/new', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ dir: dir, name: name, kind: 'file' }) })
+    return fetch('/api/new', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ dir: dir, name: name, kind: 'file', exactName: !!suggestedName })
+    })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d.error) { setStatus(d.error, 'err'); return; }
         loadTree(TREE_ROOT);
         openPath(d.path);
       });
-  });
+  }).catch(function (error) { setStatus('新建文件失败：' + error.message, 'err'); });
 }
 function newFolder(dir) {
   dir = dir || targetDir();
-  askText('新建文件夹', '在 ' + dir + ' 中新建文件夹：', '新文件夹').then(function (name) {
+  return askText('新建文件夹', '在 ' + dir + ' 中新建文件夹：', '新文件夹').then(function (name) {
     if (!name) return;
-    fetch('/api/new', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ dir: dir, name: name, kind: 'dir' }) })
+    return fetch('/api/new', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ dir: dir, name: name, kind: 'dir' }) })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d.error) { setStatus(d.error, 'err'); return; }
-        loadTree(TREE_ROOT);
+        return loadTree(TREE_ROOT);
       });
-  });
+  }).catch(function (e) { setStatus('新建文件夹失败：' + e, 'err'); });
 }
 function deleteNode(node) {
   var target = node || SELECTED;
   if (!target && current()) target = { path: current().path, dir: false, name: current().name };
   if (!target) { setStatus('先选择文件或文件夹', 'err'); return; }
-  askConfirm('删除', '确定删除「' + target.name + '」？\n' + target.path + (target.dir ? '\n文件夹会连同内容一起删除。' : '')).then(function (ok) {
-    if (!ok) return;
-    fetch('/api/delete', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path: target.path, root: TREE_ROOT }) })
+  var message = '确定删除「' + target.name + '」？\n' + target.path;
+  if (target.dir) message += '\n文件夹会连同内容一起删除。';
+  if (TABS.some(function (t) { return t.dirty && under(t.path, target.path); })) message += '\n其中有未保存的改动。';
+  askDelete(message).then(function (choice) {
+    if (!choice) return;
+    return fetch('/api/delete', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ path: target.path, root: TREE_ROOT, permanent: choice.permanent })
+    })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d.error && !d.deleted) { setStatus(d.error, 'err'); return; }
         removeTabsUnder(target.path);
         SELECTED = null;
         loadTree(TREE_ROOT).then(function () {
-          setStatus(d.error || '已删除', d.error ? 'err' : 'ok');
+          setStatus(d.error || (choice.permanent ? '已彻底删除' : '已移到回收站'), d.error ? 'err' : 'ok');
         });
       });
-  });
+  }).catch(function (error) { setStatus('删除失败：' + error.message, 'err'); });
 }
 function removeTabsUnder(path) {
   var active = current();
   TABS = TABS.filter(function (t) {
     if (!under(t.path, path)) return true;
+    if (t.dirty) saveEditorDraft(t);
     if (t.floating) removeFloat(t);
     return false;
   });
+  recheckDependencies(path, null, true);
   var idx = TABS.indexOf(active);
   if (idx < 0) idx = TABS.findIndex(function (t) { return !t.floating; });
   if (idx < 0) clearEditor();
@@ -271,22 +272,50 @@ function renameNode(node) {
   if (!node) return;
   askText('重命名', '新名称：', node.name).then(function (name) {
     if (!name || name === node.name) return;
-    fetch('/api/rename', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path: node.path, name: name }) })
+    var openFiles = TABS.map(function (t) { return { path: t.path, text: t.doc.getValue() }; });
+    fetch('/api/rename', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ path: node.path, name: name, workspace: TREE_ROOT, openFiles: openFiles })
+    })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d.error) { setStatus(d.error, 'err'); return; }
-        for (var i = 0; i < TABS.length; i++) {
-          if (under(TABS[i].path, node.path)) {
-            TABS[i].path = d.path + TABS[i].path.slice(node.path.length);
-            TABS[i].name = baseName(TABS[i].path);
-          }
+        var needsReview = false;
+        var changes = d.changes || [];
+        changes.forEach(function (change) {
+          var t = TABS.find(function (tab) { return tab.path === change.file; });
+          if (!t) return;
+          var currentText = t.doc.getValue();
+          if (change.buffer === undefined || currentText !== change.buffer ||
+              t.savedContent !== change.before.replace(/^\uFEFF/, '')) { needsReview = true; return; }
+          t.savedContent = change.after.replace(/^\uFEFF/, '');
+          if (change.buffer !== change.nextBuffer) replaceTabText(t, change.nextBuffer);
+          syncTabDirty(t);
+        });
+        for (var t of TABS) {
+          if (!under(t.path, node.path)) continue;
+          var oldExt = /\.[^.]+$/.exec(t.name)?.[0].toLowerCase();
+          t.path = d.path + t.path.slice(node.path.length);
+          t.name = baseName(t.path);
+          var nextExt = /\.[^.]+$/.exec(t.name)?.[0].toLowerCase();
+          if (t.floatPanel) t.floatPanel.querySelector('.float-title').textContent = t.path;
+          if (t.dirty) recordEditorDraft(t);
+          if (oldExt !== nextExt && !t.dirty) reloadTabFile(t.path);
+          else refreshTabFileView(t);
+          scheduleCheck(t);
         }
+        moveDebugBreakpoints(node.path, d.path);
         if (current()) FILE = current().path;
         renderTabs(); updateTitle();
+        if (timelineTab) selectTimelineFile(timelineTab);
         SELECTED = null;
-        loadTree(TREE_ROOT);
-        setStatus('已重命名', 'ok');
-      });
+        loadTree(TREE_ROOT).then(function () {
+          var updated = changes.filter(function (change) { return change.before !== change.after; }).length;
+          var message = updated ? '已重命名并更新 ' + updated + ' 个文件的引路径' : '已重命名';
+          if (d.timelineError) setStatus(d.timelineError, 'err');
+          else setStatus(needsReview ? message + '。刚编辑过的标签请核对引路径。' : message, needsReview ? '' : 'ok');
+        });
+      }).catch(function (e) { setStatus('重命名失败：' + e, 'err'); });
   });
 }
 function copyPath(node) {

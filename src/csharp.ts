@@ -6,6 +6,7 @@ import { STDLIB } from './stdlib.ts'
 import type {
   CompilationUnit, Decl, Expr, Member, Modifier, Param, Stmt, TypeRef,
 } from './ast.ts'
+import { posix } from 'node:path'
 
 export class CSharpUnsupported extends Error {}
 
@@ -437,6 +438,8 @@ export interface CSharpOptions {
   skipDecls?: Set<string>
   /** Unity 入口类名，默认 Csay入口 */
   entryName?: string
+  /** Unity 工程内的 .csay 路径，用于将 C# 编译诊断映射回源码。 */
+  sourcePath?: string
 }
 
 function isInterface(decl: Decl): boolean {
@@ -470,9 +473,13 @@ export class CSharpGen {
   private emitEntryCode: boolean
   private skipDecls: Set<string>
   private entryName: string
+  private sourcePath: string | undefined
+  private captured = false
   private fresh = 0
 
   private funcParams = new Map<string, TypeRef[][]>()
+  private genericFunctionReturns = new Map<string, TypeRef>()
+  private unityFunctionNames = new Map<string, string>()
   private methodParams = new Map<string, Map<string, TypeRef[][]>>()
   private ctorDefaults = new Map<string, (Expr | null)[][]>()
 
@@ -483,8 +490,13 @@ export class CSharpGen {
     this.emitEntryCode = options.entry !== false
     this.skipDecls = options.skipDecls ?? new Set()
     this.entryName = options.entryName ?? 'Csay入口'
+    this.sourcePath = options.sourcePath && !/["\r\n]/.test(options.sourcePath) ? options.sourcePath : undefined
     for (const s of unit.stmts) {
       if (s.kind !== 'localFunc') continue
+      if (s.genericInstance) {
+        this.genericFunctionReturns.set(s.name, s.ret)
+        if (this.unity) this.unityFunctionNames.set(s.name, `${this.entryName}__${s.name}`)
+      }
       const list = this.funcParams.get(s.name) ?? []
       list.push(s.params.map((p) => p.type))
       this.funcParams.set(s.name, list)
@@ -607,6 +619,10 @@ export class CSharpGen {
 
   private push(line = ''): void {
     this.out.push('    '.repeat(this.indent) + line)
+  }
+
+  private sourceLine(line: number): void {
+    if (this.sourcePath && !this.captured && line > 0) this.push(`#line ${line} "${this.sourcePath}"`)
   }
 
   private open(line: string): void {
@@ -771,6 +787,7 @@ export class CSharpGen {
   }
 
   private emitDecl(d: Decl): void {
+    this.sourceLine(d.line)
     if (this.unity && UNITY_PRELUDE_TYPES.has(d.name)) return
     if (d.kind === 'enum') {
       this.push(`${this.typeModifiers(d.modifiers)}enum ${d.name}`)
@@ -804,6 +821,7 @@ export class CSharpGen {
   }
 
   private emitMember(m: Member, owner: ClassLike, behaviour: boolean): void {
+    this.sourceLine(m.line)
     const iface = isInterface(owner)
     if (m.kind === 'field') {
       if (m.init === null && m.modifiers.includes('常')) {
@@ -1098,20 +1116,27 @@ export class CSharpGen {
     this.push('if (from.Length == 0) return text;')
     this.push('return text.Replace(from, to);')
     this.close()
+    this.open('private static int 文本偏移(string text, int offset, int count)')
+    this.push('while (offset < text.Length && count > 0) { offset += char.IsSurrogatePair(text, offset) ? 2 : 1; count--; }')
+    this.push('return offset;')
+    this.close()
     this.open('public static string 文本下标(string text, int index)')
     this.push('if (index < 0) return "";')
-    this.push('int i = 0;')
-    this.push('int n = 0;')
-    this.push('while (i < text.Length)')
-    this.push('{')
-    this.indent++
-    this.push('int width = char.IsSurrogatePair(text, i) ? 2 : 1;')
-    this.push('if (n == index) return text.Substring(i, width);')
-    this.push('i += width;')
-    this.push('n++;')
-    this.indent--
-    this.push('}')
-    this.push('return "";')
+    this.push('int start = 文本偏移(text, 0, index);')
+    this.push('return text.Substring(start, 文本偏移(text, start, 1) - start);')
+    this.close()
+    this.open('public static string 截取(string text, int from, int to)')
+    this.push('text = text ?? "";')
+    this.push('if (from < 0) from = 0;')
+    this.push('if (to <= from) return "";')
+    this.push('int start = 文本偏移(text, 0, from);')
+    this.push('return text.Substring(start, 文本偏移(text, start, to - from) - start);')
+    this.close()
+    this.open('public static bool 开头是(string text, string prefix)')
+    this.push('return (text ?? "").StartsWith(prefix ?? "", global::System.StringComparison.Ordinal);')
+    this.close()
+    this.open('public static bool 结尾是(string text, string suffix)')
+    this.push('return (text ?? "").EndsWith(suffix ?? "", global::System.StringComparison.Ordinal);')
     this.close()
     this.open('public static bool 集合添加<T>(List<T> list, T value)')
     this.push('if (list.Contains(value)) return false;')
@@ -1179,6 +1204,45 @@ export class CSharpGen {
     this.close()
     this.open('public static List<T> 切片<T>(List<T> list, int start, int end)')
     this.push('return list.GetRange(start, end - start);')
+    this.close()
+    this.open('private static T[] 列表快照<T>(List<T> list)')
+    this.push('return list == null ? global::System.Array.Empty<T>() : list.ToArray();')
+    this.close()
+    this.open('public static List<T> 筛选<T>(List<T> list, global::System.Func<T, bool> predicate)')
+    this.push('var result = new List<T>();')
+    this.push('foreach (T item in 列表快照(list)) if (predicate(item)) result.Add(item);')
+    this.push('return result;')
+    this.close()
+    this.open('public static List<TResult> 映射<T, TResult>(List<T> list, global::System.Func<T, TResult> transform)')
+    this.push('var snapshot = 列表快照(list);')
+    this.push('var result = new List<TResult>(snapshot.Length);')
+    this.push('foreach (T item in snapshot) result.Add(transform(item));')
+    this.push('return result;')
+    this.close()
+    this.open('public static bool 任一<T>(List<T> list, global::System.Func<T, bool> predicate)')
+    this.push('foreach (T item in 列表快照(list)) if (predicate(item)) return true;')
+    this.push('return false;')
+    this.close()
+    this.open('public static bool 全部<T>(List<T> list, global::System.Func<T, bool> predicate)')
+    this.push('foreach (T item in 列表快照(list)) if (!predicate(item)) return false;')
+    this.push('return true;')
+    this.close()
+    this.open('public static TResult 归并<T, TResult>(List<T> list, TResult result, global::System.Func<TResult, T, TResult> combine)')
+    this.push('foreach (T item in 列表快照(list)) result = combine(result, item);')
+    this.push('return result;')
+    this.close()
+    this.open('public static Dictionary<TKey, List<T>> 分组<T, TKey>(List<T> list, global::System.Func<T, TKey> select)')
+    this.push('var result = new Dictionary<TKey, List<T>>();')
+    this.push('foreach (T item in 列表快照(list))')
+    this.push('{')
+    this.indent++
+    this.push('TKey key = select(item);')
+    this.push('if (typeof(TKey) == typeof(string) && (object)key == null) key = (TKey)(object)"";')
+    this.push('if (!result.TryGetValue(key, out var items)) result.Add(key, items = new List<T>());')
+    this.push('items.Add(item);')
+    this.indent--
+    this.push('}')
+    this.push('return result;')
     this.close()
     this.open('public static T 最大<T>(List<T> list)')
     this.push('if (list == null || list.Count == 0) return default;')
@@ -2692,6 +2756,7 @@ export class CSharpGen {
     const vars = this.unit.stmts.filter((s): s is Stmt & { kind: 'var' } => s.kind === 'var')
     for (const s of vars) this.localTypes.set(s.name, s.type)
     for (const s of vars) {
+      this.sourceLine(s.line)
       const type = this.resolveType(s.type)
       if (global && s.init !== null) {
         this.push(`public static ${type} ${s.name} = ${this.initText(s.init, type)};`)
@@ -2733,9 +2798,19 @@ export class CSharpGen {
   }
 
   private emitLocalFunc(s: Stmt & { kind: 'localFunc' }, top: boolean, global = false): void {
-    const mods = top ? (global ? 'public static ' : 'private static ') : ''
-    this.push(`${mods}${this.resolveType(s.ret)} ${s.name}(${this.params(s.params)})`)
-    this.emitStmt(s.body)
+    const previousSource = this.sourcePath
+    if (previousSource && s.genericOrigin && !/["\r\n]/.test(s.genericOrigin)) {
+      this.sourcePath = posix.normalize(posix.join(posix.dirname(previousSource), s.genericOrigin))
+    }
+    try {
+      this.sourceLine(s.line)
+      const mods = top ? (global ? 'public static ' : 'private static ') : ''
+      const name = s.genericInstance ? this.unityFunctionNames.get(s.name) ?? s.name : s.name
+      this.push(`${mods}${this.resolveType(s.ret)} ${name}(${this.params(s.params)})`)
+      this.emitStmt(s.body)
+    } finally {
+      this.sourcePath = previousSource
+    }
   }
 
   // ---------------- 语句 ----------------
@@ -2765,6 +2840,7 @@ export class CSharpGen {
   }
 
   private emitStmt(s: Stmt): void {
+    this.sourceLine(s.line)
     switch (s.kind) {
       case 'block':
         this.push('{')
@@ -3157,14 +3233,17 @@ export class CSharpGen {
   private capture(fn: () => void): string {
     const out = this.out
     const indent = this.indent
+    const captured = this.captured
     this.out = []
     this.indent = 0
+    this.captured = true
     try {
       fn()
       return this.out.join('\n')
     } finally {
       this.out = out
       this.indent = indent
+      this.captured = captured
     }
   }
 
@@ -3281,10 +3360,19 @@ export class CSharpGen {
       }
       const builtin = this.builtin(e.callee.name, args, e.args)
       if (builtin !== null) return builtin
-      return `${e.callee.name}(${args.join(', ')})`
+      return `${this.unityFunctionNames.get(e.callee.name) ?? e.callee.name}(${args.join(', ')})`
     }
     if (e.callee.kind === 'member') {
       const target = this.expr(e.callee.target)
+      if (e.textQuery) return `Csay运行时.${e.callee.name}(${[target, ...args].join(', ')})`
+      if (e.listQuery) {
+        const fold = e.callee.name === '归并'
+        const elem = this.listQueryElement(e.callee.target, e.args[fold ? 1 : 0], fold ? 1 : 0)
+        const output = e.typeArgs?.[0] === undefined ? undefined : this.resolveType(e.typeArgs[0])
+        const typeArgs = elem !== undefined && output !== undefined ? `<${elem}, ${output}>` : ''
+        if (fold && output !== undefined) args[0] = this.arg(e.args[0], output)
+        return `Csay运行时.${e.callee.name}${typeArgs}(${[target, ...args].join(', ')})`
+      }
       if (this.isString(e.callee.target)) {
         if (e.callee.name === '切分') return `Csay运行时.切分(${target}, ${args[0]})`
         if (e.callee.name === '切分空白') return `Csay运行时.切分空白(${target})`
@@ -6373,8 +6461,27 @@ export class CSharpGen {
     if (target.kind === 'name') type = this.localTypes.get(target.name) ?? this.memberTypes.get(target.name)
     else if (target.kind === 'member') type = this.memberTypes.get(target.name)
     else if (target.kind === 'call') {
-      if (target.callee.kind === 'member') type = this.memberTypes.get(target.callee.name)
+      if (target.callee.kind === 'member') {
+        if (target.textQuery) return target.callee.name === '截取' ? 'string' : 'bool'
+        if (target.listQuery) {
+          const output = target.typeArgs?.[0] === undefined ? undefined : this.resolveType(target.typeArgs[0])
+          if (target.callee.name === '映射') return output === undefined ? undefined : `List<${output}>`
+          if (target.callee.name === '归并') return output
+          if (target.callee.name === '分组') {
+            const elem = this.listQueryElement(target.callee.target, target.args[0])
+            return elem === undefined || output === undefined ? undefined : `Dictionary<${output}, List<${elem}>>`
+          }
+          if (target.callee.name === '筛选') {
+            const elem = this.listQueryElement(target.callee.target, target.args[0])
+            return elem === undefined ? undefined : `List<${elem}>`
+          }
+          return 'bool'
+        }
+        type = this.memberTypes.get(target.callee.name)
+      }
       else if (target.callee.kind === 'name') {
+        const generic = this.genericFunctionReturns.get(target.callee.name)
+        if (generic !== undefined) return this.resolveType(generic)
         if (target.callee.name === '取可空值' && target.args[0] !== undefined) {
           return this.exprType(target.args[0])?.replace(/\?$/, '')
         }
@@ -6414,6 +6521,18 @@ export class CSharpGen {
 
   private collectionType(target: Expr): string | undefined {
     return this.exprType(target)
+  }
+
+  private listQueryElement(target: Expr, callback: Expr, paramIndex = 0): string | undefined {
+    const source = target.kind === 'new' ? this.resolveType(target.type) : this.collectionType(target)
+    if (source?.startsWith('List<')) return source.slice(5, -1)
+    while (callback.kind === 'paren') callback = callback.expr
+    if (callback.kind === 'lambda') return this.resolveType(callback.params[paramIndex].type)
+    if (callback.kind === 'name') {
+      const param = this.funcParams.get(callback.name)?.[0]?.[paramIndex]
+      return param === undefined ? undefined : this.resolveType(param)
+    }
+    return undefined
   }
 
   private memberName(name: string): string {

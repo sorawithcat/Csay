@@ -33,6 +33,7 @@ function locate(cmd: string): string | null {
     const out = execFileSync(which, [cmd], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
     })
     const first = out.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0)[0]
     return first ?? null
@@ -122,5 +123,5 @@ export function findCompiler(preferred?: string, fast = false): CCompiler {
 
 export function compile(cc: CCompiler, srcPath: string, exePath: string, cwd: string): void {
   const args = [...cc.flags, '-o', exePath, srcPath]
-  execFileSync(cc.path, args, { cwd, stdio: 'pipe', encoding: 'utf8' })
+  execFileSync(cc.path, args, { cwd, stdio: 'pipe', encoding: 'utf8', windowsHide: true })
 }

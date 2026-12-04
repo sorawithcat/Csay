@@ -4,6 +4,7 @@
 export interface Base {
   line: number
   col: number
+  sourceFile?: string
 }
 
 export type Modifier =
@@ -38,7 +39,7 @@ export type Expr =
   | (Base & { kind: 'postfix'; op: string; operand: Expr })
   | (Base & { kind: 'assign'; op: string; target: Expr; value: Expr })
   | (Base & { kind: 'cond'; cond: Expr; then: Expr; else: Expr })
-  | (Base & { kind: 'call'; callee: Expr; args: Expr[]; overload?: number; typeArgs?: TypeRef[] })
+  | (Base & { kind: 'call'; callee: Expr; args: Expr[]; overload?: number; typeArgs?: TypeRef[]; listQuery?: true; textQuery?: true })
   | (Base & { kind: 'named'; name: string; value: Expr })
   | (Base & { kind: 'byref'; mode: 'ref' | 'out'; expr: Expr })
   | (Base & { kind: 'member'; target: Expr; name: string; nullSafe?: boolean })
@@ -63,6 +64,8 @@ export interface Param {
 export interface CaseClause {
   /** null 表示 默认 */
   label: Expr | null
+  /** 下一个标记与本标记写在同一个 情况 后面。 */
+  nextLabel?: true
   stmts: Stmt[]
   line: number
   col: number
@@ -94,7 +97,10 @@ export type Stmt =
   | (Base & { kind: 'region'; body: Stmt })
   /** 使用块：离开时调用目标对象的 关闭()，异常路径也会关闭 */
   | (Base & { kind: 'using'; target: Expr; body: Stmt })
-  | (Base & { kind: 'localFunc'; modifiers?: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt })
+  | (Base & {
+    kind: 'localFunc'; modifiers?: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt
+    typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]>; genericInstance?: true; genericOrigin?: string
+  })
   | (Base & { kind: 'empty' })
 
 // ---------------- 成员 ----------------
@@ -128,8 +134,14 @@ export type Decl =
   | (Base & { kind: 'delegate'; modifiers: Modifier[]; name: string; params: Param[]; ret: TypeRef })
   | (Base & { kind: 'namespace'; name: string; decls: Decl[] })
 
+export interface ImportDirective extends Base {
+  path: string
+  quoted: boolean
+  range?: { start: number; end: number }
+}
+
 export interface CompilationUnit {
-  usings: string[]
+  usings: ImportDirective[]
   /** 顶层语句：编译时自动包进隐式 主()，对应 C# 9 的 top-level statements */
   stmts: Stmt[]
   decls: Decl[]
@@ -141,7 +153,7 @@ export function stripPositions(node: unknown): unknown {
   if (node === null || typeof node !== 'object') return node
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (k === 'line' || k === 'col') continue
+    if (k === 'line' || k === 'col' || k === 'range' || k === 'sourceFile') continue
     out[k] = stripPositions(v)
   }
   return out

@@ -1,31 +1,51 @@
 ﻿[CmdletBinding()]
-param([Parameter(Position = 0)][string]$ProjectPath, [switch]$UpdateImporter)
+param([Parameter(Position = 0)][string]$ProjectPath, [switch]$UpdateImporter, [string]$RestoreBackup)
 
 $ErrorActionPreference = 'Stop'
 $CsayRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'unity-project.ps1')
 
 if (-not $ProjectPath) {
-    Add-Type -AssemblyName System.Windows.Forms
-    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    try {
-        $dialog.Description = '选择 Unity 项目目录（包含 Assets 和 ProjectSettings）'
-        $dialog.ShowNewFolderButton = $false
-        if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
-        $ProjectPath = $dialog.SelectedPath
-    } finally {
-        $dialog.Dispose()
-    }
+    . (Join-Path $PSScriptRoot 'windows-path-dialog.ps1')
+    $ProjectPath = Select-CsayPath '选择含 Assets 和 ProjectSettings 的 Unity 项目根目录' -Folder
+    if (-not $ProjectPath) { return }
 }
 
-$project = (Get-Item -LiteralPath $ProjectPath).FullName
-$assets = Join-Path $project 'Assets'
-$versionFile = Join-Path $project 'ProjectSettings\ProjectVersion.txt'
-if (-not (Test-Path -LiteralPath $assets -PathType Container) -or -not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
-    throw "请选择 Unity 项目根目录：$project"
+$projectInfo = Get-CsayUnityProject $ProjectPath $CsayRoot
+$project = $projectInfo.Path
+$unityVersion = $projectInfo.Version
+$target = $projectInfo.Target
+$settings = Join-Path $project 'UserSettings'
+
+function Backup-Importer {
+    $backup = Join-Path $settings ('CsayImporter-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.cs.bak')
+    [IO.File]::Copy($target, $backup)
+    Write-Host "原导入器已备份：$backup"
+    return $backup
 }
-$versionLine = Get-Content -LiteralPath $versionFile | Select-String '^m_EditorVersion:\s*(\S+)' | Select-Object -First 1
-if (-not $versionLine) { throw "无法读取 Unity 版本：$versionFile" }
-$unityVersion = $versionLine.Matches[0].Groups[1].Value
+
+if ($RestoreBackup) {
+    $selectedBackup = Get-Item -LiteralPath $RestoreBackup
+    if ($selectedBackup.PSIsContainer -or (Split-Path -Parent $selectedBackup.FullName) -ine $settings -or
+        $selectedBackup.Name -notlike 'CsayImporter-*.cs.bak') {
+        throw '请选择该工程 UserSettings 内的 Csay 导入器备份。'
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+    $previous = if (Test-Path -LiteralPath $target -PathType Leaf) { Backup-Importer }
+    try {
+        [IO.File]::WriteAllText((Join-Path $settings 'CsayGenerate.pending'), '')
+        [IO.File]::Copy($selectedBackup.FullName, $target, $true)
+    } catch {
+        if ($previous) { [IO.File]::Copy($previous, $target, $true) }
+        throw
+    }
+    Write-Host "已恢复 Unity 导入器：$($selectedBackup.FullName)"
+    return
+}
+
+if ($projectInfo.Action -eq 'Update' -and -not $UpdateImporter) {
+    throw "工程里已有不同版本的导入器。核对后可运行 接入Unity.bat `"$project`" -UpdateImporter：$target"
+}
 
 $cli = Join-Path $CsayRoot 'bin\csay.cmd'
 if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { $cli = Join-Path $CsayRoot 'csay.bat' }
@@ -51,32 +71,14 @@ if (-not $hasUgui -and -not (Test-Path -LiteralPath (Join-Path $project 'Package
     Write-Warning '工程清单中未确认 Unity UI（uGUI）。生成脚本前，请在 Unity Package Manager 确认它已启用。'
 }
 
-$importer = Join-Path $CsayRoot 'editors\Unity\CsayImporter.cs'
-if (-not (Test-Path -LiteralPath $importer -PathType Leaf)) { throw "找不到 Unity 导入器：$importer" }
-$target = Join-Path $assets 'Editor\CsayImporter.cs'
-$isNew = -not (Test-Path -LiteralPath $target)
-$copyImporter = $isNew
-if (-not $isNew) {
-    $current = [IO.File]::ReadAllText($target).Replace("`r`n", "`n")
-    $incoming = [IO.File]::ReadAllText($importer).Replace("`r`n", "`n")
-    if ($current -cne $incoming) {
-        if (-not $UpdateImporter) { throw "工程里已有不同版本的导入器。核对后可运行 接入Unity.bat `"$project`" -UpdateImporter：$target" }
-        $copyImporter = $true
-    }
-}
-
-$settings = Join-Path $project 'UserSettings'
 New-Item -ItemType Directory -Path $settings -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $settings 'CsayCli.txt'), $cli)
-if ($copyImporter) {
+if ($projectInfo.Action -ne 'Current') {
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-    if (-not $isNew) {
-        $backup = Join-Path $settings ('CsayImporter-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.cs.bak')
-        [IO.File]::Copy($target, $backup)
-        Write-Host "旧导入器已备份：$backup"
-    }
+    $upgrading = $projectInfo.Action -eq 'Update'
+    if ($upgrading) { $null = Backup-Importer }
     [IO.File]::WriteAllText((Join-Path $settings 'CsayGenerate.pending'), '')
-    [IO.File]::Copy($importer, $target, -not $isNew)
+    [IO.File]::Copy($projectInfo.Importer, $target, $upgrading)
 }
 
 Write-Host "已接入 Unity $unityVersion（$cliVersion）：$project"

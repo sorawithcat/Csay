@@ -46,37 +46,31 @@ ctxmenu.addEventListener('keydown', function (e) {
 function nodeMenu(node) {
   var items = [];
   var projectFile = /\.csayproj$/i.test(node.name);
+  var sourceFile = !node.dir && node.name.endsWith('.csay');
   var unity = currentUnityProject();
   if (node.dir) {
     items.push(menuItem('新建文件', function () { newFile(node.path); }));
     items.push(menuItem('新建文件夹', function () { newFolder(node.path); }));
     items.push(menuItem('打开此文件夹', function () { loadTree(node.path); }));
-    items.push(menuSep());
-    items.push(menuItem('重命名', function () { renameNode(node); }));
-    items.push(menuItem('删除', function () { deleteNode(node); }, true));
-    items.push(menuSep());
-    items.push(menuItem('复制路径', function () { copyPath(node); }));
-    items.push(menuItem('在资源管理器中显示', function () { revealNode(node); }));
   } else if (projectFile) {
     items.push(menuItem('编辑项目设置', editProject));
     if (!unity) items.push(menuItem('打包项目', packageProject));
-    items.push(menuSep());
-    items.push(menuItem('复制路径', function () { copyPath(node); }));
-    items.push(menuItem('在资源管理器中显示', function () { revealNode(node); }));
   } else {
     items.push(menuItem('打开', function () { openPath(node.path); }));
-    if (!unity) {
+    if (sourceFile && !unity) {
       items.push(menuItem('运行', function () { openPath(node.path).then(doRun); }, false, 'Ctrl+Enter'));
       items.push(menuItem('设为项目入口', function () { setProjectEntry(node.path); }));
     }
-    items.push(menuSep());
-    items.push(menuItem('新建同级文件', function () { newFile(parentPath(node.path)); }));
-    items.push(menuItem('重命名', function () { renameNode(node); }));
-    items.push(menuItem('删除', function () { deleteNode(node); }, true));
-    items.push(menuSep());
-    items.push(menuItem('复制路径', function () { copyPath(node); }));
-    items.push(menuItem('在资源管理器中显示', function () { revealNode(node); }));
   }
+  items.push(menuSep());
+  if (!node.dir) items.push(menuItem('新建同级文件', function () {
+    newFile(parentPath(node.path), sourceFile ? undefined : '新文件.txt');
+  }));
+  items.push(menuItem('重命名', function () { renameNode(node); }));
+  items.push(menuItem('删除', function () { deleteNode(node); }, true));
+  items.push(menuSep());
+  items.push(menuItem('复制路径', function () { copyPath(node); }));
+  items.push(menuItem('在资源管理器中显示', function () { revealNode(node); }));
   return items;
 }
 function blankMenu() {
@@ -93,26 +87,24 @@ function blankMenu() {
   return items;
 }
 function tabMenu(t) {
-  return [
-    menuItem('关闭', function () { closeTab(TABS.indexOf(t)); }),
-    menuItem('关闭其他', function () {
-      function closeOthers() {
-        if (!TABS.includes(t)) return;
-        TABS.forEach(function (tab) { if (tab !== t && tab.floating) removeFloat(tab); });
-        TABS = [t];
-        activate(0);
-      }
-      if (TABS.some(function (tab) { return tab !== t && tab.dirty; })) {
-        askConfirm('关闭其他文件', '其他标签有未保存的修改，确定关闭并放弃？')
-          .then(function (ok) { if (ok) closeOthers(); });
-      } else closeOthers();
+  var items = [
+    menuItem(t.pinned ? '取消固定' : '固定标签', function () {
+      t.pinned = !t.pinned;
+      renderTabs();
+      revealDockItem(t);
+      saveSession();
     }),
+    menuItem('关闭', function () { closeTab(TABS.indexOf(t)); }),
+    menuItem('关闭其他', function () { closeOtherTabs(t); }),
     menuSep(),
     menuItem('复制路径', function () { copyPath({ path: t.path }); })
   ];
+  if (listRecoverableEditorDrafts(t).length) items.push(menuItem('未保存的草稿', function () { openEditorDrafts(t); }));
+  return items;
 }
 
 function askText(title, label, value) {
+  if (modalResolve) return Promise.resolve(null);
   return new Promise(function (resolve) {
     modalResolve = resolve;
     modalInputMode = true;
@@ -125,6 +117,7 @@ function askText(title, label, value) {
   });
 }
 function askConfirm(title, message) {
+  if (modalResolve) return Promise.resolve(false);
   return new Promise(function (resolve) {
     modalResolve = resolve;
     modalInputMode = false;
@@ -132,23 +125,69 @@ function askConfirm(title, message) {
     modalMsg.textContent = message || '';
     modalInput.style.display = 'none';
     modal.classList.remove('hidden');
-    setTimeout(function () { document.getElementById('modalOk').focus(); }, 0);
+    setTimeout(function () { modalOk.focus(); }, 0);
   });
 }
-function finishModal(ok) {
+var modalOk = document.getElementById('modalOk');
+var modalDiscard = document.getElementById('modalDiscard');
+var modalSaveAll = document.getElementById('modalSaveAll');
+var modalDiscardAll = document.getElementById('modalDiscardAll');
+var modalDeleteOptions = document.getElementById('modalDeleteOptions');
+var modalPermanentDelete = document.getElementById('modalPermanentDelete');
+function askCloseTabs(title, message, remaining) {
+  if (modalResolve) return Promise.resolve(false);
+  var answer = askConfirm(title, message);
+  modalOk.textContent = '保存并关闭';
+  modalDiscard.hidden = false;
+  modalSaveAll.hidden = modalDiscardAll.hidden = remaining < 2;
+  return answer;
+}
+function updateDeleteButton() {
+  modalOk.textContent = modalPermanentDelete.checked ? '彻底删除' : '移到回收站';
+}
+function askDelete(message) {
+  if (modalResolve) return Promise.resolve(false);
+  var answer = askConfirm('删除', message);
+  modalPermanentDelete.checked = SETTINGS.permanentDeleteByDefault;
+  modalDeleteOptions.hidden = false;
+  updateDeleteButton();
+  return answer;
+}
+function finishModal(choice) {
   var resolve = modalResolve;
   modalResolve = null;
   modal.classList.add('hidden');
+  modalDiscard.hidden = true;
+  modalSaveAll.hidden = modalDiscardAll.hidden = true;
+  modalDeleteOptions.hidden = true;
+  modalOk.textContent = '确定';
   if (!resolve) return;
-  if (!ok) { resolve(modalInputMode ? null : false); return; }
-  resolve(modalInputMode ? modalInput.value : true);
+  if (!choice) { resolve(modalInputMode ? null : false); return; }
+  resolve(modalInputMode ? modalInput.value : choice);
 }
 document.getElementById('modalCancel').addEventListener('click', function () { finishModal(false); });
-document.getElementById('modalOk').addEventListener('click', function () { finishModal(true); });
+modalDiscard.addEventListener('click', function () { finishModal('discard'); });
+modalSaveAll.addEventListener('click', function () { finishModal('saveAll'); });
+modalDiscardAll.addEventListener('click', function () { finishModal('discardAll'); });
+modalPermanentDelete.addEventListener('change', updateDeleteButton);
+modalOk.addEventListener('click', function () {
+  if (!modalDeleteOptions.hidden) finishModal({ permanent: modalPermanentDelete.checked });
+  else finishModal(modalDiscard.hidden ? true : 'save');
+});
 modalInput.addEventListener('keydown', function (e) {
   if (e.key === 'Enter') { e.preventDefault(); finishModal(true); }
   if (e.key === 'Escape') { e.preventDefault(); finishModal(false); }
 });
 modal.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') { e.preventDefault(); finishModal(false); }
+  if (e.key !== 'Tab') return;
+  var controls = Array.from(modal.querySelectorAll('input, button')).filter(function (control) {
+    return !control.disabled && control.getClientRects().length > 0;
+  });
+  if (!controls.length) return;
+  var boundary = e.shiftKey ? controls[0] : controls[controls.length - 1];
+  if (document.activeElement === boundary) {
+    e.preventDefault();
+    (e.shiftKey ? controls[controls.length - 1] : controls[0]).focus();
+  }
 });

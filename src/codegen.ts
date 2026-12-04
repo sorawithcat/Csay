@@ -178,7 +178,7 @@ export class CodeGen {
 
   // ---------------- 基础设施 ----------------
 
-  private debuggerAt(line: number): void {
+  private debuggerAt(line: number, source: string): void {
     const seen = new Set<string>()
     for (const scope of this.scopes) {
       for (const [cn, t] of scope) {
@@ -189,7 +189,7 @@ export class CodeGen {
         if (value !== null) this.push(`csay_dbg_var_str(${JSON.stringify(cn)}, ${value});`)
       }
     }
-    const file = this.file.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    const file = source.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
     this.push(`#line ${line} "${file}"`)
     this.push('csay_dbg_line(__FILE__, __LINE__, __func__);')
   }
@@ -1674,6 +1674,14 @@ export class CodeGen {
     if (e.op === '=' && target.t.startsWith('列表:') && e.value.kind === 'array') {
       return { c: this.listAssign(target.c, target.t, e.value.elems), t: target.t }
     }
+    if (e.op === '??=' && target.t.startsWith('列表:') && e.value.kind === 'array') {
+      const reference = this.fresh('list_ref')
+      const init = this.listAssign(`*${reference}`, target.t, e.value.elems)
+      return {
+        c: `({ CsayList** ${reference} = &(${target.c}); *${reference} != NULL ? *${reference} : ${init}; })`,
+        t: target.t,
+      }
+    }
     const value = this.expr(e.value)
     if (e.op === '??=') {
       if (!target.t.startsWith('类:') && !target.t.startsWith('列表:') && !target.t.startsWith('表:')) {
@@ -2001,12 +2009,7 @@ export class CodeGen {
     }
     if (t.startsWith('表:')) {
       const { k, v } = this.mapParts(t)
-      const hashFn = k === '文本' ? 'csay_hash_str' : k === '真假' ? 'csay_hash_bool' : 'csay_hash_int'
-      const eqFn = k === '文本' ? 'csay_eq_str' : k === '真假' ? 'csay_eq_bool' : 'csay_eq_int'
-      return {
-        c: `csay_map_new((int64_t)sizeof(${this.cType(k)}), (int64_t)sizeof(${this.cType(v)}), ${hashFn}, ${eqFn})`,
-        t,
-      }
+      return { c: this.newMap(k, v), t }
     }
     if (!this.isObj(t)) throw new Unsupported(`新 ${t}`)
     const info = this.typeInfo(t)
@@ -2058,6 +2061,70 @@ export class CodeGen {
       c: `({ ${this.cType(t)} ${tmp} = ${recv}; if (${tmp}.fn == NULL) csay_throw_error(csay_error(${strLit('委托为空')}, 2)); ${fn}; })`,
       t: d.ret,
     }
+  }
+
+  private newMap(key: CType, value: CType): string {
+    const suffix = key === '文本' ? 'str' : key === '真假' ? 'bool' : 'int'
+    return `csay_map_new((int64_t)sizeof(${this.cType(key)}), (int64_t)sizeof(${this.cType(value)}), csay_hash_${suffix}, csay_eq_${suffix})`
+  }
+
+  private listQuery(recv: Value, name: string, args: Expr[], resultType: TypeRef | undefined): Value {
+    const element = recv.t.slice('列表:'.length)
+    const fold = name === '归并'
+    const group = name === '分组'
+    const quantifier = name === '任一' || name === '全部'
+    const callback = this.expr(args[fold ? 1 : 0])
+    const source = this.fresh('query')
+    const snapshot = source + '_snapshot'
+    const state = source + '_capture'
+    const index = source + '_i'
+    const item = source + '_item'
+    const result = source + '_result'
+    const mapped = source + '_mapped'
+    const bucket = source + '_bucket'
+    const itemType = this.cType(element)
+    const outElement = resultType === undefined ? element : this.resolveType(resultType)
+    const targetType = this.cType(outElement)
+    const callArgs = callback.direct === true ? [] : [state]
+    if (fold) callArgs.push(result)
+    callArgs.push(item)
+    const call = `${callback.c}(${callArgs.join(', ')})`
+    const out = [`CsayList* ${source} = ${recv.c};`]
+    let type: CType
+    if (fold) {
+      out.push(`${targetType} ${result} = ${this.coerce(this.expr(args[0]), outElement)};`)
+      type = outElement
+    } else if (group) {
+      out.push(`CsayMap* ${result} = ${this.newMap(outElement, recv.t)};`)
+      type = `表:${outElement}:${recv.t}`
+    } else if (quantifier) {
+      out.push(`bool ${result} = ${name === '全部' ? 'true' : 'false'};`)
+      type = '真假'
+    } else {
+      out.push(`CsayList* ${result} = csay_list_new((int64_t)sizeof(${targetType}));`)
+      type = `列表:${outElement}`
+    }
+    if (callback.direct !== true) out.push(`void* ${state} = ${callback.env ?? 'NULL'};`)
+    out.push(
+      `CsayList* ${snapshot} = ${source} == NULL ? NULL : csay_list_slice(${source}, 0, ${source}->len);`,
+      `for (CsayInt ${index} = 0; ${snapshot} != NULL && ${index} < ${snapshot}->len; ${index}++) {`,
+      `${itemType} ${item} = *(${itemType}*)csay_list_at(${snapshot}, ${index});`,
+    )
+    if (group) {
+      out.push(
+        `${targetType} ${mapped} = ${call};`,
+        `CsayList** ${bucket}_entry = (CsayList**)csay_map_ptr(${result}, &${mapped});`,
+        `CsayList* ${bucket} = ${bucket}_entry != NULL ? *${bucket}_entry : csay_list_new((int64_t)sizeof(${itemType}));`,
+        `if (${bucket}_entry == NULL) csay_map_set(${result}, &${mapped}, &${bucket});`,
+        `csay_list_add(${bucket}, &${item});`,
+      )
+    } else if (fold) out.push(`${result} = ${call};`)
+    else if (name === '筛选') out.push(`if (${call}) csay_list_add(${result}, &${item});`)
+    else if (name === '任一') out.push(`if (${call}) { ${result} = true; break; }`)
+    else if (name === '全部') out.push(`if (!${call}) { ${result} = false; break; }`)
+    else out.push(`${targetType} ${mapped} = ${call}; csay_list_add(${result}, &${mapped});`)
+    out.push('}', `${result};`)
+    return { c: `({ ${out.join(' ')} })`, t: type }
   }
 
   private nullSafeCall(e: Extract<Expr, { kind: 'call' }>): Value {
@@ -2154,6 +2221,9 @@ export class CodeGen {
         c: `({ CsayAny ${tmp} = ${v.c}; if (!${tmp}.tag) csay_throw_error(csay_error(csay_lit("可空值为 空"), CSAY_ERR_STATE)); ${this.nullableUnbox({ c: tmp, t: v.t }, base)}; })`,
         t: base,
       }
+    }
+    if (e.callee.kind === 'member' && e.listQuery) {
+      return this.listQuery(this.expr(e.callee.target), e.callee.name, e.args, e.typeArgs?.[0])
     }
     if (e.callee.kind === 'member' && e.callee.nullSafe === true) return this.nullSafeCall(e)
     if (e.callee.kind === 'name') {
@@ -2435,6 +2505,13 @@ export class CodeGen {
       }
 
       if (recv.t === '文本') {
+        if (name === '截取') {
+          return { c: `csay_str_slice(${recv.c}, ${this.expr(e.args[0]).c}, ${this.expr(e.args[1]).c})`, t: '文本' }
+        }
+        if (name === '开头是' || name === '结尾是') {
+          const fn = name === '开头是' ? 'csay_str_starts_with' : 'csay_str_ends_with'
+          return { c: `${fn}(${recv.c}, ${this.expr(e.args[0]).c})`, t: '真假' }
+        }
         if (name === '切分') return { c: `csay_split(${recv.c}, ${this.expr(e.args[0]).c})`, t: '列表:文本' }
         if (name === '切分空白') return { c: `csay_split_ws(${recv.c})`, t: '列表:文本' }
         if (name === '替换') {
@@ -2814,9 +2891,10 @@ export class CodeGen {
   // ---------------- 语句 ----------------
 
   stmt(s: Stmt, hook = true): void {
-    if (this.debuggerMode && hook && s.kind !== 'block') this.debuggerAt(s.line)
+    const source = s.sourceFile ?? this.file
+    if (this.debuggerMode && hook && s.kind !== 'block') this.debuggerAt(s.line, source)
     if (this.debug) {
-      const file = this.file.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+      const file = source.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
       this.push(`#line ${s.line} "${file}"`)
     }
     switch (s.kind) {
