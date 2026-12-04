@@ -1,7 +1,7 @@
 // Csay 编辑器：把标签拖出主编辑区，成为可移动的独立面板。
 function removeFloat(t) {
   if (t.floatEditor) {
-    try { t.floatEditor.toTextArea(); } catch (e) {}
+    t.floatEditor.swapDoc(new CodeMirror.Doc('', 'csay'));
     t.floatEditor = null;
   }
   if (t.floatPanel && t.floatPanel.parentNode) t.floatPanel.parentNode.removeChild(t.floatPanel);
@@ -11,7 +11,6 @@ function removeFloat(t) {
 
 function dockFloat(t) {
   if (!t.floating) return;
-  if (t.floatEditor) t.content = t.floatEditor.getValue();
   removeFloat(t);
   renderTabs();
   var idx = TABS.indexOf(t);
@@ -46,7 +45,7 @@ function createFloatPanel(t, x, y) {
   document.body.appendChild(panel);
 
   var editor = CodeMirror(body, {
-    value: t.content,
+    value: t.doc,
     mode: 'csay',
     lineNumbers: true,
     indentUnit: SETTINGS.tabSize,
@@ -59,7 +58,6 @@ function createFloatPanel(t, x, y) {
   t.floatEditor = editor;
 
   editor.on('change', function () {
-    t.content = editor.getValue();
     t.dirty = true;
     renderTabs();
   });
@@ -90,7 +88,6 @@ function createFloatPanel(t, x, y) {
 function floatTab(idx, x, y) {
   var t = TABS[idx];
   if (!t || t.floating) return;
-  if (idx === ACTIVE) capture();
   t.floating = true;
   if (idx === ACTIVE) {
     var next = -1;

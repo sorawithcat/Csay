@@ -1,26 +1,39 @@
 // 编译单元加载：处理 引 指令，把被引文件合并成一个编译单元。
 // 规则：
 //   引 数学;             → 加载同目录下的 数学.csay
-//   被引文件只能有类型声明和函数，不能有可执行语句
-//   主文件的可执行语句保持在最前，所有函数并入语句区
+//   被引文件的顶层语句按依赖顺序执行，然后才执行主文件的顶层语句
+//   所有函数并入语句区，顶层变量和主文件一样提升为全局变量
 // 重复引用会去重；同名类型不做冲突检查（教学规模用不上）。
 
 import { readFileSync, existsSync } from 'node:fs'
 import { resolve, dirname, basename } from 'node:path'
 import { parse } from './parser.ts'
-import { checkNames, collectNames } from './checker.ts'
-import { checkSemantics } from './semantics.ts'
+import { checkNames, collectNames, checkTypeVisibility } from './checker.ts'
+import { checkSemantics, collectNullArgs } from './semantics.ts'
 import { inferGenericArgs } from './generic-infer.ts'
+import { expandMethodGenerics, MethodGenericError } from './method-generics.ts'
+import { UNITY_PRELUDE } from './unity-prelude.ts'
 import type { CompilationUnit, Decl, Stmt } from './ast.ts'
 import type { Diagnostic } from './token.ts'
 
 export interface Loaded {
   unit: CompilationUnit
+  /** 主文件自己的编译单元；Unity 多脚本输出用它，避免把被引文件的声明重复生成 */
+  entryUnit?: CompilationUnit
   /** 主文件的绝对路径 */
   entry: string
   /** 所有参与编译的文件，按加载顺序 */
   files: string[]
   diags: Diagnostic[]
+  /** Unity 预置声明；未启用 Unity 时为空 */
+  preludeUnit?: CompilationUnit
+}
+
+export interface LoadOptions {
+  /** 注入 Unity 常用对象声明；仅 C# Unity 后端使用。 */
+  unity?: boolean
+  /** 在读取每个源文件前记录编译所用的输入。 */
+  beforeRead?: (path: string) => void
 }
 
 function isFunc(s: Stmt): s is Extract<Stmt, { kind: 'localFunc' }> {
@@ -40,16 +53,16 @@ function resolveImport(from: string, name: string): string {
   return resolve(dir, name + '.csay')
 }
 
-export function loadProgram(entryPath: string): Loaded {
-  return loadProgramInternal(entryPath)
+export function loadProgram(entryPath: string, options: LoadOptions = {}): Loaded {
+  return loadProgramInternal(entryPath, undefined, options)
 }
 
 /** 与 loadProgram 相同，但入口文件用调用方提供的文本（用于编辑器的未保存缓冲区）。 */
-export function loadProgramSource(entryPath: string, source: string): Loaded {
-  return loadProgramInternal(entryPath, source)
+export function loadProgramSource(entryPath: string, source: string, options: LoadOptions = {}): Loaded {
+  return loadProgramInternal(entryPath, source, options)
 }
 
-function loadProgramInternal(entryPath: string, entrySource?: string): Loaded {
+function loadProgramInternal(entryPath: string, entrySource?: string, options: LoadOptions = {}): Loaded {
   const entry = resolve(entryPath)
   const diags: Diagnostic[] = []
   const files: string[] = []
@@ -57,6 +70,8 @@ function loadProgramInternal(entryPath: string, entrySource?: string): Loaded {
   const cache = new Map<string, CompilationUnit>()
   const extDecls: Decl[] = []
   const extFuncs: Stmt[] = []
+  const depTop: Stmt[] = []
+  const prelude = options.unity === true ? parse(UNITY_PRELUDE).unit : null
 
   function loadOne(path: string, isEntry: boolean): CompilationUnit | null {
     if (seen.has(path)) return cache.get(path) ?? null
@@ -65,6 +80,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string): Loaded {
 
     let src: string
     try {
+      options.beforeRead?.(path)
       src = withoutBom(isEntry && entrySource !== undefined ? entrySource : readFileSync(path, 'utf8'))
     } catch {
       diags.push({
@@ -99,21 +115,15 @@ function loadProgramInternal(entryPath: string, entrySource?: string): Loaded {
     }
 
     if (!isEntry) {
-      const stmts = unit.stmts.filter((s) => !isFunc(s))
-      if (stmts.length > 0) {
-        diags.push({
-          severity: 'error', line: 1, col: 1, file: basename(path), filePath: path,
-          message: '被引文件不能有可执行语句',
-          hint: '把代码挪进函数里，被引文件只放类型和函数',
-        })
-      }
+      // 后序压入：依赖的顶层语句先于引用者执行。
+      depTop.push(...unit.stmts.filter((s) => !isFunc(s)))
     }
     return unit
   }
 
   const main = loadOne(entry, true)
   if (main === null) {
-    return { unit: { usings: [], stmts: [], decls: [] }, entry, files, diags }
+    return { unit: { usings: [], stmts: [], decls: [] }, entry, files, diags, preludeUnit: prelude ?? undefined }
   }
 
   // 名字与成员检查：所有依赖都加载完后，被 引 文件的顶层名和类型也对主文件可见
@@ -124,25 +134,100 @@ function loadProgramInternal(entryPath: string, entrySource?: string): Loaded {
       const allDecls: Decl[] = []
       const allFuncs: Stmt[] = []
       const allTop: Stmt[] = []
-      for (const u of cache.values()) {
+      const declOwner = new Map<Decl, string>()
+      const funcOwner = new Map<Stmt, string>()
+      const privateNames = new Map<string, Set<string>>()
+      const publicNames = new Set<string>()
+      const isPrivateFunc = (s: Stmt): boolean =>
+        s.kind === 'localFunc' && (s.modifiers ?? []).includes('私有')
+      const isPrivateDecl = (d: Decl): boolean =>
+        'modifiers' in d && d.modifiers.includes('私有')
+      if (prelude !== null) {
+        collectNames(prelude.stmts, allNames)
+        for (const d of prelude.decls) {
+          allDecls.push(d)
+          declOwner.set(d, '<prelude>')
+          allNames.add(d.name)
+          publicNames.add(d.name)
+        }
+        for (const f of prelude.stmts.filter(isFunc)) {
+          allFuncs.push(f)
+          funcOwner.set(f, '<prelude>')
+          publicNames.add(f.name)
+        }
+      }
+      for (const [file, u] of cache) {
         collectNames(u.stmts, allNames)
         for (const ud of u.decls) {
           allDecls.push(ud)
+          declOwner.set(ud, file)
           if (ud.kind === 'class' || ud.kind === 'struct' || ud.kind === 'interface' || ud.kind === 'enum') allNames.add(ud.name)
+          if (isPrivateDecl(ud)) {
+            const set = privateNames.get(file) ?? new Set<string>()
+            set.add(ud.name)
+            privateNames.set(file, set)
+          } else {
+            publicNames.add(ud.name)
+          }
         }
-        allFuncs.push(...u.stmts.filter(isFunc))
+        for (const f of u.stmts.filter(isFunc)) {
+          allFuncs.push(f)
+          funcOwner.set(f, file)
+          allNames.add(f.name)
+          if (isPrivateFunc(f)) {
+            const set = privateNames.get(file) ?? new Set<string>()
+            set.add(f.name)
+            privateNames.set(file, set)
+          } else {
+            publicNames.add(f.name)
+          }
+        }
         allTop.push(...u.stmts.filter((s) => !isFunc(s)))
       }
+      const namesFor = (file: string): Set<string> => {
+        const out = new Set(allNames)
+        for (const [owner, names] of privateNames) {
+          if (owner === file) continue
+          for (const name of names) if (!publicNames.has(name)) out.delete(name)
+        }
+        return out
+      }
+      const declsFor = (file: string): Decl[] =>
+        allDecls.filter((d) => !isPrivateDecl(d) || declOwner.get(d) === file)
+      const funcsFor = (file: string): Stmt[] =>
+        allFuncs.filter((f) => !isPrivateFunc(f) || funcOwner.get(f) === file)
+      const globalNullParams = collectNullArgs({ usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls })
+      const nullUnit: CompilationUnit = { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }
+      try {
+        expandMethodGenerics([...cache.values()])
+      } catch (e) {
+        const at = e instanceof MethodGenericError ? e : null
+        diags.push({
+          severity: 'error', line: at?.line ?? 1, col: at?.col ?? 1,
+          message: e instanceof Error ? e.message : String(e),
+        })
+      }
       for (const [file, u] of cache) {
-        for (const nd of checkNames(u, allNames)) {
+        for (const nd of checkNames(u, namesFor(file))) {
+          diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
+        }
+        const hiddenTypes = new Set(
+          allDecls.filter((d) => isPrivateDecl(d) && declOwner.get(d) !== file).map((d) => d.name),
+        )
+        for (const nd of checkTypeVisibility(u, hiddenTypes)) {
           diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
         }
       }
-      const regionUnit: CompilationUnit = { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }
       for (const [file, u] of cache) {
-        for (const nd of checkSemantics(u, allDecls, allFuncs, regionUnit)) {
+        const decls = declsFor(file)
+        const funcs = funcsFor(file)
+        const regionUnit: CompilationUnit = { usings: [], stmts: [...funcs, ...allTop], decls }
+        for (const nd of checkSemantics(u, decls, funcs, regionUnit, globalNullParams, { nullUnit, unity: options.unity })) {
           diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
         }
+      }
+      if (prelude !== null) {
+        for (const nd of checkSemantics(prelude, allDecls, allFuncs, { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }, globalNullParams)) diags.push(nd)
       }
     }
   }
@@ -157,14 +242,18 @@ function loadProgramInternal(entryPath: string, entrySource?: string): Loaded {
   }
   extFuncs.push(...main.stmts.filter(isFunc))
 
+  const preludeDecls = prelude === null ? [] : prelude.decls
+  const preludeFuncs = prelude === null ? [] : prelude.stmts.filter(isFunc)
   return {
     unit: {
       usings: [],
-      stmts: [...extFuncs, ...main.stmts.filter((s) => !isFunc(s))],
-      decls: [...extDecls, ...main.decls],
+      stmts: [...preludeFuncs, ...extFuncs, ...depTop, ...main.stmts.filter((s) => !isFunc(s))],
+      decls: [...preludeDecls, ...extDecls, ...main.decls],
     },
     entry,
     files,
     diags,
+    entryUnit: main,
+    preludeUnit: prelude ?? undefined,
   }
 }

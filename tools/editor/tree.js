@@ -94,6 +94,7 @@ function loadTree(dir) {
       folderTitle.textContent = d.name + '  ·  ' + d.dir;
       SELECTED = null;
       renderTree();
+      selectTreePath(FILE);
       loadProject();
       saveSession();
       setStatus('已打开 ' + d.name);

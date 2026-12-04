@@ -61,12 +61,23 @@ export function expr(e: Expr): string {
     case 'postfix': return `${expr(e.operand)}${e.op}`
     case 'assign': return `${expr(e.target)} ${e.op} ${expr(e.value)}`
     case 'cond': return `${expr(e.cond)} ? ${expr(e.then)} : ${expr(e.else)}`
-    case 'call': return `${expr(e.callee)}(${e.args.map(expr).join(', ')})`
+    case 'call': return `${expr(e.callee)}${e.typeArgs === undefined ? '' : `<${e.typeArgs.map(typeRef).join(', ')}>`}(${e.args.map(expr).join(', ')})`
     case 'named': return `${e.name}: ${expr(e.value)}`
     case 'byref': return `${e.mode === 'ref' ? '引用' : '输出'} ${expr(e.expr)}`
     case 'member': return `${expr(e.target)}${e.nullSafe ? '?.' : '.'}${e.name}`
     case 'index': return `${expr(e.target)}[${expr(e.index)}]`
-    case 'new': return `新 ${typeRef(e.type)}(${e.args.map(expr).join(', ')})`
+    case 'copy': {
+      const inits = e.inits.length === 0
+        ? ''
+        : ` { ${e.inits.map((x) => `${x.name} = ${expr(x.value)}`).join(', ')} }`
+      return `${expr(e.target)} 复制${inits}`
+    }
+    case 'new': {
+      const inits = e.inits === undefined || e.inits.length === 0
+        ? ''
+        : ` { ${e.inits.map((x) => `${x.name} = ${expr(x.value)}`).join(', ')} }`
+      return `新 ${typeRef(e.type)}(${e.args.map(expr).join(', ')})${inits}`
+    }
     case 'array': return `[${e.elems.map(expr).join(', ')}]`
     case 'cast': return `(${typeRef(e.type)}) ${expr(e.expr)}`
     case 'paren': return `(${expr(e.expr)})`
@@ -112,7 +123,7 @@ function stmtInline(s: Stmt): string {
     case 'expr': return `${expr(s.expr)};`
     case 'var': return `${typeRef(s.type)} ${s.name}${s.init === null ? '' : ' = ' + expr(s.init)};`
     case 'empty': return ';'
-    case 'localFunc': return `${typeRef(s.ret)} ${s.name}(${params(s.params)}) ${blockInline(s.body)}`
+    case 'localFunc': return `${s.modifiers?.length ? modifiers(s.modifiers) : ''}${typeRef(s.ret)} ${s.name}(${params(s.params)}) ${blockInline(s.body)}`
     default: return stmt(s, 0).replace(/\n\s*/g, ' ')
   }
 }
@@ -139,7 +150,7 @@ export function stmt(s: Stmt, depth: number): string {
     case 'empty':
       return `${p};`
     case 'localFunc':
-      return `${p}${typeRef(s.ret)} ${s.name}(${params(s.params)})${blockBody(s.body, depth)}`
+      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${typeRef(s.ret)} ${s.name}(${params(s.params)})${blockBody(s.body, depth)}`
     case 'if': {
       let out = `${p}若 (${expr(s.cond)})${blockBody(s.then, depth)}`
       let els = s.els
@@ -212,7 +223,10 @@ function member(m: Member, depth: number): string {
       return `${p}${modifiers(m.modifiers)}${typeRef(m.type)} ${m.name}${m.init === null ? '' : ' = ' + expr(m.init)};`
     case 'method': {
       const body = m.body === null ? ';' : m.exprBody != null ? ` => ${expr(m.exprBody)};` : blockBody(m.body, depth)
-      return `${p}${modifiers(m.modifiers)}${typeRef(m.ret)} ${m.name}(${params(m.params)})${body}`
+      const tps = m.typeParams === undefined || m.typeParams.length === 0
+        ? ''
+        : `<${m.typeParams.map((p) => m.typeConstraints?.[p] === undefined ? p : `${p}: ${m.typeConstraints[p].map(typeRef).join(' & ')}`).join(', ')}>`
+      return `${p}${modifiers(m.modifiers)}${typeRef(m.ret)} ${m.name}${tps}(${params(m.params)})${body}`
     }
     case 'ctor': {
       const base = m.baseArgs === null ? '' : ` : 基(${m.baseArgs.map(expr).join(', ')})`

@@ -1,6 +1,17 @@
 // Csay 编辑器：project.js
+function currentUnityProject() { return TREE && TREE.unityProject; }
 function renderProject() {
   var box = document.getElementById('projectInfo');
+  var unity = currentUnityProject();
+  document.getElementById('btnRun').hidden = !!unity;
+  document.getElementById('btnPackage').hidden = !!unity;
+  document.getElementById('hint').textContent = 'Ctrl+S 保存' + (unity ? '' : ' · Ctrl+Enter 运行')
+    + ' · F12 定义 · Shift+F12 引用 · Ctrl+N 新建';
+  if (unity) {
+    box.textContent = 'Unity 项目 · ' + unity.name;
+    box.title = unity.root;
+    return;
+  }
   if (!PROJECT || !PROJECT_EXISTS || !PROJECT.entry) {
     box.textContent = '未配置项目 · 点击设置';
     box.title = '点击选择项目入口和打包设置';
@@ -15,9 +26,12 @@ function loadProject() {
   PROJECT = null;
   PROJECT_EXISTS = false;
   renderProject();
-  return fetch('/api/project?dir=' + encodeURIComponent(TREE_ROOT))
+  if (currentUnityProject()) return Promise.resolve(null);
+  var dir = TREE_ROOT;
+  return fetch('/api/project?dir=' + encodeURIComponent(dir))
     .then(function (r) { return r.json(); })
     .then(function (d) {
+      if (TREE_ROOT !== dir || currentUnityProject()) return null;
       if (d.error) { setStatus(d.error, 'err'); return null; }
       PROJECT = d.project;
       PROJECT_PATH = d.path;
@@ -81,6 +95,19 @@ function parseTargets(text) {
 }
 function editProject() {
   if (!TREE_ROOT) { setStatus('先打开一个文件夹', 'err'); return; }
+  var unity = currentUnityProject();
+  var close = document.getElementById('projCancel');
+  document.getElementById('projTitle').textContent = unity ? 'Unity 项目 · ' + unity.name : '项目设置';
+  document.getElementById('projUnity').hidden = !unity;
+  document.getElementById('projStandalone').hidden = !!unity;
+  document.getElementById('projSave').hidden = !!unity;
+  close.textContent = unity ? '关闭' : '取消';
+  if (unity) {
+    document.getElementById('projUnityRoot').textContent = unity.root;
+    projectModal.classList.remove('hidden');
+    close.focus();
+    return;
+  }
   var base = PROJECT_EXISTS && PROJECT
     ? PROJECT
     : { name: baseName(TREE_ROOT) || 'Csay 项目', entry: '', output: baseName(TREE_ROOT) || '程序', version: '0.2.0', exclude: [], resources: [], dependencies: [], beforeBuild: '', afterBuild: '', targets: [] };
@@ -103,6 +130,7 @@ function closeProjectDialog() {
   cm.focus();
 }
 function saveProjectForm() {
+  if (currentUnityProject()) return;
   var name = document.getElementById('projName').value.trim();
   var entry = document.getElementById('projEntry').value.trim();
   var output = document.getElementById('projOutput').value.trim();
@@ -135,6 +163,7 @@ function setProjectEntry(path) {
   saveProject(p);
 }
 function packageProject() {
+  if (currentUnityProject()) return;
   if (!PROJECT || !PROJECT_EXISTS || !PROJECT.entry) {
     setStatus('先配置项目入口，再打包', 'err');
     editProject();
@@ -217,23 +246,26 @@ function deleteNode(node) {
     fetch('/api/delete', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path: target.path, root: TREE_ROOT }) })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d.error) { setStatus(d.error, 'err'); return; }
+        if (d.error && !d.deleted) { setStatus(d.error, 'err'); return; }
         removeTabsUnder(target.path);
         SELECTED = null;
-        loadTree(TREE_ROOT);
-        setStatus('已删除', 'ok');
+        loadTree(TREE_ROOT).then(function () {
+          setStatus(d.error || '已删除', d.error ? 'err' : 'ok');
+        });
       });
   });
 }
 function removeTabsUnder(path) {
-  var activePath = current() ? current().path : '';
-  var kept = [];
-  for (var i = 0; i < TABS.length; i++) if (!under(TABS[i].path, path)) kept.push(TABS[i]);
-  TABS = kept;
-  if (TABS.length === 0) { clearEditor(); return; }
-  var idx = 0;
-  for (var j = 0; j < TABS.length; j++) if (TABS[j].path === activePath) idx = j;
-  activate(idx);
+  var active = current();
+  TABS = TABS.filter(function (t) {
+    if (!under(t.path, path)) return true;
+    if (t.floating) removeFloat(t);
+    return false;
+  });
+  var idx = TABS.indexOf(active);
+  if (idx < 0) idx = TABS.findIndex(function (t) { return !t.floating; });
+  if (idx < 0) clearEditor();
+  else activate(idx);
 }
 function renameNode(node) {
   if (!node) return;

@@ -1,12 +1,14 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'Csay'),
     [switch]$NoPath,
-    [switch]$NoAssociation
+    [switch]$NoAssociation,
+    [switch]$NoShortcut
 )
 
 $ErrorActionPreference = 'Stop'
-$Source = $PSScriptRoot
+$Source = [IO.Path]::GetFullPath($PSScriptRoot)
+$Prefix = [IO.Path]::GetFullPath($Prefix)
 $NodeVersion = 'v24.19.0'
 $NodeUrl = "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip"
 
@@ -14,48 +16,46 @@ function Write-Step([string]$Text) {
     Write-Host "[Csay] $Text" -ForegroundColor Cyan
 }
 
-function Test-Node([string]$Exe) {
+function Get-NodeVersion([string]$Exe) {
     try {
         $v = & $Exe --version 2>$null
-        return ($v -match '^v(\d+)\.')
+        if ($LASTEXITCODE -eq 0 -and $v -match '^v(\d+\.\d+\.\d+)$') { return [version]$Matches[1] }
     } catch {
-        return $false
+        return $null
     }
 }
 
 Write-Step "安装目录：$Prefix"
 
-$required = @('src\cli.ts', 'tools\tcc\tcc.exe', 'selfhost\编译器.csay')
+$required = @('src\cli.ts', 'tools\tcc\tcc.exe', 'tools\editor-workspace.mjs', 'selfhost\编译器.csay', 'editors\Unity\CsayImporter.cs')
 foreach ($rel in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $Source $rel))) {
         throw "安装包不完整：缺少 $rel"
     }
 }
 
-New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
-
 # 复制编译器、文档与工具。node_modules 不需要，项目没有运行时依赖。
-foreach ($item in @('src', 'tools', 'docs', 'selfhost', 'examples', 'tests')) {
-    $from = Join-Path $Source $item
-    if (-not (Test-Path -LiteralPath $from)) { continue }
-    $to = Join-Path $Prefix $item
-    if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
-    Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
+$directories = @('src', 'tools', 'docs', 'editors', 'selfhost', 'examples', 'tests')
+if ($Source.TrimEnd('\') -eq $Prefix.TrimEnd('\')) { throw '请把 Csay 安装到解压目录之外。' }
+foreach ($item in $directories) {
+    $from = (Join-Path $Source $item) + '\'
+    $to = (Join-Path $Prefix $item) + '\'
+    if (($Prefix + '\').StartsWith($from, [StringComparison]::OrdinalIgnoreCase) -or
+        ($Source + '\').StartsWith($to, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "安装目录与源文件目录重叠：$Prefix"
+    }
 }
-foreach ($file in @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat')) {
-    $from = Join-Path $Source $file
-    if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $Prefix -Force }
-}
-
-# 选择 Node：优先使用系统 Node 22+，否则下载官方便携版。
+# 选择 Node：优先使用能运行 TypeScript 的系统 Node，否则下载官方便携版。
 $nodeExe = $null
-$nodeFlags = ''
-$sysNode = Get-Command node -ErrorAction SilentlyContinue
-if ($null -ne $sysNode -and (Test-Node $sysNode.Source)) {
-    $major = [int]((& $sysNode.Source --version).Trim().Substring(1).Split('.')[0])
-    if ($major -ge 22) {
+$nodeOptions = ''
+$selectedNodeVersion = $null
+$minNodeVersion = [version]'22.6.0'
+$sysNode = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -ne $sysNode) {
+    $systemVersion = Get-NodeVersion $sysNode.Source
+    if ($null -ne $systemVersion -and $systemVersion -ge $minNodeVersion) {
         $nodeExe = $sysNode.Source
-        if ($major -lt 23) { $nodeFlags = '--experimental-strip-types' }
+        $selectedNodeVersion = $systemVersion
         Write-Step "使用系统 Node：$nodeExe"
     }
 }
@@ -63,13 +63,14 @@ if ($null -ne $sysNode -and (Test-Node $sysNode.Source)) {
 if ($null -eq $nodeExe) {
     $nodeDir = Join-Path $Prefix 'node'
     $nodeExe = Join-Path $nodeDir 'node.exe'
-    if (-not (Test-Path -LiteralPath $nodeExe)) {
-        Write-Step "未找到 Node 22+，正在下载便携版 Node $NodeVersion ..."
+    if (Test-Path -LiteralPath $nodeExe -PathType Leaf) { $selectedNodeVersion = Get-NodeVersion $nodeExe }
+    if ($null -eq $selectedNodeVersion -or $selectedNodeVersion -lt $minNodeVersion) {
+        Write-Step "未找到可用的 Node.js，正在下载便携版 Node $NodeVersion ..."
         $zip = Join-Path $env:TEMP "csay-node-$NodeVersion.zip"
         try {
             Invoke-WebRequest -Uri $NodeUrl -OutFile $zip -UseBasicParsing
         } catch {
-            throw "Node 下载失败。请先安装 Node.js 22 或更高版本后重试：https://nodejs.org/"
+            throw "Node 下载失败。请先安装 Node.js 22.6 或更高版本后重试：https://nodejs.org/"
         }
         $tmp = Join-Path $env:TEMP "csay-node-$NodeVersion"
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
@@ -81,8 +82,26 @@ if ($null -eq $nodeExe) {
         Copy-Item -LiteralPath (Join-Path $found.Directory.FullName 'node_modules') -Destination $nodeDir -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        $selectedNodeVersion = [version]$NodeVersion.Substring(1)
     }
     Write-Step "已安装便携版 Node：$nodeExe"
+}
+if (($selectedNodeVersion.Major -eq 22 -and $selectedNodeVersion.Minor -lt 18) -or
+    ($selectedNodeVersion.Major -eq 23 -and $selectedNodeVersion.Minor -lt 6)) {
+    $nodeOptions = 'set "NODE_OPTIONS=--experimental-strip-types %NODE_OPTIONS%"'
+}
+
+New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
+foreach ($item in $directories) {
+    $from = Join-Path $Source $item
+    if (-not (Test-Path -LiteralPath $from)) { continue }
+    $to = Join-Path $Prefix $item
+    if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
+    Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
+}
+foreach ($file in @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat', '接入Unity.bat')) {
+    $from = Join-Path $Source $file
+    if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $Prefix -Force }
 }
 
 # 启动器
@@ -95,7 +114,8 @@ $launcherText = @"
 @echo off
 setlocal
 chcp 65001 >nul
-$nodeCommand $nodeFlags "%~dp0..\src\cli.ts" %*
+$nodeOptions
+$nodeCommand "%~dp0..\src\cli.ts" %*
 "@
 Set-Content -LiteralPath $launcher -Value $launcherText -Encoding ASCII
 $editorLauncher = Join-Path $bin 'csay-editor.cmd'
@@ -103,7 +123,8 @@ $editorText = @"
 @echo off
 setlocal
 chcp 65001 >nul
-$nodeCommand $nodeFlags "%~dp0..\tools\editor.mjs" %*
+$nodeOptions
+$nodeCommand "%~dp0..\tools\editor.mjs" %*
 "@
 Set-Content -LiteralPath $editorLauncher -Value $editorText -Encoding ASCII
 
@@ -137,17 +158,19 @@ if (-not $NoAssociation) {
 }
 
 # 开始菜单快捷方式
-try {
-    $shell = New-Object -ComObject WScript.Shell
-    $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Csay 编辑器.lnk'
-    $shortcut = $shell.CreateShortcut($lnk)
-    $shortcut.TargetPath = $editorLauncher
-    $shortcut.WorkingDirectory = $Prefix
-    $shortcut.Description = 'Csay 语言编辑器'
-    $shortcut.Save()
-    Write-Step "已创建开始菜单快捷方式"
-} catch {
-    Write-Warning "开始菜单快捷方式创建失败，不影响使用：$_"
+if (-not $NoShortcut) {
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Csay 编辑器.lnk'
+        $shortcut = $shell.CreateShortcut($lnk)
+        $shortcut.TargetPath = $editorLauncher
+        $shortcut.WorkingDirectory = $Prefix
+        $shortcut.Description = 'Csay 语言编辑器'
+        $shortcut.Save()
+        Write-Step "已创建开始菜单快捷方式"
+    } catch {
+        Write-Warning "开始菜单快捷方式创建失败，不影响使用：$_"
+    }
 }
 
 Write-Host ''

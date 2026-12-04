@@ -1,7 +1,7 @@
 // 轻量语义检查：找出「完全不存在」的名字引用。
 // 不做类型分析，只查作用域里有没有这个名字——已能把拼错变量名、
 // 调用不存在的函数这类问题在编辑期报出来。
-import type { CompilationUnit, Decl, Expr, Stmt, Member, Param } from './ast.ts'
+import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from './ast.ts'
 import type { Diagnostic } from './token.ts'
 import { BUILTIN_NAMES } from './stdlib.ts'
 
@@ -60,7 +60,9 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
       if (!scope.has(e.name) && !BUILTIN_NAMES.has(e.name)) err(ctx, e.name, e.line, e.col)
       return
     case 'binary':
-      checkExpr(e.left, scope, ctx); checkExpr(e.right, scope, ctx); return
+      checkExpr(e.left, scope, ctx)
+      if (e.op !== '是') checkExpr(e.right, scope, ctx)
+      return
     case 'unary': case 'postfix':
       checkExpr(e.operand, scope, ctx); return
     case 'assign':
@@ -84,6 +86,10 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
       checkExpr(e.target, scope, ctx); return
     case 'index':
       checkExpr(e.target, scope, ctx); checkExpr(e.index, scope, ctx); return
+    case 'copy':
+      checkExpr(e.target, scope, ctx)
+      for (const init of e.inits) checkExpr(init.value, scope, ctx)
+      return
     case 'new':
       for (const a of e.args) checkExpr(a, scope, ctx)
       return
@@ -195,11 +201,17 @@ function checkMember(m: Member, outerScope: Set<string>, ctx: Ctx): void {
   }
 }
 
-function checkDecl(d: Decl, ctx: Ctx, classMembers: Map<string, Set<string>>, classBases: Map<string, string>): void {
+function checkDecl(
+  d: Decl,
+  ctx: Ctx,
+  classMembers: Map<string, Set<string>>,
+  classBases: Map<string, string>,
+  outerScope: Set<string>,
+): void {
   switch (d.kind) {
     case 'class': case 'struct': {
-      // 类成员互相可见：先把所有成员名（含继承链）收集起来，再逐个检查
-      const members = new Set<string>()
+      // 类成员互相可见：先把所有成员名（含继承链）和顶层名字收集起来，再逐个检查
+      const members = new Set<string>(outerScope)
       const addBase = (name: string): void => {
         for (const m of classMembers.get(name) ?? []) members.add(m)
         const base = classBases.get(name)
@@ -219,11 +231,11 @@ function checkDecl(d: Decl, ctx: Ctx, classMembers: Map<string, Set<string>>, cl
       return
     case 'enum':
       for (const item of d.items) {
-        if (item.value !== null) checkExpr(item.value, new Set<string>(), ctx)
+        if (item.value !== null) checkExpr(item.value, new Set<string>(outerScope), ctx)
       }
       return
     case 'namespace':
-      for (const inner of d.decls) checkDecl(inner, ctx, classMembers, classBases)
+      for (const inner of d.decls) checkDecl(inner, ctx, classMembers, classBases, outerScope)
       return
     default: return
   }
@@ -261,7 +273,118 @@ export function checkNames(unit: CompilationUnit, extraNames: Iterable<string> =
     }
   }
   walk(unit.decls)
-  for (const d of unit.decls) checkDecl(d, ctx, classMembers, classBases)
+  for (const d of unit.decls) checkDecl(d, ctx, classMembers, classBases, topScope)
 
   return ctx.diags
+}
+
+/** 跨文件私有类型检查：这里只确认没有引用别的文件声明的私有类型。 */
+export function checkTypeVisibility(unit: CompilationUnit, hidden: Set<string>): Diagnostic[] {
+  const diags: Diagnostic[] = []
+  const reported = new Set<string>()
+  const type = (t: TypeRef | null | undefined): void => {
+    if (t === null || t === undefined) return
+    if (t.kind === 'array') {
+      type(t.elem)
+      return
+    }
+    if (hidden.has(t.name)) {
+      const key = `${t.name}:${t.line}:${t.col}`
+      if (!reported.has(key)) {
+        reported.add(key)
+        diags.push({
+          severity: 'error', line: t.line, col: t.col,
+          message: `类型「${t.name}」是另一个文件的私有类型`,
+          hint: '把它改成 公开，或者只在声明它的文件里使用',
+        })
+      }
+    }
+    t.typeArgs.forEach(type)
+  }
+  const params = (list: Param[]): void => list.forEach((p) => type(p.type))
+  const stmt = (s: Stmt): void => {
+    switch (s.kind) {
+      case 'block': s.stmts.forEach(stmt); return
+      case 'var': type(s.type); if (s.init !== null) expr(s.init); return
+      case 'expr': expr(s.expr); return
+      case 'if': expr(s.cond); stmt(s.then); if (s.els !== null) stmt(s.els); return
+      case 'while': expr(s.cond); stmt(s.body); return
+      case 'dowhile': stmt(s.body); expr(s.cond); return
+      case 'for':
+        if (s.init !== null) stmt(s.init)
+        if (s.cond !== null) expr(s.cond)
+        s.step.forEach(expr); stmt(s.body); return
+      case 'foreach':
+        type(s.elemType); expr(s.iter); stmt(s.body); return
+      case 'switch':
+        expr(s.subject)
+        for (const c of s.clauses) {
+          if (c.label !== null) expr(c.label)
+          c.stmts.forEach(stmt)
+        }
+        return
+      case 'return': if (s.value !== null) expr(s.value); return
+      case 'throw': expr(s.value); return
+      case 'try':
+        stmt(s.body)
+        for (const c of s.catches) { type(c.type); stmt(c.body); if (c.filter) expr(c.filter) }
+        if (s.fin !== null) stmt(s.fin)
+        return
+      case 'region': stmt(s.body); return
+      case 'using': expr(s.target); stmt(s.body); return
+      case 'localFunc': type(s.ret); params(s.params); stmt(s.body); return
+      default: return
+    }
+  }
+  const expr = (e: Expr): void => {
+    switch (e.kind) {
+      case 'string': e.segs.forEach((s) => { if (s.kind === 'expr') expr(s.expr) }); return
+      case 'binary': expr(e.left); if (e.op !== '是') expr(e.right); return
+      case 'unary': case 'postfix': expr(e.operand); return
+      case 'assign': expr(e.target); expr(e.value); return
+      case 'cond': expr(e.cond); expr(e.then); expr(e.else); return
+      case 'call': expr(e.callee); e.args.forEach(expr); return
+      case 'named': expr(e.value); return
+      case 'byref': expr(e.expr); return
+      case 'member': expr(e.target); return
+      case 'index': expr(e.target); expr(e.index); return
+      case 'copy': expr(e.target); e.inits.forEach((x) => expr(x.value)); return
+      case 'new': type(e.type); e.args.forEach(expr); return
+      case 'cast': type(e.type); expr(e.expr); return
+      case 'array': e.elems.forEach(expr); return
+      case 'paren': expr(e.expr); return
+      case 'lambda':
+        params(e.params)
+        if (e.body.kind === 'block') stmt(e.body)
+        else expr(e.body)
+        return
+      default: return
+    }
+  }
+  const member = (m: Member): void => {
+    switch (m.kind) {
+      case 'field': type(m.type); if (m.init !== null) expr(m.init); return
+      case 'method': type(m.ret); params(m.params); if (m.body !== null) stmt(m.body); if (m.exprBody) expr(m.exprBody); return
+      case 'ctor': params(m.params); if (m.baseArgs !== null) m.baseArgs.forEach(expr); stmt(m.body); if (m.exprBody) expr(m.exprBody); return
+      case 'prop':
+        type(m.type)
+        for (const a of m.accessors) stmt(a.body)
+        if (m.exprBody) expr(m.exprBody)
+        return
+      case 'ifaceMethod': type(m.ret); params(m.params); return
+      case 'ifaceProp': type(m.type); return
+    }
+  }
+  const decl = (d: Decl): void => {
+    switch (d.kind) {
+      case 'namespace': d.decls.forEach(decl); return
+      case 'class': case 'struct': case 'interface':
+        d.bases.forEach(type); d.members.forEach(member); return
+      case 'enum': return
+      case 'delegate': params(d.params); type(d.ret); return
+    }
+  }
+  unit.stmts.forEach(stmt)
+  unit.decls.forEach(decl)
+  return diags
 }

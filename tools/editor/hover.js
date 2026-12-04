@@ -39,7 +39,7 @@ function scanEnums(text) {
 
 function scanTypes(text) {
   var types = {};
-  var re = /(?:类|结构|接口)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)/g;
+  var re = /(?:类|结构|接口)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:\s*<([^>]*)>)?/g;
   var m;
   while ((m = re.exec(text))) {
     var name = m[1];
@@ -58,10 +58,12 @@ function scanTypes(text) {
     var body = text.slice(open + 1, close);
     var bodyStart = open + 1;
     var bodyOffset = 0;
+    var typeParams = m[2] ? m[2].split(',').map(function (p) { return p.trim().split(':')[0].trim(); }) : [];
     var members = [];
     members._methods = {};
     members._fields = {};
     members._static = {};
+    members._private = {};
     members._docs = {};
     var memberDepth = 0;
     var lines = body.split('\n');
@@ -70,12 +72,13 @@ function scanTypes(text) {
       var lineStartAbs = bodyStart + bodyOffset;
       bodyOffset += lineText.length + 1;
       if (memberDepth === 0) {
-        var memberRe = /^\s*((?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常)\s+)*)([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*([（(]|;|=|\{)/;
+        var memberRe = /^\s*((?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常)\s+)*)([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:?]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*([（(]|;|=|\{)/;
         var mm = memberRe.exec(lineText);
         if (mm) {
           var isStatic = /静态/.test(mm[1]);
           if (members.indexOf(mm[3]) < 0) members.push(mm[3]);
           members._static[mm[3]] = isStatic;
+          members._private[mm[3]] = /私有/.test(mm[1]);
           members._docs[mm[3]] = docBefore(text, lineStartAbs);
           if (mm[4] === '(' || mm[4] === '（') {
             var openParen = lineText.indexOf('(', mm.index + mm[0].length - 1);
@@ -110,6 +113,7 @@ function scanTypes(text) {
         else if (ch === '}') memberDepth--;
       }
     }
+    members._typeParams = typeParams;
     members._doc = docBefore(text, text.lastIndexOf('\n', m.index) + 1);
     types[name] = members;
     re.lastIndex = close + 1;
@@ -145,6 +149,17 @@ function baseClassName(text, cls) {
   return m ? m[1] : null;
 }
 
+function knownUnityType(name) {
+  if (!name || typeof UNITY_TYPE_MEMBERS === 'undefined') return false;
+  var base = baseTypeName(name);
+  return !!(UNITY_TYPE_MEMBERS[base] || (typeof UNITY_ENUM_MEMBERS !== 'undefined' && UNITY_ENUM_MEMBERS[base]));
+}
+
+function knownUnityStruct(name) {
+  if (!name || typeof UNITY_STRUCT_NAMES === 'undefined') return false;
+  return UNITY_STRUCT_NAMES.indexOf(baseTypeName(name)) >= 0;
+}
+
 function detectReceiverType(text, receiver, pos) {
   if (!receiver) return null;
   if ((receiver === '自' || receiver === '基') && pos !== undefined) {
@@ -154,21 +169,25 @@ function detectReceiverType(text, receiver, pos) {
   var types = scanTypes(text);
   if (types[receiver]) return receiver;
   var vars = {};
-  var varRe = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?:=|;|,|\)|\）)/g;
+  var varRe = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:?]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?:=|;|,|\)|\）)/g;
   var m;
-  while ((m = varRe.exec(text))) {
-    if (types[m[1]] || TYPE_MEMBERS[baseTypeName(m[1])] || HINT_TYPE_NAMES.indexOf(m[1]) >= 0) vars[m[2]] = m[1];
+  var scanText = text.replace(/,\s+/g, ',');
+  while ((m = varRe.exec(scanText))) {
+    var varType = m[1].replace(/\?$/, '');
+    if (types[varType] || TYPE_MEMBERS[baseTypeName(varType)] || HINT_TYPE_NAMES.indexOf(varType) >= 0 || knownUnityType(varType) || knownUnityStruct(varType)) vars[m[2]] = m[1];
   }
   // 函数参数：文本 前缀) / 整数 x,
-  var paramRe = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?:,|\)|\）)/g;
-  while ((m = paramRe.exec(text))) {
-    if (types[m[1]] || TYPE_MEMBERS[baseTypeName(m[1])] || HINT_TYPE_NAMES.indexOf(m[1]) >= 0) vars[m[2]] = m[1];
+  var paramRe = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:?]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?:,|\)|\）)/g;
+  while ((m = paramRe.exec(scanText))) {
+    var paramType = m[1].replace(/\?$/, '');
+    if (types[paramType] || TYPE_MEMBERS[baseTypeName(paramType)] || HINT_TYPE_NAMES.indexOf(paramType) >= 0 || knownUnityType(paramType) || knownUnityStruct(paramType)) vars[m[2]] = m[1];
   }
   if (vars[receiver]) return vars[receiver];
   if (/^["“]/.test(receiver)) return '文本';
   if (/^-?\d+$/.test(receiver)) return '整数';
   if (/^-?\d+\.\d+$/.test(receiver)) return '长小数';
   if (receiver === '真' || receiver === '假') return '真假';
+  if (typeof UNITY_ENUM_MEMBERS !== 'undefined' && UNITY_ENUM_MEMBERS[receiver]) return receiver;
   return null;
 }
 
@@ -178,6 +197,7 @@ function classMembers(text, types, name) {
   members._methods = {};
   members._fields = {};
   members._static = {};
+  members._private = {};
   members._docs = {};
   function add(n) {
     if (!n || visited[n] || !types[n]) return;
@@ -190,23 +210,116 @@ function classMembers(text, types, name) {
       if (own._fields && own._fields[member] && !members._fields[member]) members._fields[member] = own._fields[member];
       if (own._docs && own._docs[member] && !members._docs[member]) members._docs[member] = own._docs[member];
       if (own._static && own._static[member]) members._static[member] = true;
+      if (own._private && own._private[member]) members._private[member] = true;
     }
     add(baseClassName(text, n));
   }
   add(name);
+  members._typeParams = types[name] ? types[name]._typeParams : [];
   members._doc = types[name] ? types[name]._doc : '';
   return members;
+}
+
+function receiverInfoForType(text, typeName) {
+  var base = baseTypeName(typeName);
+  if (TYPE_MEMBERS[base]) return { typeName: typeName, base: base, members: null };
+  if (typeof UNITY_TYPE_MEMBERS !== 'undefined' && UNITY_TYPE_MEMBERS[base]) {
+    return { typeName: typeName, base: base, members: null, unity: true };
+  }
+  if (typeof UNITY_ENUM_MEMBERS !== 'undefined' && UNITY_ENUM_MEMBERS[base]) {
+    return { typeName: typeName, base: base, members: null, unityEnum: true };
+  }
+  if (typeof UNITY_STRUCT_MEMBERS !== 'undefined' && UNITY_STRUCT_MEMBERS[base]) {
+    var fields = UNITY_STRUCT_MEMBERS[base];
+    var members = [];
+    members._fields = {};
+    members._methods = {};
+    members._static = {};
+    for (var i = 0; i < fields.length; i++) {
+      members.push(fields[i].name);
+      if (fields[i].method) members._methods[fields[i].name] = { ret: fields[i].type, params: fields[i].params || '' };
+      else members._fields[fields[i].name] = fields[i].type;
+    }
+    return { typeName: typeName, base: base, members: members, typeParams: [], staticOnly: false };
+  }
+  var types = scanTypes(text);
+  if (!types[base]) return null;
+  return { typeName: typeName, base: base, members: classMembers(text, types, base), typeParams: types[base]._typeParams || [], staticOnly: false };
 }
 
 function receiverInfo(text, receiver, pos) {
   var typeName = detectReceiverType(text, receiver, pos);
   if (!typeName) return null;
-  var base = baseTypeName(typeName);
-  if (TYPE_MEMBERS[base]) return { typeName: typeName, base: base, members: null };
-  var types = scanTypes(text);
-  if (!types[base]) return null;
-  var typeLike = receiver === typeName;
-  return { typeName: typeName, base: base, members: classMembers(text, types, base), staticOnly: typeLike };
+  var info = receiverInfoForType(text, typeName);
+  if (info) info.staticOnly = receiver === typeName;
+  return info;
+}
+
+// 链式调用：从右括号往前找对应的左括号，返回该调用结果的类型。
+function callResultTypeAt(text, end) {
+  if (end <= 0 || text.charAt(end - 1) !== ')') return null;
+  var depth = 0, open = -1, quote = null;
+  for (var i = end - 1; i >= 0; i--) {
+    var ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === '“') { quote = ch === '“' ? '”' : ch; continue; }
+    if (ch === ')') depth++;
+    else if (ch === '(') {
+      depth--;
+      if (depth === 0) { open = i; break; }
+    }
+  }
+  if (open < 0) return null;
+  var j = open - 1;
+  while (j >= 0 && /\s/.test(text.charAt(j))) j--;
+  var nameEnd = j + 1;
+  while (j >= 0 && /[\w\u4e00-\u9fa5]/.test(text.charAt(j))) j--;
+  var name = text.slice(j + 1, nameEnd);
+  if (!name) return null;
+
+  // 新 类型(...)
+  if (/新\s*$/.test(text.slice(0, j + 1))) return name;
+
+  var k = j;
+  while (k >= 0 && /\s/.test(text.charAt(k))) k--;
+  if (text.charAt(k) === '.') {
+    var re = k - 1;
+    while (re >= 0 && /\s/.test(text.charAt(re))) re--;
+    var recvEnd = re + 1;
+    while (re >= 0 && /[\w\u4e00-\u9fa5]/.test(text.charAt(re))) re--;
+    var recv = text.slice(re + 1, recvEnd);
+    var recvType = recv && detectReceiverType(text, recv, open);
+    if (!recvType) {
+      var beforeDot = k;
+      while (beforeDot > 0 && /\s/.test(text.charAt(beforeDot - 1))) beforeDot--;
+      if (beforeDot > 0 && text.charAt(beforeDot - 1) === ')') recvType = callResultTypeAt(text, beforeDot);
+    }
+    var info = recvType && receiverInfoForType(text, recvType);
+    if (!info) return null;
+    if (info.members) {
+      var method = info.members._methods && info.members._methods[name];
+      return method ? method.ret : null;
+    }
+    if (info.unity && typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+      var members = UNITY_TYPE_MEMBERS[info.base] || [];
+      for (var m = 0; m < members.length; m++) {
+        if (members[m].kind === 'method' && members[m].name === name) return members[m].ret;
+      }
+    }
+    return null;
+  }
+
+  var funcs = scanFunctions(text);
+  if (funcs[name]) return funcs[name].ret;
+  if (typeof UNITY_FUNCTIONS !== 'undefined') {
+    for (var u = 0; u < UNITY_FUNCTIONS.length; u++) {
+      if (UNITY_FUNCTIONS[u].name === name) return UNITY_FUNCTIONS[u].ret;
+    }
+  }
+  return null;
 }
 
 // 顶层函数和方法的签名，供代码区悬浮提示使用。
@@ -459,13 +572,24 @@ function allSourceText() {
 
 function refreshWorkspaceSources() {
   var t = current();
-  if (!t) { WORKSPACE_SOURCES = []; return; }
+  if (!t) { WORKSPACE_SOURCES = []; WORKSPACE_PRIVATE_NAMES = {}; WORKSPACE_GLOBALS = []; return; }
   fetch('/api/sources', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ file: t.path, text: cm.getValue() })
   }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d && d.files) WORKSPACE_SOURCES = d.files;
+    if (!d || !d.files) return;
+    WORKSPACE_SOURCES = d.files;
+    var hidden = {};
+    var globals = [];
+    for (var i = 0; i < d.files.length; i++) {
+      var f = d.files[i];
+      if (f.path === t.path) continue;
+      for (var p = 0; p < (f.private || []).length; p++) hidden[f.private[p]] = true;
+      for (var g = 0; g < (f.globals || []).length; g++) globals.push(f.globals[g]);
+    }
+    WORKSPACE_PRIVATE_NAMES = hidden;
+    WORKSPACE_GLOBALS = globals;
   }).catch(function () {});
 }
 
@@ -481,14 +605,36 @@ function codeHoverItem(editor, pos) {
   if (dot) {
     var recv = before.replace(/\s+$/, '').slice(0, -1);
     var recvMatch = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)$/.exec(recv);
-    if (!recvMatch) return null;
-    recv = recvMatch[1];
     var enums = scanEnums(text);
-    if (enums[recv] && enums[recv].indexOf(word) >= 0) {
-      return { name: word, kind: 'field', typeName: recv, meta: '枚举成员' };
+    var info = null;
+    if (recvMatch) {
+      recv = recvMatch[1];
+      if (enums[recv] && enums[recv].indexOf(word) >= 0) {
+        return { name: word, kind: 'field', typeName: recv, meta: '枚举成员' };
+      }
+      info = receiverInfo(text, recv, editor.indexFromPos(pos));
+    } else {
+      // 链式调用：对象.取变换().成员
+      var dotAbs = editor.indexFromPos(pos) - pos.ch + before.lastIndexOf('.');
+      var resultType = callResultTypeAt(text, dotAbs);
+      if (resultType) info = receiverInfoForType(text, resultType);
     }
-    var info = receiverInfo(text, recv, editor.indexFromPos(pos));
     if (!info) return null;
+    if (info.unity && typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+      var um = UNITY_TYPE_MEMBERS[info.base] || [];
+      for (var ui = 0; ui < um.length; ui++) {
+        if (um[ui].name === word) {
+          return { name: word, signature: '(' + um[ui].params + ') : ' + um[ui].ret, kind: 'method', desc: '', meta: '方法' };
+        }
+      }
+      return null;
+    }
+    if (info.unityEnum && typeof UNITY_ENUM_MEMBERS !== 'undefined') {
+      if ((UNITY_ENUM_MEMBERS[info.base] || []).indexOf(word) >= 0) {
+        return { name: word, kind: 'field', typeName: info.base, meta: '枚举成员' };
+      }
+      return null;
+    }
     if (info.members) {
       if (info.members._methods && info.members._methods[word]) {
         var mm = info.members._methods[word];
@@ -501,13 +647,18 @@ function codeHoverItem(editor, pos) {
     }
     var tm = TYPE_MEMBERS[info.base];
     if (!tm) return null;
+    var genericArgs = genericArgsOf(info.typeName);
     var i;
     for (i = 0; i < tm.fields.length; i++) {
-      if (tm.fields[i].name === word) return { name: word, kind: 'field', typeName: tm.fields[i].type, desc: tm.fields[i].desc || '字段' };
+      if (tm.fields[i].name === word) {
+        var ft = concreteGenericType(tm.fields[i].type, info.base, genericArgs);
+        return { name: word, kind: 'field', typeName: ft, desc: tm.fields[i].desc || '字段' };
+      }
     }
     for (i = 0; i < tm.methods.length; i++) {
       if (tm.methods[i].name === word) {
-        return { name: word, signature: '(' + tm.methods[i].params + ') : ' + tm.methods[i].ret, kind: 'method', desc: tm.methods[i].desc || '方法' };
+        var ret = concreteGenericType(tm.methods[i].ret, info.base, genericArgs);
+        return { name: word, signature: '(' + tm.methods[i].params + ') : ' + ret, kind: 'method', desc: tm.methods[i].desc || '方法' };
       }
     }
     return null;
@@ -549,6 +700,13 @@ function codeHoverItem(editor, pos) {
   }
   var funcs = scanFunctions(text);
   if (funcs[word]) return { name: word, signature: '(' + funcs[word].params + ') : ' + funcs[word].ret, kind: 'function', desc: funcs[word].doc || '', meta: '函数' };
+  if (typeof UNITY_FUNCTIONS !== 'undefined') {
+    for (var uf = 0; uf < UNITY_FUNCTIONS.length; uf++) {
+      if (UNITY_FUNCTIONS[uf].name === word) {
+        return { name: word, signature: '(' + UNITY_FUNCTIONS[uf].params + ') : ' + UNITY_FUNCTIONS[uf].ret, kind: 'unity-function', desc: 'Unity 全局函数', meta: 'Unity 函数' };
+      }
+    }
+  }
   var vt = detectReceiverType(text, word);
   if (vt) return { name: word, kind: 'variable', typeName: vt, desc: '', meta: '变量' };
   if (HINT_WORDS.indexOf(word) >= 0) return { name: word, kind: 'word', desc: '', meta: '关键字' };

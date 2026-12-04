@@ -26,6 +26,10 @@ typedef struct { const char* p; int64_t n; } CsayStr;
 typedef struct { int64_t len; int64_t elem; } CsayArrayHead;
 
 typedef struct { CsayStr msg; CsayInt kind; CsayInt ok; } CsayError;
+typedef struct {
+    int tag;
+    union { CsayInt i; CsayFloat f; CsayFloat32 f32; CsayBool b; CsayStr s; void* p; } u;
+} CsayAny;
 
 #define CSAY_ERR_BASE 0
 #define CSAY_ERR_ARG 1
@@ -91,6 +95,8 @@ static CsayStr csay_lit(const char* p) {
 }
 
 static CsayError csay_error(CsayStr msg, CsayInt kind);
+static CsayStr csay_char_of_code(CsayInt cp);
+static CsayStr csay_any_to_str(CsayAny v);
 static void csay_throw_error(CsayError e);
 static void csay_throw(CsayStr msg);
 /* ---------------- 区域分配 ---------------- */
@@ -287,6 +293,12 @@ static void* csay_alloc(int64_t n) {
     return (void*)p;
 }
 
+static void* csay_clone(const void* src, int64_t n) {
+    void* dst = csay_alloc(n);
+    memcpy(dst, src, (size_t)n);
+    return dst;
+}
+
 static void* csay_array_alloc(int64_t n, int64_t elem) {
     CsayArrayHead* h = (CsayArrayHead*)csay_alloc((int64_t)sizeof(CsayArrayHead) + n * elem);
     h->len = n;
@@ -375,6 +387,36 @@ static void csay_println_float(CsayFloat v) {
     else printf("%g\n", v);
 }
 static void csay_println_bool(CsayBool v) { printf("%s\n", v ? "\xE7\x9C\x9F" : "\xE5\x81\x87"); }
+#ifdef CSAY_DEBUGGER
+static const char* csay_dbg_frames[64];
+static int csay_dbg_depth = 0;
+static void csay_dbg_enter(const char* func) {
+    if (csay_dbg_depth < 64) csay_dbg_frames[csay_dbg_depth++] = func;
+}
+static void csay_dbg_leave(void) {
+    if (csay_dbg_depth > 0) csay_dbg_depth--;
+}
+static void csay_dbg_var_str(const char* name, CsayStr value) {
+    fprintf(stderr, "##CSAYDBG|V|%s|%.*s\n", name, (int)value.n, value.p == NULL ? "" : value.p);
+    fflush(stderr);
+}
+static void csay_dbg_line(const char* file, int line, const char* func) {
+    char cmd[16];
+    fprintf(stderr, "##CSAYDBG|%s|%d|%s|", file, line, func == NULL ? "" : func);
+    for (int i = 0; i < csay_dbg_depth; i++) {
+        fprintf(stderr, "%s%s", i == 0 ? "" : ">", csay_dbg_frames[i]);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+    if (fgets(cmd, sizeof cmd, stdin) == NULL) return;
+}
+#else
+#define csay_dbg_enter(func) ((void)0)
+#define csay_dbg_leave() ((void)0)
+#define csay_dbg_var_str(name, value) ((void)0)
+#define csay_dbg_line(file, line, func) ((void)0)
+#endif
+
 static void csay_println_str(CsayStr s) {
     if (s.n > 0) fwrite(s.p, 1, (size_t)s.n, stdout);
     fputc('\n', stdout);
@@ -421,6 +463,59 @@ static CsayStr csay_str_of_float(CsayFloat v) {
 
 static CsayStr csay_str_of_bool(CsayBool v) {
     return v ? csay_str("\xE7\x9C\x9F", 3) : csay_str("\xE5\x81\x87", 3);
+}
+
+static CsayAny csay_any_null(void) {
+    CsayAny a; a.tag = 0; a.u.i = 0; return a;
+}
+
+static CsayAny csay_any_int(CsayInt v) {
+    CsayAny a; a.tag = 1; a.u.i = v; return a;
+}
+
+static CsayAny csay_any_float(CsayFloat v) {
+    CsayAny a; a.tag = 2; a.u.f = v; return a;
+}
+
+static CsayAny csay_any_float32(CsayFloat32 v) {
+    CsayAny a; a.tag = 3; a.u.f32 = v; return a;
+}
+
+static CsayAny csay_any_bool(CsayBool v) {
+    CsayAny a; a.tag = 4; a.u.b = v; return a;
+}
+
+static CsayAny csay_any_text(CsayStr v) {
+    CsayAny a; a.tag = 5; a.u.s = v; return a;
+}
+
+static CsayAny csay_any_char(CsayInt v) {
+    CsayAny a; a.tag = 6; a.u.i = v; return a;
+}
+
+static CsayAny csay_any_ptr(void* v) {
+    CsayAny a; a.tag = 7; a.u.p = v; return a;
+}
+
+static void* csay_any_to_ptr(CsayAny v) {
+    return v.tag == 7 ? v.u.p : NULL;
+}
+
+static CsayStr csay_any_to_str(CsayAny v) {
+    switch (v.tag) {
+        case 1: return csay_str_of_int(v.u.i);
+        case 2: return csay_str_of_float(v.u.f);
+        case 3: return csay_str_of_float32(v.u.f32);
+        case 4: return csay_str_of_bool(v.u.b);
+        case 5: return v.u.s;
+        case 6: return csay_char_of_code(v.u.i);
+        case 7: return csay_str("\xE5\xAF\xB9\xE8\xB1\xA1", 6);
+        default: return csay_str("\xE7\xA9\xBA", 3);
+    }
+}
+
+static void csay_println_any(CsayAny v) {
+    csay_println_str(csay_any_to_str(v));
 }
 
 static CsayBool csay_str_eq(CsayStr a, CsayStr b) {
@@ -556,21 +651,178 @@ static CsayStr csay_format_time_zone_fail(void) {
     return csay_lit("");
 }
 
-static CsayStr csay_format_tm(struct tm* tm, CsayStr format) {
+static int64_t csay_days_from_civil(int y, int m, int d);
+static int csay_weekday_of(int y, int m, int d);
+
+static void csay_fmt_put(char* buf, size_t cap, size_t* len, const char* s) {
+    while (*s && *len + 1 < cap) buf[(*len)++] = *s++;
+    buf[*len] = 0;
+}
+
+static void csay_fmt_num(char* buf, size_t cap, size_t* len, long long v, int width, char pad) {
+    char tmp[32];
+    if (pad == '0') snprintf(tmp, sizeof tmp, "%0*lld", width, v);
+    else snprintf(tmp, sizeof tmp, "%*lld", width, v);
+    csay_fmt_put(buf, cap, len, tmp);
+}
+
+static int csay_fmt_iso_weeks(int y) {
+    int jan1 = csay_weekday_of(y, 1, 1);
+    int leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    return (jan1 == 4 || (leap && jan1 == 3)) ? 53 : 52;
+}
+
+static CsayInt csay_tm_offset(struct tm* tm, CsayInt epoch) {
+    int64_t days = csay_days_from_civil(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
+    return days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec - epoch;
+}
+
+static CsayStr csay_format_tm(struct tm* tm, CsayInt epoch, CsayInt offset, CsayStr format) {
     if (tm == NULL) return csay_lit("");
-    char fmt[128];
-    int64_t n = format.n < 127 ? format.n : 127;
-    if (n > 0) memcpy(fmt, format.p, (size_t)n);
-    fmt[n] = 0;
-    char buf[512];
-    size_t got = strftime(buf, sizeof buf, fmt, tm);
-    return csay_str_copy_c(got > 0 ? buf : "");
+    static const char* wd_full[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    static const char* wd_abbr[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char* mon_full[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+    static const char* mon_abbr[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    char out[512];
+    size_t len = 0;
+    out[0] = 0;
+    int year = tm->tm_year + 1900;
+    int yday = tm->tm_yday;
+    int wday = tm->tm_wday;
+    int iso_wday = wday == 0 ? 7 : wday;
+    int iso_week = (yday - iso_wday + 10) / 7;
+    int iso_year = year;
+    if (iso_week < 1) {
+        iso_year = year - 1;
+        iso_week = csay_fmt_iso_weeks(iso_year);
+    } else if (iso_week > csay_fmt_iso_weeks(year)) {
+        iso_year = year + 1;
+        iso_week = 1;
+    }
+    for (int64_t i = 0; i < format.n; i++) {
+        char ch = format.p[i];
+        if (ch != '%') {
+            char one[2] = { ch, 0 };
+            csay_fmt_put(out, sizeof out, &len, one);
+            continue;
+        }
+        if (++i >= format.n) {
+            csay_fmt_put(out, sizeof out, &len, "%");
+            break;
+        }
+        char c = format.p[i];
+        switch (c) {
+        case 'Y': csay_fmt_num(out, sizeof out, &len, year, 4, '0'); break;
+        case 'y': csay_fmt_num(out, sizeof out, &len, ((year % 100) + 100) % 100, 2, '0'); break;
+        case 'C': csay_fmt_num(out, sizeof out, &len, year / 100, 2, '0'); break;
+        case 'm': csay_fmt_num(out, sizeof out, &len, tm->tm_mon + 1, 2, '0'); break;
+        case 'd': csay_fmt_num(out, sizeof out, &len, tm->tm_mday, 2, '0'); break;
+        case 'e': csay_fmt_num(out, sizeof out, &len, tm->tm_mday, 2, ' '); break;
+        case 'j': csay_fmt_num(out, sizeof out, &len, yday + 1, 3, '0'); break;
+        case 'H': csay_fmt_num(out, sizeof out, &len, tm->tm_hour, 2, '0'); break;
+        case 'I': csay_fmt_num(out, sizeof out, &len, tm->tm_hour % 12 == 0 ? 12 : tm->tm_hour % 12, 2, '0'); break;
+        case 'M': csay_fmt_num(out, sizeof out, &len, tm->tm_min, 2, '0'); break;
+        case 'S': csay_fmt_num(out, sizeof out, &len, tm->tm_sec, 2, '0'); break;
+        case 'p': csay_fmt_put(out, sizeof out, &len, tm->tm_hour < 12 ? "AM" : "PM"); break;
+        case 'r':
+            csay_fmt_num(out, sizeof out, &len, tm->tm_hour % 12 == 0 ? 12 : tm->tm_hour % 12, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_min, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_sec, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, tm->tm_hour < 12 ? " AM" : " PM");
+            break;
+        case 'A': csay_fmt_put(out, sizeof out, &len, wd_full[wday]); break;
+        case 'a': csay_fmt_put(out, sizeof out, &len, wd_abbr[wday]); break;
+        case 'B': csay_fmt_put(out, sizeof out, &len, mon_full[tm->tm_mon]); break;
+        case 'b': case 'h': csay_fmt_put(out, sizeof out, &len, mon_abbr[tm->tm_mon]); break;
+        case 'z': {
+            CsayInt total = offset < 0 ? -offset : offset;
+            csay_fmt_put(out, sizeof out, &len, offset < 0 ? "-" : "+");
+            csay_fmt_num(out, sizeof out, &len, (total / 3600), 2, '0');
+            csay_fmt_num(out, sizeof out, &len, (total % 3600) / 60, 2, '0');
+            break;
+        }
+        case 'Z': {
+            CsayInt total = offset < 0 ? -offset : offset;
+            csay_fmt_put(out, sizeof out, &len, "UTC");
+            if (total != 0) {
+                csay_fmt_put(out, sizeof out, &len, offset < 0 ? "-" : "+");
+                csay_fmt_num(out, sizeof out, &len, (total / 3600), 2, '0');
+                csay_fmt_put(out, sizeof out, &len, ":");
+                csay_fmt_num(out, sizeof out, &len, (total % 3600) / 60, 2, '0');
+            }
+            break;
+        }
+        case 'F':
+            csay_fmt_num(out, sizeof out, &len, year, 4, '0');
+            csay_fmt_put(out, sizeof out, &len, "-");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_mon + 1, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, "-");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_mday, 2, '0');
+            break;
+        case 'T': case 'X':
+            csay_fmt_num(out, sizeof out, &len, tm->tm_hour, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_min, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_sec, 2, '0');
+            break;
+        case 'R':
+            csay_fmt_num(out, sizeof out, &len, tm->tm_hour, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_min, 2, '0');
+            break;
+        case 'D': case 'x':
+            csay_fmt_num(out, sizeof out, &len, tm->tm_mon + 1, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, "/");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_mday, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, "/");
+            csay_fmt_num(out, sizeof out, &len, ((year % 100) + 100) % 100, 2, '0');
+            break;
+        case 'c':
+            csay_fmt_put(out, sizeof out, &len, wd_abbr[wday]);
+            csay_fmt_put(out, sizeof out, &len, " ");
+            csay_fmt_put(out, sizeof out, &len, mon_abbr[tm->tm_mon]);
+            csay_fmt_put(out, sizeof out, &len, " ");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_mday, 2, ' ');
+            csay_fmt_put(out, sizeof out, &len, " ");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_hour, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_min, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, ":");
+            csay_fmt_num(out, sizeof out, &len, tm->tm_sec, 2, '0');
+            csay_fmt_put(out, sizeof out, &len, " ");
+            csay_fmt_num(out, sizeof out, &len, year, 4, '0');
+            break;
+        case 'U': csay_fmt_num(out, sizeof out, &len, (yday + 7 - wday) / 7, 2, '0'); break;
+        case 'W': csay_fmt_num(out, sizeof out, &len, (yday + 7 - ((wday + 6) % 7)) / 7, 2, '0'); break;
+        case 'u': csay_fmt_num(out, sizeof out, &len, iso_wday, 1, '0'); break;
+        case 'w': csay_fmt_num(out, sizeof out, &len, wday, 1, '0'); break;
+        case 'G': csay_fmt_num(out, sizeof out, &len, iso_year, 4, '0'); break;
+        case 'g': csay_fmt_num(out, sizeof out, &len, ((iso_year % 100) + 100) % 100, 2, '0'); break;
+        case 'V': csay_fmt_num(out, sizeof out, &len, iso_week, 2, '0'); break;
+        case 's': csay_fmt_num(out, sizeof out, &len, (long long)epoch, 1, '0'); break;
+        case 'n': csay_fmt_put(out, sizeof out, &len, "\n"); break;
+        case 't': csay_fmt_put(out, sizeof out, &len, "\t"); break;
+        case '%': csay_fmt_put(out, sizeof out, &len, "%"); break;
+        default:
+            csay_fmt_put(out, sizeof out, &len, "%");
+            {
+                char one[2] = { c, 0 };
+                csay_fmt_put(out, sizeof out, &len, one);
+            }
+            break;
+        }
+    }
+    return csay_str_copy_c(out);
 }
 
 static CsayStr csay_format_time(CsayInt seconds, CsayStr format) {
     time_t t = (time_t)seconds;
     struct tm* tm = localtime(&t);
-    return csay_format_tm(tm, format);
+    if (tm == NULL) return csay_lit("");
+    return csay_format_tm(tm, seconds, csay_tm_offset(tm, seconds), format);
 }
 
 static CsayStr csay_localized_time(CsayInt seconds, CsayStr style) {
@@ -745,7 +997,7 @@ static CsayStr csay_format_time_zone(CsayInt seconds, CsayStr format, CsayStr zo
         offset = sign * (oh * 3600 + om * 60);
     }
     time_t t = (time_t)(seconds + offset);
-    return csay_format_tm(gmtime(&t), format);
+    return csay_format_tm(gmtime(&t), seconds, offset, format);
 }
 
 static CsayStr csay_now(void) {
@@ -1620,37 +1872,95 @@ static CsayStr csay_keep_str(CsayStr s) {
     return csay_str(p, s.n);
 }
 
+/**
+ * 把列表/数组复制到当前区域之外。
+ * 元素为文本时逐项复制字符串；基本类型按字节复制。
+ * 嵌套列表和表仍不能通过这里带出。
+ */
+static CsayList* csay_keep_list(CsayList* l) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayList* out = csay_list_new(l->elem);
+    if (l->elem == (int64_t)sizeof(CsayStr)) {
+        for (int64_t i = 0; i < l->len; i++) {
+            CsayStr v = *(CsayStr*)(l->data + i * l->elem);
+            char* p = (char*)csay_alloc(v.n + 1);
+            if (v.n > 0) memcpy(p, v.p, (size_t)v.n);
+            p[v.n] = 0;
+            CsayStr copy = csay_str(p, v.n);
+            csay_list_add(out, &copy);
+        }
+    } else {
+        for (int64_t i = 0; i < l->len; i++) csay_list_add(out, l->data + i * l->elem);
+    }
+    csay_region_top = r;
+    return out;
+}
+
+/**
+ * 把「列表的列表」复制到当前区域之外。
+ * 内层只支持元素为基本类型或文本的列表。
+ */
+static CsayList* csay_keep_list_deep(CsayList* l) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayList* out = csay_list_new(l->elem);
+    for (int64_t i = 0; i < l->len; i++) {
+        CsayList* inner = *(CsayList**)(l->data + i * l->elem);
+        csay_region_top = r;
+        CsayList* copy = csay_keep_list(inner);
+        csay_region_top = r == NULL ? NULL : r->prev;
+        csay_list_add(out, &copy);
+    }
+    csay_region_top = r;
+    return out;
+}
+
 static CsayList* csay_args(void) {
     CsayList* l = csay_list_new((int64_t)sizeof(CsayStr));
 #ifdef _WIN32
     /* Windows 的 main 参数是 ANSI 编码，中文路径会乱。
        这里直接从 UTF-16 命令行重新取参数，转成 UTF-8。 */
     const wchar_t* cmd = GetCommandLineW();
-    int i = 0;
-    int index = 0;
+    size_t i = 0;
+    int quoted = 0;
+    /* 可执行文件名只用引号保护空格，余下参数遵循反斜杠与引号规则。 */
+    while (cmd[i] != 0 && (quoted || (cmd[i] != L' ' && cmd[i] != L'\t'))) {
+        if (cmd[i] == L'"') quoted = !quoted;
+        i++;
+    }
+    wchar_t* buf = (wchar_t*)csay_alloc((int64_t)((wcslen(cmd + i) + 1) * sizeof(wchar_t)));
     while (cmd[i] != 0) {
-        while (cmd[i] == 32 || cmd[i] == 9) i++;
+        while (cmd[i] == L' ' || cmd[i] == L'\t') i++;
         if (cmd[i] == 0) break;
-        wchar_t buf[2048];
         int n = 0;
-        int quote = 0;
+        quoted = 0;
         while (cmd[i] != 0) {
-            wchar_t c = cmd[i];
-            if (c == 34) { quote = !quote; i++; continue; }
-            if (!quote && (c == 32 || c == 9)) break;
-            if (n < 2047) buf[n++] = c;
-            i++;
+            int slashes = 0;
+            while (cmd[i] == L'\\') { slashes++; i++; }
+            if (cmd[i] == L'"') {
+                for (int j = 0; j < slashes / 2; j++) buf[n++] = L'\\';
+                if (slashes % 2 != 0) {
+                    buf[n++] = L'"';
+                } else if (quoted && cmd[i + 1] == L'"') {
+                    buf[n++] = L'"';
+                    i++;
+                } else {
+                    quoted = !quoted;
+                }
+                i++;
+                continue;
+            }
+            for (int j = 0; j < slashes; j++) buf[n++] = L'\\';
+            if (cmd[i] == 0 || (!quoted && (cmd[i] == L' ' || cmd[i] == L'\t'))) break;
+            buf[n++] = cmd[i++];
         }
-        buf[n] = 0;
-        if (index > 0) {
-            int bytes = WideCharToMultiByte(65001, 0, buf, n, NULL, 0, NULL, NULL);
-            char* p = (char*)csay_alloc(bytes + 1);
-            WideCharToMultiByte(65001, 0, buf, n, p, bytes, NULL, NULL);
-            p[bytes] = 0;
-            CsayStr s = csay_str(p, bytes);
-            csay_list_add(l, &s);
-        }
-        index++;
+        int bytes = n == 0 ? 0 : WideCharToMultiByte(65001, 0, buf, n, NULL, 0, NULL, NULL);
+        char* p = (char*)csay_alloc(bytes + 1);
+        if (bytes > 0) WideCharToMultiByte(65001, 0, buf, n, p, bytes, NULL, NULL);
+        p[bytes] = 0;
+        CsayStr s = csay_str(p, bytes);
+        csay_list_add(l, &s);
     }
 #else
     for (int i = 1; i < g_csay_argc; i++) {
@@ -1768,6 +2078,176 @@ static void csay_map_set(CsayMap* m, const void* k, const void* v) {
     memcpy(m->vals + h * m->valSize, v, (size_t)m->valSize);
 }
 
+/**
+ * 容器深复制描述：支持任意层嵌套的列表和表，叶子只能是基本类型或文本。
+ * kind：0 基本类型，1 文本，2 列表，3 表。
+ */
+typedef struct CsayKeepDesc {
+    int kind;
+    int64_t size;
+    const struct CsayKeepDesc* elem;
+    const struct CsayKeepDesc* key;
+} CsayKeepDesc;
+
+/** 当前区域已经切到外层，按描述递归复制值。 */
+static void csay_keep_value(const CsayKeepDesc* d, const void* src, void* dst) {
+    if (d->kind == 0) {
+        memcpy(dst, src, (size_t)d->size);
+        return;
+    }
+    if (d->kind == 1) {
+        CsayStr s = *(const CsayStr*)src;
+        char* p = (char*)csay_alloc(s.n + 1);
+        if (s.n > 0) memcpy(p, s.p, (size_t)s.n);
+        p[s.n] = 0;
+        *(CsayStr*)dst = csay_str(p, s.n);
+        return;
+    }
+    if (d->kind == 2) {
+        CsayList* l = *(CsayList**)src;
+        CsayList* out = NULL;
+        if (l != NULL) {
+            out = csay_list_new(l->elem);
+            for (int64_t i = 0; i < l->len; i++) {
+                char* item = (char*)csay_alloc(d->elem->size);
+                csay_keep_value(d->elem, l->data + i * l->elem, item);
+                csay_list_add(out, item);
+            }
+        }
+        *(CsayList**)dst = out;
+        return;
+    }
+    CsayMap* m = *(CsayMap**)src;
+    CsayMap* out = NULL;
+    if (m != NULL) {
+        out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+        for (int64_t i = 0; i < m->cap; i++) {
+            if (!m->used[i]) continue;
+            char* k = (char*)csay_alloc(d->key->size);
+            char* v = (char*)csay_alloc(d->elem->size);
+            csay_keep_value(d->key, m->keys + i * m->keySize, k);
+            csay_keep_value(d->elem, m->vals + i * m->valSize, v);
+            csay_map_set(out, k, v);
+        }
+    }
+    *(CsayMap**)dst = out;
+}
+
+static CsayList* csay_keep_list_as(CsayList* l, const CsayKeepDesc* d) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayList* out = NULL;
+    csay_keep_value(d, &l, &out);
+    csay_region_top = r;
+    return out;
+}
+
+static CsayMap* csay_keep_map_as(CsayMap* m, const CsayKeepDesc* d) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayMap* out = NULL;
+    csay_keep_value(d, &m, &out);
+    csay_region_top = r;
+    return out;
+}
+
+/**
+ * 把表复制到当前区域之外。
+ * 文本键和文本值会复制字符串内容；其他基本类型按字节复制。
+ * 值本身是列表或表的嵌套结构仍不能通过这里带出。
+ */
+static CsayMap* csay_keep_map(CsayMap* m) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayMap* out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (!m->used[i]) continue;
+        const void* kp = m->keys + i * m->keySize;
+        const void* vp = m->vals + i * m->valSize;
+        CsayStr ks;
+        CsayStr vs;
+        if (m->keySize == (int64_t)sizeof(CsayStr)) {
+            CsayStr old = *(CsayStr*)kp;
+            char* p = (char*)csay_alloc(old.n + 1);
+            if (old.n > 0) memcpy(p, old.p, (size_t)old.n);
+            p[old.n] = 0;
+            ks = csay_str(p, old.n);
+            kp = &ks;
+        }
+        if (m->valSize == (int64_t)sizeof(CsayStr)) {
+            CsayStr old = *(CsayStr*)vp;
+            char* p = (char*)csay_alloc(old.n + 1);
+            if (old.n > 0) memcpy(p, old.p, (size_t)old.n);
+            p[old.n] = 0;
+            vs = csay_str(p, old.n);
+            vp = &vs;
+        }
+        csay_map_set(out, kp, vp);
+    }
+    csay_region_top = r;
+    return out;
+}
+
+/**
+ * 把「值为列表的表」复制到当前区域之外。
+ * 列表值只支持元素为基本类型或文本的列表。
+ */
+static CsayMap* csay_keep_map_list(CsayMap* m) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayMap* out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (!m->used[i]) continue;
+        const void* kp = m->keys + i * m->keySize;
+        const void* vp = m->vals + i * m->valSize;
+        CsayStr ks;
+        if (m->keySize == (int64_t)sizeof(CsayStr)) {
+            CsayStr old = *(CsayStr*)kp;
+            char* p = (char*)csay_alloc(old.n + 1);
+            if (old.n > 0) memcpy(p, old.p, (size_t)old.n);
+            p[old.n] = 0;
+            ks = csay_str(p, old.n);
+            kp = &ks;
+        }
+        csay_region_top = r;
+        CsayList* copy = csay_keep_list(*(CsayList**)vp);
+        csay_region_top = r == NULL ? NULL : r->prev;
+        csay_map_set(out, kp, &copy);
+    }
+    csay_region_top = r;
+    return out;
+}
+
+/**
+ * 把「值为表的表」复制到当前区域之外。
+ * 内层表的值只支持基本类型或文本。
+ */
+static CsayMap* csay_keep_map_map(CsayMap* m) {
+    CsayRegion* r = csay_region_top;
+    csay_region_top = r == NULL ? NULL : r->prev;
+    CsayMap* out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (!m->used[i]) continue;
+        const void* kp = m->keys + i * m->keySize;
+        const void* vp = m->vals + i * m->valSize;
+        CsayStr ks;
+        if (m->keySize == (int64_t)sizeof(CsayStr)) {
+            CsayStr old = *(CsayStr*)kp;
+            char* p = (char*)csay_alloc(old.n + 1);
+            if (old.n > 0) memcpy(p, old.p, (size_t)old.n);
+            p[old.n] = 0;
+            ks = csay_str(p, old.n);
+            kp = &ks;
+        }
+        csay_region_top = r;
+        CsayMap* copy = csay_keep_map(*(CsayMap**)vp);
+        csay_region_top = r == NULL ? NULL : r->prev;
+        csay_map_set(out, kp, &copy);
+    }
+    csay_region_top = r;
+    return out;
+}
+
 static void* csay_map_ptr(CsayMap* m, const void* k) {
     int64_t h = csay_map_probe(m, k);
     return m->used[h] ? m->vals + h * m->valSize : NULL;
@@ -1882,9 +2362,373 @@ static CsayStr csay_json_map(CsayMap* m, int kind) {
     return csay_str(p, o);
 }
 
-/* 轻量正则：字面量、.、*、+、?、{m,n}、^、$、分组、分支、转义和字符类。
-   字符类支持 ASCII 范围和 \d、\w、\s；分组只用于组合，不保存捕获结果。 */
+typedef struct { int neg; uint32_t v[5]; } CsayDec;
+
+static const uint32_t CSAY_DEC_BASE = 1000000000u;
+
+static CsayDec csay_dec_zero(void) {
+    CsayDec a;
+    a.neg = 0;
+    a.v[0] = a.v[1] = a.v[2] = a.v[3] = a.v[4] = 0;
+    return a;
+}
+
+static void csay_dec_norm(CsayDec* a) {
+    int i;
+    for (i = 4; i >= 0; i--) {
+        if (a->v[i] != 0) break;
+    }
+    if (i < 0) {
+        a->neg = 0;
+        return;
+    }
+    a->neg = a->neg < 0 ? -1 : 1;
+}
+
+static void csay_dec_set_u64(CsayDec* a, uint64_t x) {
+    int i;
+    *a = csay_dec_zero();
+    for (i = 0; i < 5 && x > 0; i++) {
+        a->v[i] = (uint32_t)(x % CSAY_DEC_BASE);
+        x /= CSAY_DEC_BASE;
+    }
+    a->neg = 1;
+}
+
+static CsayDec csay_dec_from_text(CsayStr s);
+
+static CsayDec csay_dec_from_long(CsayInt x) {
+    CsayDec a = csay_dec_zero();
+    CsayDec t;
+    uint64_t u = x < 0 ? (uint64_t)(-(x + 1)) + 1u : (uint64_t)x;
+    int i;
+    csay_dec_set_u64(&t, u);
+    for (i = 0; i < 4; i++) a.v[i + 1] = t.v[i];
+    a.neg = x < 0 ? -1 : (u == 0 ? 0 : 1);
+    return a;
+}
+
+static CsayDec csay_dec_from_double(double x) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.9f", x);
+    return csay_dec_from_text(csay_lit(buf));
+}
+
+static CsayDec csay_dec_from_text(CsayStr s) {
+    CsayDec a = csay_dec_zero();
+    int i = 0, neg = 1, seen = 0;
+    uint32_t frac = 0;
+    int fracDigits = 0;
+    int inFrac = 0;
+    while (i < (int)s.n) {
+        char c = s.p[i];
+        if (c == '-' && !seen) { neg = -1; i++; continue; }
+        if (c == '+' && !seen) { i++; continue; }
+        if (c == '_' || c == ' ') { i++; continue; }
+        if (c == '.') { inFrac = 1; seen = 1; i++; continue; }
+        if (c < '0' || c > '9') break;
+        seen = 1;
+        if (inFrac) {
+            if (fracDigits >= 9) { i++; continue; }
+            frac = frac * 10u + (uint32_t)(c - '0');
+            fracDigits++;
+            i++;
+            continue;
+        }
+        {
+            uint64_t carry = (uint64_t)(c - '0');
+            int k;
+            for (k = 1; k < 5; k++) {
+                uint64_t cur = (uint64_t)a.v[k] * 10u + carry;
+                a.v[k] = (uint32_t)(cur % CSAY_DEC_BASE);
+                carry = cur / CSAY_DEC_BASE;
+            }
+        }
+        i++;
+    }
+    while (fracDigits < 9) {
+        frac *= 10u;
+        fracDigits++;
+    }
+    a.v[0] = frac;
+    a.neg = neg;
+    csay_dec_norm(&a);
+    return a;
+}
+
+static int csay_dec_cmp_abs(const CsayDec* a, const CsayDec* b) {
+    int i;
+    for (i = 4; i >= 0; i--) {
+        if (a->v[i] != b->v[i]) return a->v[i] < b->v[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+static int csay_dec_cmp(CsayDec a, CsayDec b) {
+    if (a.neg != b.neg) return a.neg < b.neg ? -1 : 1;
+    if (a.neg == 0) return 0;
+    return csay_dec_cmp_abs(&a, &b) * a.neg;
+}
+
+static CsayDec csay_dec_add_abs(CsayDec a, CsayDec b) {
+    CsayDec r = csay_dec_zero();
+    uint64_t carry = 0;
+    int i;
+    for (i = 0; i < 5; i++) {
+        uint64_t cur = (uint64_t)a.v[i] + b.v[i] + carry;
+        r.v[i] = (uint32_t)(cur % CSAY_DEC_BASE);
+        carry = cur / CSAY_DEC_BASE;
+    }
+    r.neg = 1;
+    return r;
+}
+
+static CsayDec csay_dec_sub_abs(CsayDec a, CsayDec b) {
+    CsayDec r = csay_dec_zero();
+    int64_t borrow = 0;
+    int i;
+    for (i = 0; i < 5; i++) {
+        int64_t cur = (int64_t)a.v[i] - (int64_t)b.v[i] - borrow;
+        if (cur < 0) { cur += CSAY_DEC_BASE; borrow = 1; }
+        else borrow = 0;
+        r.v[i] = (uint32_t)cur;
+    }
+    r.neg = 1;
+    return r;
+}
+
+static CsayDec csay_dec_add(CsayDec a, CsayDec b) {
+    CsayDec r;
+    if (a.neg == 0) return b;
+    if (b.neg == 0) return a;
+    if (a.neg == b.neg) {
+        r = csay_dec_add_abs(a, b);
+        r.neg = a.neg;
+    } else if (csay_dec_cmp_abs(&a, &b) >= 0) {
+        r = csay_dec_sub_abs(a, b);
+        r.neg = a.neg;
+    } else {
+        r = csay_dec_sub_abs(b, a);
+        r.neg = b.neg;
+    }
+    csay_dec_norm(&r);
+    return r;
+}
+
+static CsayDec csay_dec_neg(CsayDec a) {
+    a.neg = -a.neg;
+    return a;
+}
+
+static CsayInt csay_dec_sign(CsayDec a) {
+    if (a.neg < 0) return -1;
+    if (a.neg == 0) return 0;
+    return 1;
+}
+
+static CsayDec csay_dec_abs(CsayDec a) {
+    if (a.neg < 0) a.neg = 1;
+    return a;
+}
+
+static CsayDec csay_dec_sub(CsayDec a, CsayDec b) {
+    return csay_dec_add(a, csay_dec_neg(b));
+}
+
+static CsayDec csay_dec_mul(CsayDec a, CsayDec b) {
+    CsayDec r = csay_dec_zero();
+    uint64_t acc[10];
+    int i, j;
+    for (i = 0; i < 10; i++) acc[i] = 0;
+    for (i = 0; i < 5; i++) {
+        for (j = 0; j < 5; j++) {
+            acc[i + j] += (uint64_t)a.v[i] * (uint64_t)b.v[j];
+        }
+    }
+    for (i = 0; i < 9; i++) {
+        acc[i + 1] += acc[i] / CSAY_DEC_BASE;
+        acc[i] %= CSAY_DEC_BASE;
+    }
+    for (i = 0; i < 5; i++) r.v[i] = (uint32_t)acc[i + 1];
+    r.neg = (a.neg * b.neg) < 0 ? -1 : 1;
+    csay_dec_norm(&r);
+    return r;
+}
+
+static void csay_dec_mul_small(const uint32_t* a, uint32_t m, uint32_t* out) {
+    uint64_t carry = 0;
+    int i;
+    for (i = 0; i < 5; i++) {
+        uint64_t cur = (uint64_t)a[i] * (uint64_t)m + carry;
+        out[i] = (uint32_t)(cur % CSAY_DEC_BASE);
+        carry = cur / CSAY_DEC_BASE;
+    }
+    out[5] = (uint32_t)carry;
+}
+
+static int csay_dec_cmp6(const uint32_t* a, const uint32_t* b) {
+    int i;
+    for (i = 5; i >= 0; i--) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+static void csay_dec_sub6(uint32_t* a, const uint32_t* b) {
+    int64_t borrow = 0;
+    int i;
+    for (i = 0; i < 6; i++) {
+        int64_t cur = (int64_t)a[i] - (int64_t)b[i] - borrow;
+        if (cur < 0) { cur += CSAY_DEC_BASE; borrow = 1; }
+        else borrow = 0;
+        a[i] = (uint32_t)cur;
+    }
+}
+
+static CsayDec csay_dec_div(CsayDec a, CsayDec b) {
+    CsayDec r = csay_dec_zero();
+    uint32_t n[6], d[5], rem[6], q[6], p[6];
+    int i, j;
+    if (b.neg == 0) return r;
+    if (a.neg == 0) return r;
+    n[0] = 0;
+    for (i = 0; i < 5; i++) { n[i + 1] = a.v[i]; d[i] = b.v[i]; }
+    for (i = 0; i < 6; i++) { rem[i] = 0; q[i] = 0; }
+    for (i = 5; i >= 0; i--) {
+        for (j = 5; j > 0; j--) rem[j] = rem[j - 1];
+        rem[0] = n[i];
+        {
+            uint32_t lo = 0, hi = CSAY_DEC_BASE - 1, best = 0;
+            while (lo <= hi) {
+                uint32_t mid = lo + (hi - lo) / 2u;
+                csay_dec_mul_small(d, mid, p);
+                if (csay_dec_cmp6(p, rem) <= 0) {
+                    best = mid;
+                    if (mid == CSAY_DEC_BASE - 1) break;
+                    lo = mid + 1;
+                } else {
+                    if (mid == 0) break;
+                    hi = mid - 1;
+                }
+            }
+            csay_dec_mul_small(d, best, p);
+            csay_dec_sub6(rem, p);
+            q[i] = best;
+        }
+    }
+    for (i = 0; i < 5; i++) r.v[i] = q[i];
+    r.neg = (a.neg * b.neg) < 0 ? -1 : 1;
+    csay_dec_norm(&r);
+    return r;
+}
+
+static CsayDec csay_dec_mod(CsayDec a, CsayDec b) {
+    CsayDec q = csay_dec_div(a, b);
+    return csay_dec_sub(a, csay_dec_mul(q, b));
+}
+
+static CsayStr csay_dec_to_text(CsayDec a) {
+    char buf[64];
+    char tmp[64];
+    int ti = 0, bi = 0, i;
+    int top = 4;
+    while (top > 0 && a.v[top] == 0) top--;
+    if (a.neg < 0 && (top > 0 || a.v[0] != 0)) buf[bi++] = '-';
+    if (top == 0) {
+        buf[bi++] = '0';
+    } else {
+        int p;
+        {
+            uint32_t x = a.v[top];
+            ti = 0;
+            do { tmp[ti++] = (char)('0' + x % 10u); x /= 10u; } while (x > 0);
+            while (ti > 0) buf[bi++] = tmp[--ti];
+        }
+        for (i = top - 1; i >= 1; i--) {
+            uint32_t x = a.v[i];
+            for (p = 100000000; p > 0; p /= 10) {
+                buf[bi++] = (char)('0' + (x / (uint32_t)p) % 10u);
+            }
+        }
+    }
+    if (a.v[0] != 0) {
+        int end = 8;
+        buf[bi++] = '.';
+        for (i = 8; i >= 0; i--) {
+            uint32_t div = 1;
+            int k;
+            for (k = 0; k < i; k++) div *= 10u;
+            tmp[8 - i] = (char)('0' + (a.v[0] / div) % 10u);
+        }
+        while (end > 0 && tmp[end] == '0') end--;
+        for (i = 0; i <= end; i++) buf[bi++] = tmp[i];
+    }
+    {
+        char* out = (char*)csay_alloc(bi + 1);
+        memcpy(out, buf, (size_t)bi);
+        out[bi] = 0;
+        return csay_str(out, bi);
+    }
+}
+
+static CsayInt csay_dec_to_long(CsayDec a) {
+    uint64_t acc = 0;
+    int i;
+    for (i = 4; i >= 1; i--) {
+        if (acc > (UINT64_MAX - (uint64_t)a.v[i]) / CSAY_DEC_BASE) { acc = UINT64_MAX; break; }
+        acc = acc * CSAY_DEC_BASE + a.v[i];
+    }
+    if (acc > (uint64_t)INT64_MAX) acc = (uint64_t)INT64_MAX;
+    return a.neg < 0 ? -(CsayInt)acc : (CsayInt)acc;
+}
+
+static double csay_dec_to_double(CsayDec a) {
+    CsayStr s = csay_dec_to_text(a);
+    return strtod(s.p, NULL);
+}
+
+static CsayDec csay_dec_trunc(CsayDec a) {
+    a.v[0] = 0;
+    csay_dec_norm(&a);
+    return a;
+}
+
+static CsayDec csay_dec_floor(CsayDec a) {
+    CsayDec t = csay_dec_trunc(a);
+    if (a.neg && a.v[0] != 0) t = csay_dec_sub(t, csay_dec_from_long(1));
+    return t;
+}
+
+static CsayDec csay_dec_ceil(CsayDec a) {
+    CsayDec t = csay_dec_trunc(a);
+    if (!a.neg && a.v[0] != 0) t = csay_dec_add(t, csay_dec_from_long(1));
+    return t;
+}
+
+static CsayDec csay_dec_round(CsayDec a) {
+    CsayDec h = csay_dec_zero();
+    CsayDec t;
+    h.v[0] = 500000000u;
+    if (a.neg) {
+        t = csay_dec_sub(csay_dec_neg(a), h);
+        if (t.neg) return csay_dec_zero();
+        t = csay_dec_trunc(t);
+        t = csay_dec_neg(t);
+        csay_dec_norm(&t);
+        return t;
+    }
+    t = csay_dec_add(a, h);
+    return csay_dec_trunc(t);
+}
+
+static CsayAny csay_any_decimal(CsayDec v) {
+    return csay_any_text(csay_dec_to_text(v));
+}
+
+/* 轻量正则：字面量、.、*、+、?、{m,n}、^、$、分组、分支、转义、字符类和前后查找。
+   字符类支持码点范围、\d、\w、\s 和常用 Unicode 属性类；分组只用于组合，不保存捕获结果。 */
 #define CSAY_RE_POS_MAX 2048
+#define CSAY_RE_CAP_MAX 16
 
 typedef struct CsayReNode CsayReNode;
 typedef struct {
@@ -1901,6 +2745,8 @@ struct CsayReNode {
     int neg;
     int min;
     int max;
+    int lazy;
+    int cap;
     CsayReNode* a;
     CsayReNode* b;
 };
@@ -1915,7 +2761,11 @@ enum {
     CSAY_RE_GROUP,
     CSAY_RE_REPEAT,
     CSAY_RE_BOL,
-    CSAY_RE_EOL
+    CSAY_RE_EOL,
+    CSAY_RE_LOOK,
+    CSAY_RE_NLOOK,
+    CSAY_RE_LOOKBE,
+    CSAY_RE_NLOOKBE
 };
 
 static int csay_re_seq(const char* p, int n, int pos) {
@@ -1926,36 +2776,198 @@ static int csay_re_seq(const char* p, int n, int pos) {
     return len;
 }
 
+static unsigned int csay_re_cp(const char* p, int n, int pos, int* len) {
+    if (pos < 0 || pos >= n) { *len = 0; return 0; }
+    unsigned char c = (unsigned char)p[pos];
+    if (c < 0x80) { *len = 1; return c; }
+    if ((c & 0xE0) == 0xC0 && pos + 1 < n) {
+        *len = 2;
+        return ((unsigned int)(c & 0x1F) << 6) | ((unsigned char)p[pos + 1] & 0x3F);
+    }
+    if ((c & 0xF0) == 0xE0 && pos + 2 < n) {
+        *len = 3;
+        return ((unsigned int)(c & 0x0F) << 12)
+             | ((unsigned int)((unsigned char)p[pos + 1] & 0x3F) << 6)
+             | ((unsigned char)p[pos + 2] & 0x3F);
+    }
+    if ((c & 0xF8) == 0xF0 && pos + 3 < n) {
+        *len = 4;
+        return ((unsigned int)(c & 0x07) << 18)
+             | ((unsigned int)((unsigned char)p[pos + 1] & 0x3F) << 12)
+             | ((unsigned int)((unsigned char)p[pos + 2] & 0x3F) << 6)
+             | ((unsigned char)p[pos + 3] & 0x3F);
+    }
+    *len = 1;
+    return c;
+}
+
+static int csay_re_prop(unsigned int c, const char* p, int n) {
+    if (n > 7 && p[0] == 'S' && p[1] == 'c' && p[2] == 'r' && p[3] == 'i' && p[4] == 'p' && p[5] == 't' && p[6] == '=') {
+        p += 7;
+        n -= 7;
+    }
+    int ascii = c < 0x80;
+    int han = (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0x20000 && c <= 0x2FA1F);
+    int latin = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        || (c >= 0x00C0 && c <= 0x024F) || (c >= 0x1E00 && c <= 0x1EFF);
+    int greek = (c >= 0x0370 && c <= 0x03FF) || (c >= 0x1F00 && c <= 0x1FFF);
+    int cyrillic = (c >= 0x0400 && c <= 0x052F) || (c >= 0x2DE0 && c <= 0x2DFF) || (c >= 0xA640 && c <= 0xA69F);
+    int arabic = (c >= 0x0600 && c <= 0x06FF) || (c >= 0x0750 && c <= 0x077F)
+        || (c >= 0x08A0 && c <= 0x08FF) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF);
+    int hebrew = (c >= 0x0590 && c <= 0x05FF);
+    int devanagari = (c >= 0x0900 && c <= 0x097F) || (c >= 0xA8E0 && c <= 0xA8FF);
+    int hiragana = (c >= 0x3040 && c <= 0x309F);
+    int katakana = (c >= 0x30A0 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0xFF66 && c <= 0xFF9D);
+    int hangul = (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F) || (c >= 0xAC00 && c <= 0xD7AF);
+    int thai = (c >= 0x0E00 && c <= 0x0E7F);
+    int upper = (c >= 'A' && c <= 'Z') || (c >= 0x00C0 && c <= 0x00D6) || (c >= 0x0391 && c <= 0x03A9)
+        || (c >= 0x0410 && c <= 0x042F);
+    int lower = (c >= 'a' && c <= 'z') || (c >= 0x00DF && c <= 0x00F6) || (c >= 0x03B1 && c <= 0x03C9)
+        || (c >= 0x0430 && c <= 0x044F);
+    int digit = (c >= '0' && c <= '9') || (c >= 0x0660 && c <= 0x0669) || (c >= 0x06F0 && c <= 0x06F9)
+        || (c >= 0x0966 && c <= 0x096F) || (c >= 0xFF10 && c <= 0xFF19);
+    int mark = (c >= 0x0300 && c <= 0x036F) || (c >= 0x0483 && c <= 0x0489)
+        || (c >= 0x0591 && c <= 0x05BD) || (c >= 0x0610 && c <= 0x061A)
+        || (c >= 0x064B && c <= 0x065F) || (c >= 0x0900 && c <= 0x0903)
+        || (c >= 0x093A && c <= 0x094F) || (c >= 0x1AB0 && c <= 0x1AFF)
+        || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF)
+        || (c >= 0xFE20 && c <= 0xFE2F);
+    int letter = upper || lower || han || greek || cyrillic || arabic || hebrew || devanagari
+        || hiragana || katakana || hangul || thai
+        || (c >= 0x01C5 && c <= 0x01C5) || (c >= 0x01C8 && c <= 0x01C8)
+        || (c >= 0x01CB && c <= 0x01CB) || (c >= 0x01F2 && c <= 0x01F2)
+        || (c >= 0x02B0 && c <= 0x02FF) || (c >= 0x1D2C && c <= 0x1D6A)
+        || (c >= 0x2160 && c <= 0x2188) || (c >= 0x3005 && c <= 0x3007)
+        || (c >= 0x3021 && c <= 0x3029) || (c >= 0xFF21 && c <= 0xFF3A)
+        || (c >= 0xFF41 && c <= 0xFF5A);
+    int number = digit || (c >= 0x00B2 && c <= 0x00B3) || c == 0x00B9
+        || (c >= 0x00BC && c <= 0x00BE) || (c >= 0x2070 && c <= 0x2079)
+        || (c >= 0x2150 && c <= 0x2188) || (c >= 0x2460 && c <= 0x249B);
+    int punct = (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= 0x60)
+        || (c >= '{' && c <= '~') || (c >= 0x2000 && c <= 0x206F)
+        || (c >= 0x3001 && c <= 0x303F) || (c >= 0xFE30 && c <= 0xFE6F)
+        || (c >= 0xFF01 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20)
+        || (c >= 0xFF3B && c <= 0xFF40) || (c >= 0xFF5B && c <= 0xFF65);
+    int symbol = (c >= 0x20A0 && c <= 0x20CF) || (c >= 0x2100 && c <= 0x214F)
+        || (c >= 0x2190 && c <= 0x2BFF) || (c >= 0x1F000 && c <= 0x1FAFF)
+        || c == 0x00A9 || c == 0x00AE || c == 0x00B0 || c == 0x00B1;
+    int space = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x00A0
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000;
+    int control = c < 0x20 || (c >= 0x7F && c <= 0x9F);
+    int format = (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF;
+    int privateUse = (c >= 0xE000 && c <= 0xF8FF) || (c >= 0xF0000 && c <= 0xFFFFD)
+        || (c >= 0x100000 && c <= 0x10FFFD);
+    int other = control || format || privateUse || (c >= 0xD800 && c <= 0xDFFF);
+    if (n == 1 && p[0] == 'L') return letter;
+    if (n == 1 && p[0] == 'M') return mark;
+    if (n == 1 && p[0] == 'N') return number;
+    if (n == 1 && p[0] == 'P') return punct;
+    if (n == 1 && p[0] == 'S') return symbol;
+    if (n == 1 && p[0] == 'Z') return space;
+    if (n == 1 && p[0] == 'C') return other;
+    if (n == 2 && p[0] == 'L' && p[1] == 'u') return upper;
+    if (n == 2 && p[0] == 'L' && p[1] == 'l') return lower;
+    if (n == 2 && p[0] == 'L' && p[1] == 't') return c == 0x01C5 || c == 0x01C8 || c == 0x01CB || c == 0x01F2;
+    if (n == 2 && p[0] == 'L' && p[1] == 'm') return (c >= 0x02B0 && c <= 0x02FF) || (c >= 0x1D2C && c <= 0x1D6A);
+    if (n == 2 && p[0] == 'L' && p[1] == 'o') return han || hiragana || katakana || hangul || thai || devanagari;
+    if (n == 2 && p[0] == 'M' && p[1] == 'n') return mark;
+    if (n == 2 && p[0] == 'M' && p[1] == 'c') return (c >= 0x0900 && c <= 0x0903) || (c >= 0x093B && c <= 0x094C);
+    if (n == 2 && p[0] == 'M' && p[1] == 'e') return (c >= 0x0488 && c <= 0x0489) || (c >= 0x20DD && c <= 0x20E0);
+    if (n == 2 && p[0] == 'N' && p[1] == 'd') return digit;
+    if (n == 2 && p[0] == 'N' && p[1] == 'l') return (c >= 0x2160 && c <= 0x2188) || (c >= 0x3007 && c <= 0x3007) || (c >= 0x3021 && c <= 0x3029);
+    if (n == 2 && p[0] == 'N' && p[1] == 'o') return (c >= 0x00B2 && c <= 0x00B3) || c == 0x00B9 || (c >= 0x00BC && c <= 0x00BE) || (c >= 0x2150 && c <= 0x215F) || (c >= 0x2460 && c <= 0x249B);
+    if (n == 2 && p[0] == 'P' && p[1] == 'c') return c == '_' || (c >= 0x203F && c <= 0x2040) || c == 0x2054 || (c >= 0xFE33 && c <= 0xFE34);
+    if (n == 2 && p[0] == 'P' && p[1] == 'd') return c == '-' || (c >= 0x2010 && c <= 0x2015) || (c >= 0x2E17 && c <= 0x2E1A) || c == 0x301C || c == 0x3030 || (c >= 0xFE31 && c <= 0xFE32) || c == 0xFE58 || c == 0xFE63 || c == 0xFF0D;
+    if (n == 2 && p[0] == 'P' && p[1] == 's') return c == '(' || c == '[' || c == '{' || (c >= 0x3008 && c <= 0x3011) || (c >= 0xFF08 && c <= 0xFF5F);
+    if (n == 2 && p[0] == 'P' && p[1] == 'e') return c == ')' || c == ']' || c == '}' || (c >= 0x3009 && c <= 0x301B) || (c >= 0xFF09 && c <= 0xFF63);
+    if (n == 2 && p[0] == 'P' && p[1] == 'i') return c == 0x00AB || c == 0x2018 || (c >= 0x201B && c <= 0x201C) || c == 0x201F || c == 0x2039;
+    if (n == 2 && p[0] == 'P' && p[1] == 'f') return c == 0x00BB || c == 0x2019 || c == 0x201D || c == 0x203A;
+    if (n == 2 && p[0] == 'P' && p[1] == 'o') return punct && !(c == '_' || c == '-' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == 0x00AB || c == 0x00BB);
+    if (n == 2 && p[0] == 'S' && p[1] == 'c') return c == '$' || (c >= 0x00A2 && c <= 0x00A5) || (c >= 0x20A0 && c <= 0x20BF) || c == 0xFF04;
+    if (n == 2 && p[0] == 'S' && p[1] == 'm') return c == '+' || c == '<' || c == '=' || c == '>' || c == '|' || c == '~' || (c >= 0x2190 && c <= 0x22FF) || (c >= 0x2A00 && c <= 0x2AFF);
+    if (n == 2 && p[0] == 'S' && p[1] == 'k') return c == '^' || c == 0x60 || (c >= 0x02C2 && c <= 0x02FF) || c == 0x00A8 || c == 0x00AF || c == 0x00B4 || c == 0x00B8;
+    if (n == 2 && p[0] == 'S' && p[1] == 'o') return symbol && !(c == '+' || c == '<' || c == '=' || c == '>' || c == '|' || c == '~' || (c >= 0x2190 && c <= 0x22FF));
+    if (n == 2 && p[0] == 'Z' && p[1] == 's') return c == ' ' || c == 0x00A0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000;
+    if (n == 2 && p[0] == 'Z' && p[1] == 'l') return c == 0x2028;
+    if (n == 2 && p[0] == 'Z' && p[1] == 'p') return c == 0x2029;
+    if (n == 2 && p[0] == 'C' && p[1] == 'c') return control;
+    if (n == 2 && p[0] == 'C' && p[1] == 'f') return format;
+    if (n == 2 && p[0] == 'C' && p[1] == 'o') return privateUse;
+    if (n == 2 && p[0] == 'C' && p[1] == 's') return c >= 0xD800 && c <= 0xDFFF;
+    if (n == 2 && p[0] == 'C' && p[1] == 'n') return !letter && !mark && !number && !punct && !symbol && !space && !other;
+    if (n == 3 && p[0] == 'H' && p[1] == 'a' && p[2] == 'n') return han;
+    if (n == 5 && p[0] == 'L' && p[1] == 'a' && p[2] == 't' && p[3] == 'i' && p[4] == 'n') return latin;
+    if (n == 5 && p[0] == 'G' && p[1] == 'r' && p[2] == 'e' && p[3] == 'e' && p[4] == 'k') return greek;
+    if (n == 8 && p[0] == 'C' && p[1] == 'y' && p[2] == 'r' && p[3] == 'i' && p[4] == 'l' && p[5] == 'l' && p[6] == 'i' && p[7] == 'c') return cyrillic;
+    if (n == 6 && p[0] == 'A' && p[1] == 'r' && p[2] == 'a' && p[3] == 'b' && p[4] == 'i' && p[5] == 'c') return arabic;
+    if (n == 6 && p[0] == 'H' && p[1] == 'e' && p[2] == 'b' && p[3] == 'r' && p[4] == 'e' && p[5] == 'w') return hebrew;
+    if (n == 8 && p[0] == 'H' && p[1] == 'i' && p[2] == 'r' && p[3] == 'a' && p[4] == 'g' && p[5] == 'a' && p[6] == 'n' && p[7] == 'a') return hiragana;
+    if (n == 8 && p[0] == 'K' && p[1] == 'a' && p[2] == 't' && p[3] == 'a' && p[4] == 'k' && p[5] == 'a' && p[6] == 'n' && p[7] == 'a') return katakana;
+    if (n == 6 && p[0] == 'H' && p[1] == 'a' && p[2] == 'n' && p[3] == 'g' && p[4] == 'u' && p[5] == 'l') return hangul;
+    if (n == 5 && p[0] == 'T' && p[1] == 'h' && p[2] == 'a' && p[3] == 'i') return thai;
+    if (n == 5 && p[0] == 'A' && p[1] == 'S' && p[2] == 'C' && p[3] == 'I' && p[4] == 'I') return ascii;
+    if (n == 3 && p[0] == 'A' && p[1] == 'n' && p[2] == 'y') return 1;
+    if (n == 8 && p[0] == 'A' && p[1] == 's' && p[2] == 's' && p[3] == 'i' && p[4] == 'g' && p[5] == 'n' && p[6] == 'e' && p[7] == 'd') return !other || privateUse;
+    if (n == 10 && p[0] == 'A' && p[1] == 'l' && p[2] == 'p' && p[3] == 'h' && p[4] == 'a' && p[5] == 'b' && p[6] == 'e' && p[7] == 't' && p[8] == 'i' && p[9] == 'c') return letter;
+    if (n == 11 && p[0] == 'W' && p[1] == 'h' && p[2] == 'i' && p[3] == 't' && p[4] == 'e' && p[5] == '_' && p[6] == 'S' && p[7] == 'p' && p[8] == 'a' && p[9] == 'c' && p[10] == 'e') return space;
+    if (n == 9 && p[0] == 'U' && p[1] == 'p' && p[2] == 'p' && p[3] == 'e' && p[4] == 'r' && p[5] == 'c' && p[6] == 'a' && p[7] == 's' && p[8] == 'e') return upper;
+    if (n == 9 && p[0] == 'L' && p[1] == 'o' && p[2] == 'w' && p[3] == 'e' && p[4] == 'r' && p[5] == 'c' && p[6] == 'a' && p[7] == 's' && p[8] == 'e') return lower;
+    return 0;
+}
+
 static int csay_re_class_next(const char* t, int tn, int ti,
                               const char* cls, int n, int neg) {
     if (ti >= tn) return -1;
-    int l = csay_re_seq(t, tn, ti);
+    int l = 0;
+    unsigned int cp = csay_re_cp(t, tn, ti, &l);
     if (l <= 0) return -1;
-    unsigned char c = (unsigned char)t[ti];
     int matched = 0;
     for (int i = 0; i < n;) {
         if (cls[i] == '\\' && i + 1 < n) {
             char e = cls[i + 1];
             i += 2;
-            if (e == 'd') matched |= c >= '0' && c <= '9';
-            else if (e == 'w') matched |= (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-            else if (e == 's') matched |= c == ' ' || c == '\t' || c == '\n' || c == '\r';
-            else if (e == 'D') matched |= !(c >= '0' && c <= '9');
-            else if (e == 'W') matched |= !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_');
-            else if (e == 'S') matched |= !(c == ' ' || c == '\t' || c == '\n' || c == '\r');
-            else matched |= l == 1 && c == (unsigned char)e;
+            if ((e == 'p' || e == 'P') && i < n && cls[i] == '{') {
+                int j = i + 1;
+                while (j < n && cls[j] != '}') j++;
+                int pv = csay_re_prop(cp, cls + i + 1, j - i - 1);
+                matched |= e == 'P' ? !pv : pv;
+                i = j < n ? j + 1 : n;
+                continue;
+            }
+            if (e == 'd') matched |= cp >= '0' && cp <= '9';
+            else if (e == 'w') matched |= (cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp == '_';
+            else if (e == 's') matched |= cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r';
+            else if (e == 'D') matched |= !(cp >= '0' && cp <= '9');
+            else if (e == 'W') matched |= !((cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp == '_');
+            else if (e == 'S') matched |= !(cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r');
+            else {
+                int el = 0;
+                unsigned int ec = csay_re_cp(cls, n, i - 1, &el);
+                if (el > 1) {
+                    matched |= cp == ec;
+                } else {
+                    matched |= cp == (unsigned char)e;
+                }
+            }
             continue;
         }
-        if (l == 1 && i + 2 < n && cls[i + 1] == '-') {
-            unsigned char a = (unsigned char)cls[i];
-            unsigned char b = (unsigned char)cls[i + 2];
-            if (c >= a && c <= b) matched = 1;
-            i += 3;
-            continue;
+        int al = 0;
+        unsigned int a = csay_re_cp(cls, n, i, &al);
+        if (al <= 0) break;
+        if (i + al < n && cls[i + al] == '-') {
+            int bl = 0;
+            unsigned int b = csay_re_cp(cls, n, i + al + 1, &bl);
+            if (bl > 0) {
+                if (cp >= a && cp <= b) matched = 1;
+                i += al + 1 + bl;
+                continue;
+            }
         }
-        int cl = csay_re_seq(cls, n, i);
-        if (cl == l && memcmp(t + ti, cls + i, (size_t)cl) == 0) matched = 1;
-        i += cl;
+        if (cp == a) matched = 1;
+        i += al;
     }
     if (neg) matched = !matched;
     return matched ? ti + l : -1;
@@ -1969,6 +2981,7 @@ static CsayReNode* csay_re_new(int kind) {
 }
 
 static CsayReNode* csay_re_parse_alt(const char* p, int n, int* pi);
+static int csay_re_group_seq = 0;
 
 static CsayReNode* csay_re_parse_seq(const char* p, int n, int* pi) {
     CsayReNode* seq = NULL;
@@ -1979,10 +2992,47 @@ static CsayReNode* csay_re_parse_seq(const char* p, int n, int* pi) {
         char c = p[*pi];
         if (c == '(') {
             (*pi)++;
+            int look = 0;
+            int nlook = 0;
+            int lookbe = 0;
+            int nlookbe = 0;
+            int cap = 0;
+            if (*pi + 1 < n && p[*pi] == '?' && p[*pi + 1] == '=') {
+                look = 1;
+                *pi += 2;
+            } else if (*pi + 1 < n && p[*pi] == '?' && p[*pi + 1] == '!') {
+                nlook = 1;
+                *pi += 2;
+            } else if (*pi + 2 < n && p[*pi] == '?' && p[*pi + 1] == '<' && p[*pi + 2] == '=') {
+                lookbe = 1;
+                *pi += 3;
+            } else if (*pi + 2 < n && p[*pi] == '?' && p[*pi + 1] == '<' && p[*pi + 2] == '!') {
+                nlookbe = 1;
+                *pi += 3;
+            } else if (*pi + 2 < n && p[*pi] == '?' && p[*pi + 1] == '<') {
+                int j = *pi + 2;
+                while (j < n && p[j] != '>') j++;
+                if (j < n) *pi = j + 1;
+            } else if (*pi + 1 < n && p[*pi] == '?' && p[*pi + 1] == 0x27) {
+                int j = *pi + 2;
+                while (j < n && p[j] != 0x27) j++;
+                if (j < n) *pi = j + 1;
+            } else if (*pi + 2 < n && p[*pi] == '?' && p[*pi + 1] == 'P' && p[*pi + 2] == '<') {
+                int j = *pi + 3;
+                while (j < n && p[j] != '>') j++;
+                if (j < n) *pi = j + 1;
+            }
+            if (!look && !nlook && !lookbe && !nlookbe) cap = ++csay_re_group_seq;
             CsayReNode* child = csay_re_parse_alt(p, n, pi);
             if (*pi < n && p[*pi] == ')') (*pi)++;
-            item = csay_re_new(CSAY_RE_GROUP);
+            int kind = CSAY_RE_GROUP;
+            if (look) kind = CSAY_RE_LOOK;
+            else if (nlook) kind = CSAY_RE_NLOOK;
+            else if (lookbe) kind = CSAY_RE_LOOKBE;
+            else if (nlookbe) kind = CSAY_RE_NLOOKBE;
+            item = csay_re_new(kind);
             item->a = child;
+            item->cap = cap;
         } else if (c == '[') {
             int j = *pi + 1;
             int neg = 0;
@@ -2007,7 +3057,18 @@ static CsayReNode* csay_re_parse_seq(const char* p, int n, int* pi) {
                 (*pi)++;
             } else {
                 char e = p[*pi + 1];
-                if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
+                if (e == 'p' || e == 'P') {
+                    if (*pi + 2 < n && p[*pi + 2] == '{') {
+                        int j = *pi + 3;
+                        while (j < n && p[j] != '}') j += csay_re_seq(p, n, j);
+                        if (j < n) {
+                            item = csay_re_new(CSAY_RE_CLASS);
+                            item->cls = p + *pi;
+                            item->clslen = j + 1 - *pi;
+                            *pi = j + 1;
+                        }
+                    }
+                } else if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
                     item = csay_re_new(CSAY_RE_CLASS);
                     item->cls = p + *pi;
                     item->clslen = 2;
@@ -2084,6 +3145,10 @@ static CsayReNode* csay_re_parse_seq(const char* p, int n, int* pi) {
                 rep->a = item;
                 rep->min = lo;
                 rep->max = hi;
+                if (*pi < n && p[*pi] == '?') {
+                    rep->lazy = 1;
+                    (*pi)++;
+                }
                 item = rep;
             }
         }
@@ -2156,10 +3221,16 @@ static void csay_re_positions_repeat(CsayReNode* node, const char* t, int tn, in
                 break;
             }
         }
-        for (int k = last; k >= node->min; k--) {
-            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+        if (node->lazy) {
+            for (int k = node->min; k <= last; k++) {
+                for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+            }
+        } else {
+            for (int k = last; k >= node->min; k--) {
+                for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+            }
+            if (node->min == 0) csay_re_pos_push(out, ti);
         }
-        if (node->min == 0) csay_re_pos_push(out, ti);
         return;
     }
     int max = node->max;
@@ -2181,10 +3252,16 @@ static void csay_re_positions_repeat(CsayReNode* node, const char* t, int tn, in
         levels[k] = next;
         last = k;
     }
-    for (int k = last; k >= node->min; k--) {
-        for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+    if (node->lazy) {
+        for (int k = node->min; k <= last; k++) {
+            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+        }
+    } else {
+        for (int k = last; k >= node->min; k--) {
+            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+        }
+        if (node->min == 0) csay_re_pos_push(out, ti);
     }
-    if (node->min == 0) csay_re_pos_push(out, ti);
 }
 
 static void csay_re_positions(CsayReNode* node, const char* t, int tn, int ti, CsayRePos* out) {
@@ -2236,6 +3313,173 @@ static void csay_re_positions(CsayReNode* node, const char* t, int tn, int ti, C
     case CSAY_RE_EOL:
         if (ti == tn) csay_re_pos_push(out, ti);
         return;
+    case CSAY_RE_LOOK: {
+        CsayRePos tmp;
+        csay_re_pos_init(&tmp);
+        csay_re_positions(node->a, t, tn, ti, &tmp);
+        if (tmp.n > 0) csay_re_pos_push(out, ti);
+        return;
+    }
+    case CSAY_RE_NLOOK: {
+        CsayRePos tmp;
+        csay_re_pos_init(&tmp);
+        csay_re_positions(node->a, t, tn, ti, &tmp);
+        if (tmp.n == 0) csay_re_pos_push(out, ti);
+        return;
+    }
+    case CSAY_RE_LOOKBE:
+    case CSAY_RE_NLOOKBE: {
+        int found = 0;
+        for (int s = 0; s <= ti && !found; ) {
+            CsayRePos tmp;
+            csay_re_pos_init(&tmp);
+            csay_re_positions(node->a, t, tn, s, &tmp);
+            for (int i = 0; i < tmp.n; i++) if (tmp.a[i] == ti) { found = 1; break; }
+            if (found || s == ti) break;
+            int l = csay_re_seq(t, tn, s);
+            s += l > 0 ? l : 1;
+        }
+        if ((node->kind == CSAY_RE_LOOKBE) == (found != 0)) csay_re_pos_push(out, ti);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+typedef struct {
+    int a[CSAY_RE_CAP_MAX][2];
+} CsayReCaps;
+
+typedef struct {
+    int end;
+    CsayReCaps caps;
+} CsayReState;
+
+typedef struct {
+    CsayReState* a;
+    int n;
+} CsayReStates;
+
+#define CSAY_RE_STATE_MAX 4096
+
+static void csay_re_caps_init(CsayReCaps* c) {
+    for (int i = 0; i < CSAY_RE_CAP_MAX; i++) {
+        c->a[i][0] = -1;
+        c->a[i][1] = -1;
+    }
+}
+
+static void csay_re_states_init(CsayReStates* s) {
+    s->a = (CsayReState*)csay_alloc(sizeof(CsayReState) * CSAY_RE_STATE_MAX);
+    s->n = 0;
+}
+
+static void csay_re_states_push(CsayReStates* s, int end, CsayReCaps* caps) {
+    if (s->n >= CSAY_RE_STATE_MAX) return;
+    s->a[s->n].end = end;
+    s->a[s->n].caps = *caps;
+    s->n++;
+}
+
+static void csay_re_match_node(CsayReNode* node, const char* t, int tn, CsayReState in, CsayReStates* out);
+
+static void csay_re_match_repeat(CsayReNode* node, const char* t, int tn, CsayReState in, int count, CsayReStates* out) {
+    if (count > 4096) return;
+    if (node->lazy && count >= node->min) csay_re_states_push(out, in.end, &in.caps);
+    if (node->max < 0 || count < node->max) {
+        CsayReStates tmp;
+        csay_re_states_init(&tmp);
+        csay_re_match_node(node->a, t, tn, in, &tmp);
+        for (int i = 0; i < tmp.n; i++) {
+            if (tmp.a[i].end == in.end) continue;
+            csay_re_match_repeat(node, t, tn, tmp.a[i], count + 1, out);
+        }
+    }
+    if (!node->lazy && count >= node->min) csay_re_states_push(out, in.end, &in.caps);
+}
+
+static void csay_re_match_node(CsayReNode* node, const char* t, int tn, CsayReState in, CsayReStates* out) {
+    if (node == NULL || node->kind == CSAY_RE_EMPTY) {
+        csay_re_states_push(out, in.end, &in.caps);
+        return;
+    }
+    switch (node->kind) {
+    case CSAY_RE_SEQ: {
+        CsayReStates mid;
+        csay_re_states_init(&mid);
+        csay_re_match_node(node->a, t, tn, in, &mid);
+        for (int i = 0; i < mid.n; i++) csay_re_match_node(node->b, t, tn, mid.a[i], out);
+        return;
+    }
+    case CSAY_RE_ALT:
+        csay_re_match_node(node->a, t, tn, in, out);
+        csay_re_match_node(node->b, t, tn, in, out);
+        return;
+    case CSAY_RE_GROUP: {
+        CsayReStates tmp;
+        csay_re_states_init(&tmp);
+        csay_re_match_node(node->a, t, tn, in, &tmp);
+        for (int i = 0; i < tmp.n; i++) {
+            if (node->cap > 0 && node->cap < CSAY_RE_CAP_MAX) {
+                tmp.a[i].caps.a[node->cap][0] = in.end;
+                tmp.a[i].caps.a[node->cap][1] = tmp.a[i].end;
+            }
+            csay_re_states_push(out, tmp.a[i].end, &tmp.a[i].caps);
+        }
+        return;
+    }
+    case CSAY_RE_REPEAT:
+        csay_re_match_repeat(node, t, tn, in, 0, out);
+        return;
+    case CSAY_RE_LIT:
+        if (in.end + node->litlen <= tn && memcmp(t + in.end, node->lit, (size_t)node->litlen) == 0) {
+            in.end += node->litlen;
+            csay_re_states_push(out, in.end, &in.caps);
+        }
+        return;
+    case CSAY_RE_DOT: {
+        int l = csay_re_seq(t, tn, in.end);
+        if (l > 0) {
+            in.end += l;
+            csay_re_states_push(out, in.end, &in.caps);
+        }
+        return;
+    }
+    case CSAY_RE_CLASS: {
+        int np = csay_re_class_next(t, tn, in.end, node->cls, node->clslen, node->neg);
+        if (np >= 0) csay_re_states_push(out, np, &in.caps);
+        return;
+    }
+    case CSAY_RE_BOL:
+        if (in.end == 0) csay_re_states_push(out, in.end, &in.caps);
+        return;
+    case CSAY_RE_EOL:
+        if (in.end == tn) csay_re_states_push(out, in.end, &in.caps);
+        return;
+    case CSAY_RE_LOOK:
+    case CSAY_RE_NLOOK: {
+        CsayRePos tmp;
+        csay_re_pos_init(&tmp);
+        csay_re_positions(node->a, t, tn, in.end, &tmp);
+        if ((node->kind == CSAY_RE_LOOK) == (tmp.n > 0)) csay_re_states_push(out, in.end, &in.caps);
+        return;
+    }
+    case CSAY_RE_LOOKBE:
+    case CSAY_RE_NLOOKBE: {
+        int found = 0;
+        for (int s = 0; s <= in.end && !found; ) {
+            CsayRePos tmp;
+            csay_re_pos_init(&tmp);
+            csay_re_positions(node->a, t, tn, s, &tmp);
+            for (int i = 0; i < tmp.n; i++) if (tmp.a[i] == in.end) { found = 1; break; }
+            if (found || s == in.end) break;
+            int l = csay_re_seq(t, tn, s);
+            s += l > 0 ? l : 1;
+        }
+        if ((node->kind == CSAY_RE_LOOKBE) == (found != 0)) csay_re_states_push(out, in.end, &in.caps);
+        return;
+    }
     default:
         return;
     }
@@ -2280,6 +3524,191 @@ static CsayInt csay_regex_find(CsayStr text, CsayStr pat) {
     return n;
 }
 
+static CsayStr csay_regex_match_text(CsayStr text, CsayStr pat) {
+    CsayInt end = 0;
+    CsayInt at = csay_regex_search(text, pat, &end);
+    if (at < 0) return csay_str("", 0);
+    CsayInt n = end - at;
+    char* p = (char*)csay_alloc(n + 1);
+    memcpy(p, text.p + at, (size_t)n);
+    p[n] = 0;
+    return csay_str(p, n);
+}
+
+static CsayStr csay_regex_escape(CsayStr text) {
+    char* p = (char*)csay_alloc(text.n * 2 + 1);
+    CsayInt n = 0;
+    for (CsayInt i = 0; i < text.n; i++) {
+        char c = text.p[i];
+        if (c == '\\' || c == '^' || c == '$' || c == '|' || c == '?' || c == '*' || c == '.' ||
+            c == '+' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}') {
+            p[n++] = '\\';
+        }
+        p[n++] = c;
+    }
+    p[n] = 0;
+    return csay_str(p, n);
+}
+
+static CsayStr csay_regex_slice(CsayStr text, int at, int end) {
+    int n = end - at;
+    char* p = (char*)csay_alloc(n + 1);
+    memcpy(p, text.p + at, (size_t)n);
+    p[n] = 0;
+    return csay_str(p, n);
+}
+
+static CsayList* csay_regex_captures(CsayStr text, CsayStr pat) {
+    CsayList* list = csay_list_new(sizeof(CsayStr));
+    CsayRegion* region = csay_region_begin();
+    csay_re_group_seq = 0;
+    int pi = 0;
+    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
+    int groups = csay_re_group_seq;
+    int found = -1;
+    int end = 0;
+    CsayReCaps caps;
+    csay_re_caps_init(&caps);
+    int start = 0;
+    while (start <= text.n) {
+        CsayReState in;
+        in.end = start;
+        csay_re_caps_init(&in.caps);
+        CsayReStates out;
+        csay_re_states_init(&out);
+        csay_re_match_node(root, text.p, (int)text.n, in, &out);
+        if (out.n > 0) {
+            found = start;
+            end = out.a[0].end;
+            caps = out.a[0].caps;
+            break;
+        }
+        if (start == text.n) break;
+        int l = csay_re_seq(text.p, (int)text.n, start);
+        start += l > 0 ? l : 1;
+    }
+    csay_region_end(region);
+    if (found < 0) return list;
+    csay_list_push_str(list, csay_regex_slice(text, found, end));
+    for (int i = 1; i <= groups && i < CSAY_RE_CAP_MAX; i++) {
+        if (caps.a[i][0] >= 0 && caps.a[i][1] >= caps.a[i][0]) {
+            csay_list_push_str(list, csay_regex_slice(text, caps.a[i][0], caps.a[i][1]));
+        } else {
+            csay_list_push_str(list, csay_str("", 0));
+        }
+    }
+    return list;
+}
+
+static CsayList* csay_regex_split(CsayStr text, CsayStr pat) {
+    CsayList* list = csay_list_new(sizeof(CsayStr));
+    CsayInt* spans = (CsayInt*)csay_alloc(sizeof(CsayInt) * 2 * (text.n + 1));
+    CsayInt count = 0;
+    CsayRegion* region = csay_region_begin();
+    int pi = 0;
+    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
+    int start = 0;
+    while (start <= text.n) {
+        CsayRePos pos;
+        csay_re_pos_init(&pos);
+        csay_re_positions(root, text.p, (int)text.n, start, &pos);
+        if (pos.n > 0) {
+            int end = pos.a[0];
+            spans[count * 2] = start;
+            spans[count * 2 + 1] = end;
+            count++;
+            if (end > start) start = end;
+            else if (start == text.n) break;
+            else start += csay_re_seq(text.p, (int)text.n, start);
+        } else {
+            if (start == text.n) break;
+            int l = csay_re_seq(text.p, (int)text.n, start);
+            start += l > 0 ? l : 1;
+        }
+    }
+    csay_region_end(region);
+    int last = 0;
+    for (CsayInt i = 0; i < count; i++) {
+        int at = spans[i * 2];
+        int end = spans[i * 2 + 1];
+        csay_list_push_str(list, csay_regex_slice(text, last, at));
+        last = end;
+    }
+    csay_list_push_str(list, csay_regex_slice(text, last, (int)text.n));
+    return list;
+}
+
+static CsayList* csay_regex_match_all_text(CsayStr text, CsayStr pat) {
+    CsayList* list = csay_list_new(sizeof(CsayStr));
+    CsayInt* spans = (CsayInt*)csay_alloc(sizeof(CsayInt) * 2 * (text.n + 1));
+    CsayInt count = 0;
+    CsayRegion* region = csay_region_begin();
+    int pi = 0;
+    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
+    int start = 0;
+    while (start <= text.n) {
+        CsayRePos pos;
+        csay_re_pos_init(&pos);
+        csay_re_positions(root, text.p, (int)text.n, start, &pos);
+        if (pos.n > 0) {
+            int end = pos.a[0];
+            spans[count * 2] = start;
+            spans[count * 2 + 1] = end;
+            count++;
+            if (end > start) start = end;
+            else if (start == text.n) break;
+            else start += csay_re_seq(text.p, (int)text.n, start);
+        } else {
+            if (start == text.n) break;
+            int l = csay_re_seq(text.p, (int)text.n, start);
+            start += l > 0 ? l : 1;
+        }
+    }
+    csay_region_end(region);
+    for (CsayInt i = 0; i < count; i++) {
+        CsayInt at = spans[i * 2];
+        CsayInt n = spans[i * 2 + 1] - at;
+        char* p = (char*)csay_alloc(n + 1);
+        memcpy(p, text.p + at, (size_t)n);
+        p[n] = 0;
+        csay_list_push_str(list, csay_str(p, n));
+    }
+    return list;
+}
+
+static CsayList* csay_regex_find_all(CsayStr text, CsayStr pat) {
+    CsayList* list = csay_list_new(sizeof(CsayInt));
+    CsayInt* hits = (CsayInt*)csay_alloc(sizeof(CsayInt) * (text.n + 1));
+    CsayInt count = 0;
+    CsayRegion* region = csay_region_begin();
+    int pi = 0;
+    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
+    int start = 0;
+    while (start <= text.n) {
+        CsayRePos pos;
+        csay_re_pos_init(&pos);
+        csay_re_positions(root, text.p, (int)text.n, start, &pos);
+        if (pos.n > 0) {
+            CsayInt n = 0;
+            for (CsayInt i = 0; i < start; i++) {
+                if (((unsigned char)text.p[i] & 0xC0) != 0x80) n++;
+            }
+            hits[count++] = n;
+            int end = pos.a[0];
+            if (end > start) start = end;
+            else if (start == text.n) break;
+            else start += csay_re_seq(text.p, (int)text.n, start);
+        } else {
+            if (start == text.n) break;
+            int l = csay_re_seq(text.p, (int)text.n, start);
+            start += l > 0 ? l : 1;
+        }
+    }
+    csay_region_end(region);
+    for (CsayInt i = 0; i < count; i++) csay_list_push_int(list, hits[i]);
+    return list;
+}
+
 static CsayStr csay_regex_replace(CsayStr text, CsayStr pat, CsayStr rep) {
     CsayInt end = 0;
     CsayInt at = csay_regex_search(text, pat, &end);
@@ -2296,6 +3725,57 @@ static CsayStr csay_regex_replace(CsayStr text, CsayStr pat, CsayStr rep) {
     memcpy(p + at + rep.n, text.p + end, (size_t)(text.n - end));
     p[total] = 0;
     return csay_str(p, total);
+}
+
+static CsayStr csay_regex_replace_all(CsayStr text, CsayStr pat, CsayStr rep) {
+    CsayInt* starts = (CsayInt*)csay_alloc(sizeof(CsayInt) * (text.n + 1));
+    CsayInt* ends = (CsayInt*)csay_alloc(sizeof(CsayInt) * (text.n + 1));
+    CsayInt count = 0;
+    CsayInt total = text.n;
+    CsayRegion* region = csay_region_begin();
+    int pi = 0;
+    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
+    int start = 0;
+    while (start <= text.n) {
+        int ms = start;
+        CsayRePos pos;
+        int found = 0;
+        while (ms <= text.n) {
+            csay_re_pos_init(&pos);
+            csay_re_positions(root, text.p, (int)text.n, ms, &pos);
+            if (pos.n > 0) {
+                found = 1;
+                break;
+            }
+            if (ms == text.n) break;
+            int step = csay_re_seq(text.p, (int)text.n, ms);
+            ms += step > 0 ? step : 1;
+        }
+        if (!found) break;
+        starts[count] = ms;
+        ends[count] = pos.a[0];
+        count++;
+        total += rep.n - (pos.a[0] - ms);
+        if (pos.a[0] > ms) start = pos.a[0];
+        else if (ms == text.n) break;
+        else start = ms + csay_re_seq(text.p, (int)text.n, ms);
+    }
+    csay_region_end(region);
+    char* out = (char*)csay_alloc(total + 1);
+    CsayInt ci = 0;
+    CsayInt oi = 0;
+    for (CsayInt i = 0; i < count; i++) {
+        CsayInt len = starts[i] - ci;
+        memcpy(out + oi, text.p + ci, (size_t)len);
+        oi += len;
+        memcpy(out + oi, rep.p, (size_t)rep.n);
+        oi += rep.n;
+        ci = ends[i];
+    }
+    memcpy(out + oi, text.p + ci, (size_t)(text.n - ci));
+    oi += text.n - ci;
+    out[oi] = 0;
+    return csay_str(out, oi);
 }
 
 /* ---------------- JSON：解析成一层 键 -> 文本 表 ----------------

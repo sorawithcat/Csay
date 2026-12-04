@@ -29,17 +29,16 @@ function currentText() { return cm.getValue(); }
 
 function saveSession() {
   var cur = current();
-  if (cur) cur.cursor = cm.getCursor();
   var files = [];
   for (var i = 0; i < TABS.length; i++) {
     var t = TABS[i];
     if (t.floating || !t.path) continue;
-    files.push({ path: t.path, cursor: t.cursor || { line: 0, ch: 0 } });
+    files.push({ path: t.path, cursor: t.doc.getCursor() });
   }
   var session = {
     root: TREE_ROOT || WORKSPACE || '',
     active: cur ? cur.path : '',
-    cursor: cur ? (cur.cursor || { line: 0, ch: 0 }) : null,
+    cursor: cur ? cur.doc.getCursor() : null,
     files: files
   };
   try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (e) {}
@@ -60,7 +59,9 @@ function restoreSession() {
   if (session.root) chain = chain.then(function () { return loadTree(session.root); });
   session.files.forEach(function (f) {
     if (!f || typeof f.path !== 'string') return;
-    chain = chain.then(function () { return openPath(f.path); });
+    chain = chain.then(function () {
+      return openPath(f.path, f.cursor && f.cursor.line + 1, f.cursor && f.cursor.ch + 1);
+    });
   });
   chain.then(function () {
     if (session.active) {
@@ -126,22 +127,18 @@ function renderTabs() {
     })(i);
   }
 }
-function capture() {
-  var t = current();
-  if (t) { t.content = cm.getValue(); t.cursor = cm.getCursor(); }
-}
 function activate(idx) {
   if (idx < 0 || idx >= TABS.length) return;
   if (TABS[idx].floating) { if (TABS[idx].floatEditor) TABS[idx].floatEditor.focus(); return; }
-  capture();
   ACTIVE = idx;
   var t = TABS[idx];
   FILE = t.path;
-  loading = true;
-  cm.setValue(t.content);
-  loading = false;
-  cm.clearHistory();
-  cm.setCursor(t.cursor || { line: 0, ch: 0 });
+  if (cm.getDoc() !== t.doc) {
+    loading = true;
+    cm.swapDoc(t.doc);
+    loading = false;
+    document.getElementById('problems').textContent = '';
+  }
   updateTitle();
   renderTabs();
   selectTreePath(t.path);
@@ -155,14 +152,16 @@ function addTab(data) {
   var existing = -1;
   for (var i = 0; i < TABS.length; i++) if (TABS[i].path === data.file) existing = i;
   if (existing >= 0) { activate(existing); return; }
-  TABS.push({ path: data.file, name: data.name, content: data.content, dirty: false, cursor: { line: 0, ch: 0 } });
+  TABS.push({ path: data.file, name: data.name, doc: new CodeMirror.Doc(data.content, 'csay'), savedContent: data.content, unityProject: data.unityProject, dirty: false });
   activate(TABS.length - 1);
 }
 function clearEditor() {
   ACTIVE = -1;
   FILE = '';
+  clearTimeout(checkTimer);
+  checkRevision++;
   loading = true;
-  cm.setValue('');
+  cm.swapDoc(new CodeMirror.Doc('', 'csay'));
   loading = false;
   updateTitle();
   renderTabs();
@@ -170,19 +169,29 @@ function clearEditor() {
   saveSession();
 }
 function removeTab(idx) {
-  capture();
+  var active = current();
   var removed = TABS[idx];
   if (removed && removed.floating) removeFloat(removed);
   TABS.splice(idx, 1);
-  if (TABS.length === 0) { clearEditor(); setStatus('就绪'); return; }
-  if (idx <= ACTIVE) ACTIVE = Math.max(0, ACTIVE - 1);
-  activate(Math.min(ACTIVE, TABS.length - 1));
+  if (active && active !== removed) {
+    ACTIVE = TABS.indexOf(active);
+    renderTabs();
+    saveSession();
+    return;
+  }
+  var next = Math.min(idx, TABS.length - 1);
+  if (next >= 0 && TABS[next].floating) next = TABS.findIndex(function (t) { return !t.floating; });
+  if (next >= 0) activate(next);
+  else { clearEditor(); setStatus('就绪'); }
 }
 function closeTab(idx) {
   var t = TABS[idx];
   if (!t) return;
   if (t.dirty) {
-    askConfirm('关闭文件', '「' + t.name + '」有未保存修改，确定关闭并放弃？').then(function (ok) { if (ok) removeTab(idx); });
+    askConfirm('关闭文件', '「' + t.name + '」有未保存修改，确定关闭并放弃？').then(function (ok) {
+      var target = TABS.indexOf(t);
+      if (ok && target >= 0) removeTab(target);
+    });
   } else removeTab(idx);
 }
 function selectTreePath(path) {
@@ -215,7 +224,7 @@ function openPath(path, line, col) {
     .then(function (d) {
       if (d.error) { setStatus(d.error, 'err'); return false; }
       addTab(d);
-      if (!TREE_ROOT) loadTree(d.dir);
+      if (!TREE_ROOT) loadTree(d.unityProject ? d.unityProject.assets : d.dir);
       selectTreePath(d.path);
       if (line) gotoLine(line, col || 1);
       return true;
@@ -224,70 +233,70 @@ function openPath(path, line, col) {
 }
 
 function reloadTabFile(path) {
-  for (var i = 0; i < TABS.length; i++) {
-    if (TABS[i].path !== path) continue;
-    (function (idx) {
-      fetch('/api/load?file=' + encodeURIComponent(path))
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (!d.content) return;
-          var t = TABS[idx];
-          t.content = d.content;
-          t.dirty = false;
-          if (idx === ACTIVE) {
-            loading = true;
-            cm.setValue(d.content);
-            loading = false;
-          }
-          renderTabs();
-        })
-        .catch(function () {});
-    })(i);
-  }
-}
-
-function formatTab(t) {
-  if (!SETTINGS.autoFormat || !/\.csay$/i.test(t.path)) return Promise.resolve(true);
-  var text = t.path === FILE && !t.floating ? cm.getValue() : t.content;
-  return fetch('/api/format', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text: text }) })
+  var t = TABS.find(function (tab) { return tab.path === path; });
+  if (!t || t.dirty) return;
+  fetch('/api/load?file=' + encodeURIComponent(path))
     .then(function (r) { return r.json(); })
     .then(function (d) {
-      if (!d.ok) { setStatus('自动排版跳过：' + d.error, 'err'); return true; }
-      if (d.content === text) return true;
-      t.content = d.content;
-      if (t.path === FILE && !t.floating) {
-        var cur = cm.getCursor();
-        loading = true;
-        cm.setValue(d.content);
-        loading = false;
-        cm.setCursor(cur);
-      }
-      return true;
+      if (typeof d.content !== 'string' || t.dirty || t.path !== path || !TABS.includes(t)) return;
+      replaceTabText(t, d.content);
+      t.savedContent = d.content;
+      t.dirty = false;
+      renderTabs();
     })
-    .catch(function () { return true; });
+    .catch(function () {});
+}
+
+function replaceTabText(t, text) {
+  var cursor = t.doc.getCursor();
+  t.doc.setValue(text);
+  t.doc.setCursor(cursor);
+}
+
+function formatForSave(text) {
+  if (!SETTINGS.autoFormat) return Promise.resolve(text);
+  return fetch('/api/format', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ text: text, indent: ' '.repeat(Number(SETTINGS.tabSize) || 4), braceStyle: SETTINGS.formatBrace })
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d.ok) { setStatus('自动排版跳过：' + d.error, 'err'); return text; }
+      return d.content;
+    })
+    .catch(function () { return text; });
 }
 
 function saveTab(t) {
   if (!t) return Promise.resolve(false);
-  if (t.path === FILE && !t.floating) t.content = cm.getValue();
-  return formatTab(t).then(function () {
-    return fetch('/api/save', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ file: t.path, content: t.content }) })
-    .then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (!d.ok) { setStatus(d.error || '保存失败', 'err'); return false; }
-        t.dirty = false;
-        renderTabs();
-        refreshWorkspaceSources();
-        return true;
+  var pending = t.pendingSave || Promise.resolve();
+  t.pendingSave = pending.then(function () {
+    var path = t.path;
+    var text = t.doc.getValue();
+    return formatForSave(text).then(function (formatted) {
+      return fetch('/api/save', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ file: path, content: formatted, baseContent: t.savedContent })
       })
-      .catch(function (e) { setStatus('保存失败：' + e, 'err'); return false; });
-  });
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (!d.ok) { setStatus(d.error || '保存失败', 'err'); return false; }
+          if (formatted !== text && t.doc.getValue() === text) replaceTabText(t, formatted);
+          t.savedContent = formatted;
+          t.dirty = t.doc.getValue() !== formatted;
+          renderTabs();
+          refreshWorkspaceSources();
+          return true;
+        });
+    });
+  }).catch(function (e) { setStatus('保存失败：' + e, 'err'); return false; });
+  return t.pendingSave;
 }
 function doSave(silent) {
   var t = current();
   if (!t) { if (!silent) setStatus('没有打开的文件', 'err'); return Promise.resolve(false); }
   return saveTab(t).then(function (ok) {
-    if (ok && !silent) setStatus('已保存', 'ok');
+    if (ok && !silent) setStatus(t.dirty ? '仍有未保存的修改' : '已保存', t.dirty ? '' : 'ok');
     return ok;
   });
 }
@@ -301,12 +310,13 @@ function saveAll() {
 function doRun() {
   var t = current();
   if (!t) { setStatus('没有打开的文件', 'err'); return; }
-  capture();
+  if (t.unityProject) { setStatus('请在 Unity 中进入 Play 模式运行此脚本'); return; }
   setStatus('编译运行中…');
   tab('o');
-  doSave(true).then(function (ok) {
+  saveTab(t).then(function (ok) {
     if (!ok) return;
-    return fetch('/api/run', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ file: t.path, content: t.content }) })
+    if (t.dirty) { setStatus('文件仍有未保存的修改，请再次运行'); return; }
+    return fetch('/api/run', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ file: t.path, content: t.doc.getValue() }) })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         showProblems(d.diags || []);
@@ -324,16 +334,23 @@ function showOutput(html, ok) {
   box.className = 'show' + (ok ? ' ok' : '');
   tab('o');
 }
+var checkRevision = 0;
 function scheduleCheck() {
   clearTimeout(checkTimer);
-  var delay = cm.getValue().length > 100000 ? 1200 : 350;
-  checkTimer = setTimeout(doCheck, delay);
+  var revision = ++checkRevision;
+  var delay = cm.indexFromPos({ line: cm.lastLine(), ch: Infinity }) > 100000 ? 1200 : 350;
+  checkTimer = setTimeout(function () { doCheck(revision); }, delay);
 }
-function doCheck() {
+function doCheck(revision) {
   var t = current();
+  if (!t) return;
   fetch('/api/check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text: cm.getValue(), file: t ? t.path : '' }) })
     .then(function (r) { return r.json(); })
-    .then(function (d) { showProblems(d.diags); })
+    .then(function (d) {
+      if (revision !== checkRevision || current() !== t) return;
+      if (d.error) { setStatus('检查失败：' + d.error, 'err'); return; }
+      showProblems(d.diags);
+    })
     .catch(function () {});
 }
 function showProblems(diags) {

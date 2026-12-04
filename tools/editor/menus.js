@@ -45,7 +45,8 @@ ctxmenu.addEventListener('keydown', function (e) {
 });
 function nodeMenu(node) {
   var items = [];
-  var projectFile = /\\.csayproj$/i.test(node.name);
+  var projectFile = /\.csayproj$/i.test(node.name);
+  var unity = currentUnityProject();
   if (node.dir) {
     items.push(menuItem('新建文件', function () { newFile(node.path); }));
     items.push(menuItem('新建文件夹', function () { newFolder(node.path); }));
@@ -58,14 +59,16 @@ function nodeMenu(node) {
     items.push(menuItem('在资源管理器中显示', function () { revealNode(node); }));
   } else if (projectFile) {
     items.push(menuItem('编辑项目设置', editProject));
-    items.push(menuItem('打包项目', packageProject));
+    if (!unity) items.push(menuItem('打包项目', packageProject));
     items.push(menuSep());
     items.push(menuItem('复制路径', function () { copyPath(node); }));
     items.push(menuItem('在资源管理器中显示', function () { revealNode(node); }));
   } else {
     items.push(menuItem('打开', function () { openPath(node.path); }));
-    items.push(menuItem('运行', function () { openPath(node.path).then(doRun); }, false, 'Ctrl+Enter'));
-    items.push(menuItem('设为项目入口', function () { setProjectEntry(node.path); }));
+    if (!unity) {
+      items.push(menuItem('运行', function () { openPath(node.path).then(doRun); }, false, 'Ctrl+Enter'));
+      items.push(menuItem('设为项目入口', function () { setProjectEntry(node.path); }));
+    }
     items.push(menuSep());
     items.push(menuItem('新建同级文件', function () { newFile(parentPath(node.path)); }));
     items.push(menuItem('重命名', function () { renameNode(node); }));
@@ -77,22 +80,33 @@ function nodeMenu(node) {
   return items;
 }
 function blankMenu() {
-  return [
+  var items = [
     menuItem('新建文件', function () { newFile(TREE_ROOT); }),
     menuItem('新建文件夹', function () { newFolder(TREE_ROOT); }),
     menuItem('打开文件', openFileDialog),
     menuItem('打开文件夹', openFolder),
     menuSep(),
-    menuItem('项目设置', editProject),
-    menuItem('打包项目', packageProject),
-    menuSep(),
-    menuItem('刷新', function () { if (TREE_ROOT) loadTree(TREE_ROOT); })
+    menuItem('项目设置', editProject)
   ];
+  if (!currentUnityProject()) items.push(menuItem('打包项目', packageProject));
+  items.push(menuSep(), menuItem('刷新', function () { if (TREE_ROOT) loadTree(TREE_ROOT); }));
+  return items;
 }
 function tabMenu(t) {
   return [
     menuItem('关闭', function () { closeTab(TABS.indexOf(t)); }),
-    menuItem('关闭其他', function () { TABS = [t]; ACTIVE = -1; activate(0); }),
+    menuItem('关闭其他', function () {
+      function closeOthers() {
+        if (!TABS.includes(t)) return;
+        TABS.forEach(function (tab) { if (tab !== t && tab.floating) removeFloat(tab); });
+        TABS = [t];
+        activate(0);
+      }
+      if (TABS.some(function (tab) { return tab !== t && tab.dirty; })) {
+        askConfirm('关闭其他文件', '其他标签有未保存的修改，确定关闭并放弃？')
+          .then(function (ok) { if (ok) closeOthers(); });
+      } else closeOthers();
+    }),
     menuSep(),
     menuItem('复制路径', function () { copyPath({ path: t.path }); })
   ];

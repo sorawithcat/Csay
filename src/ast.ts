@@ -38,12 +38,13 @@ export type Expr =
   | (Base & { kind: 'postfix'; op: string; operand: Expr })
   | (Base & { kind: 'assign'; op: string; target: Expr; value: Expr })
   | (Base & { kind: 'cond'; cond: Expr; then: Expr; else: Expr })
-  | (Base & { kind: 'call'; callee: Expr; args: Expr[]; overload?: number })
+  | (Base & { kind: 'call'; callee: Expr; args: Expr[]; overload?: number; typeArgs?: TypeRef[] })
   | (Base & { kind: 'named'; name: string; value: Expr })
   | (Base & { kind: 'byref'; mode: 'ref' | 'out'; expr: Expr })
   | (Base & { kind: 'member'; target: Expr; name: string; nullSafe?: boolean })
   | (Base & { kind: 'index'; target: Expr; index: Expr })
-  | (Base & { kind: 'new'; type: TypeRef; args: Expr[] })
+  | (Base & { kind: 'new'; type: TypeRef; args: Expr[]; inits?: { name: string; value: Expr; line: number; col: number }[] })
+  | (Base & { kind: 'copy'; target: Expr; inits: { name: string; value: Expr; line: number; col: number }[] })
   | (Base & { kind: 'cast'; type: TypeRef; expr: Expr })
   | (Base & { kind: 'array'; elems: Expr[] })
   | (Base & { kind: 'paren'; expr: Expr })
@@ -93,7 +94,7 @@ export type Stmt =
   | (Base & { kind: 'region'; body: Stmt })
   /** 使用块：离开时调用目标对象的 关闭()，异常路径也会关闭 */
   | (Base & { kind: 'using'; target: Expr; body: Stmt })
-  | (Base & { kind: 'localFunc'; ret: TypeRef; name: string; params: Param[]; body: Stmt })
+  | (Base & { kind: 'localFunc'; modifiers?: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt })
   | (Base & { kind: 'empty' })
 
 // ---------------- 成员 ----------------
@@ -105,7 +106,7 @@ export interface Accessor {
 
 export type Member =
   | (Base & { kind: 'field'; modifiers: Modifier[]; type: TypeRef; name: string; init: Expr | null })
-  | (Base & { kind: 'method'; modifiers: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt | null; exprBody?: Expr | null })
+  | (Base & { kind: 'method'; modifiers: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt | null; exprBody?: Expr | null; typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]> })
   | (Base & { kind: 'ctor'; modifiers: Modifier[]; name: string; params: Param[]; baseArgs: Expr[] | null; body: Stmt; exprBody?: Expr | null })
   | (Base & { kind: 'prop'; modifiers: Modifier[]; type: TypeRef; name: string; accessors: Accessor[]; exprBody?: Expr | null })
   | (Base & { kind: 'ifaceMethod'; ret: TypeRef; name: string; params: Param[] })

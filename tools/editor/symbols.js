@@ -52,6 +52,8 @@ function cursorWord() {
 }
 function escapeRegExp(text) { return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function renameSymbol() {
+  var t = current();
+  if (!t) return;
   var word = cursorWord();
   if (!word) { setStatus('把光标放在要重命名的名字上', 'err'); return; }
   if (HINT_WORDS.indexOf(word) >= 0 || HINT_TYPE_NAMES.indexOf(word) >= 0) {
@@ -70,21 +72,20 @@ function renameSymbol() {
       return;
     }
     saveAll().then(function (ok) {
-      if (!ok) return;
-      var t = current();
-      if (!t) return;
+      if (!ok || !TABS.includes(t)) return;
+      var beforeRename = t.doc.getValue();
       setStatus('重命名中…');
       return fetch('/api/rename-symbol', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file: t.path, text: cm.getValue(), line: pos.line + 1, col: pos.ch + 1, next: next, workspace: WORKSPACE || TREE_ROOT || '' })
+        body: JSON.stringify({ file: t.path, text: beforeRename, line: pos.line + 1, col: pos.ch + 1, next: next, workspace: WORKSPACE || TREE_ROOT || '' })
       }).then(function (r) { return r.json(); }).then(function (d) {
         if (!d.ok) { setStatus(d.error || '重命名失败', 'err'); return; }
-        t.content = d.entryContent;
-        t.dirty = false;
-        loading = true;
-        cm.setValue(d.entryContent);
-        loading = false;
+        if (t.doc.getValue() === beforeRename) {
+          replaceTabText(t, d.entryContent);
+          t.savedContent = d.entryContent;
+          t.dirty = false;
+        }
         renderTabs();
         refreshWorkspaceSources();
         for (var i = 0; i < d.changed.length; i++) {
@@ -97,6 +98,9 @@ function renameSymbol() {
 }
 cm.addKeyMap({ F2: renameSymbol });
 function formatSelection() {
+  var t = current();
+  if (!t) return;
+  var version = t.doc.changeGeneration();
   var sel = cm.listSelections()[0];
   if (!sel) return;
   var from = Math.min(sel.anchor.line, sel.head.line);
@@ -110,11 +114,14 @@ function formatSelection() {
     body: JSON.stringify({ text: text, indent: ' '.repeat(Number(SETTINGS.tabSize) || 4), braceStyle: SETTINGS.formatBrace })
   }).then(function (r) { return r.json(); }).then(function (d) {
     if (!d.ok) { setStatus('选中区域不是完整语句，未格式化：' + d.error, 'err'); return; }
+    if (!t.doc.isClean(version) || !TABS.includes(t)) return;
     var lines = d.content.replace(/\n$/, '').split('\n');
     for (var i = 0; i < lines.length; i++) {
       if (lines[i].length > 0) lines[i] = base + lines[i];
     }
-    cm.replaceRange(lines.join('\n'), { line: from, ch: 0 }, { line: to, ch: cm.getLine(to).length });
+    t.doc.replaceRange(lines.join('\n'), { line: from, ch: 0 }, { line: to, ch: t.doc.getLine(to).length });
+    t.dirty = true;
+    renderTabs();
     setStatus('已格式化第 ' + (from + 1) + '–' + (from + lines.length) + ' 行');
   }).catch(function (e) { setStatus('格式化失败：' + e, 'err'); });
 }
@@ -122,7 +129,7 @@ function formatSelection() {
 function formatDocument() {
   var t = current();
   if (!t) return;
-  var cursor = cm.getCursor();
+  var version = t.doc.changeGeneration();
   setStatus('格式化整个文件…');
   fetch('/api/format', {
     method: 'POST',
@@ -130,11 +137,9 @@ function formatDocument() {
     body: JSON.stringify({ text: cm.getValue(), indent: ' '.repeat(Number(SETTINGS.tabSize) || 4), braceStyle: SETTINGS.formatBrace })
   }).then(function (r) { return r.json(); }).then(function (d) {
     if (!d.ok) { setStatus('格式化失败：' + d.error, 'err'); return; }
-    loading = true;
-    cm.setValue(d.content);
-    loading = false;
-    cm.setCursor({ line: Math.min(cursor.line, cm.lineCount() - 1), ch: cursor.ch });
-    t.content = d.content;
+    if (!t.doc.isClean(version) || !TABS.includes(t)) return;
+    if (d.content === t.doc.getValue()) { setStatus('格式已符合设置'); return; }
+    replaceTabText(t, d.content);
     t.dirty = true;
     renderTabs();
     setStatus('已格式化整个文件', 'ok');
@@ -162,6 +167,8 @@ function editorMenu(pos) {
   items.push(menuItem('全选', function () { cm.execCommand('selectAll'); }, false, 'Ctrl+A'));
   items.push(menuSep());
   items.push(menuItem('保存', function () { doSave(false); }, false, 'Ctrl+S'));
-  items.push(menuItem('运行', doRun, false, 'Ctrl+Enter'));
+  if (!currentUnityProject() && !(current() && current().unityProject)) {
+    items.push(menuItem('运行', doRun, false, 'Ctrl+Enter'));
+  }
   return items;
 }

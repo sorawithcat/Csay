@@ -1,7 +1,7 @@
 // Csay 词法分析器。规格见 docs/EBNF与词法-v1.md 第 1 节。
 
 import {
-  KEYWORDS, FULLWIDTH_MAP, OPERATORS_2, OPERATORS_1,
+  KEYWORDS, FULLWIDTH_MAP, OPERATORS_3, OPERATORS_2, OPERATORS_1,
   type Token, type Diagnostic, type StringSegment,
 } from './token.ts'
 
@@ -79,6 +79,9 @@ export class Lexer {
     // 中文引号：直接当字符串，默认支持 {插值}
     if (ch === '“') return this.readString(line, col, true, '”')
 
+    if (ch === '"' && this.peek(1) === '"' && this.peek(2) === '"') {
+      return this.readRawString(line, col)
+    }
     if (ch === '"') return this.readString(line, col, true)
     if (ch === "'") return this.readChar(line, col)
     if (ch === '$' && this.peek(1) === '"') {
@@ -103,6 +106,13 @@ export class Lexer {
       return { kind: 'op', text: full.half, line, col }
     }
 
+    const three = ch + this.peek(1) + this.peek(2)
+    if (three.length === 3 && OPERATORS_3.has(three)) {
+      this.advance()
+      this.advance()
+      this.advance()
+      return { kind: 'op', text: three, line, col }
+    }
     const two = ch + this.peek(1)
     if (two.length === 2 && OPERATORS_2.has(two)) {
       this.advance()
@@ -199,6 +209,7 @@ export class Lexer {
 
     if (this.peek() === '.') {
       if (!DIGIT.test(this.peek(1))) {
+        if (this.peek(1) === '.') return { kind: 'int', text, line, col }
         this.advance()
         this.error(line, col, `数字「${text}」后面的小数点缺少数值`,
           '小数要写成 3.14 这样，小数点两边都要有数字')
@@ -256,6 +267,30 @@ export class Lexer {
   }
 
   // ---- 文本 ----
+
+  private readRawString(line: number, col: number): Token {
+    this.advance()
+    this.advance()
+    this.advance()
+    let text = ''
+    for (;;) {
+      if (this.pos >= this.src.length) {
+        this.error(line, col, '原始文本没有闭合', '用三个双引号结束："""')
+        break
+      }
+      if (this.peek() === '"' && this.peek(1) === '"' && this.peek(2) === '"') {
+        this.advance()
+        this.advance()
+        this.advance()
+        break
+      }
+      text += this.advance()
+    }
+    return {
+      kind: 'string', text: '', line, col,
+      segments: [{ kind: 'text', text }], interpolated: false,
+    }
+  }
 
   private readString(line: number, col: number, interpolated: boolean, close = '"'): Token {
     const openLine = line

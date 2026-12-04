@@ -11,6 +11,57 @@ function concreteType(t, generic) {
   return String(t).replace(/元素/g, generic);
 }
 
+function concreteGenericType(t, base, args) {
+  if (!t || !args || args.length === 0) return t;
+  var out = String(t).replace(/元素/g, args[0] || '元素');
+  if (base === '表') {
+    if (args[0] && out === '键') out = args[0];
+    if (args[1] && out === '值') out = args[1];
+  }
+  if (base === '条目') {
+    if (args[0]) out = out.replace(/键类型/g, args[0]);
+    if (args[1]) out = out.replace(/值类型/g, args[1]);
+  }
+  return out;
+}
+
+function splitGenericArgs(text) {
+  var out = [], depth = 0, start = 0;
+  for (var i = 0; i < text.length; i++) {
+    var ch = text.charAt(i);
+    if (ch === '<') depth++;
+    else if (ch === '>') depth--;
+    else if (ch === ',' && depth === 0) {
+      out.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  out.push(text.slice(start).trim());
+  return out;
+}
+
+function genericArgsOf(typeName) {
+  var start = String(typeName || '').indexOf('<');
+  if (start < 0) return [];
+  var depth = 0, end = -1;
+  for (var i = start; i < typeName.length; i++) {
+    var ch = typeName.charAt(i);
+    if (ch === '<') depth++;
+    else if (ch === '>' && --depth === 0) { end = i; break; }
+  }
+  if (end < 0) return [];
+  return splitGenericArgs(typeName.slice(start + 1, end)).filter(Boolean);
+}
+
+function substituteTypeParams(text, params, args) {
+  if (!text || !params || params.length === 0) return text;
+  var map = {};
+  for (var i = 0; i < params.length; i++) if (args[i]) map[params[i]] = args[i];
+  return String(text).replace(/[A-Za-z_][A-Za-z0-9_]*/g, function (word) {
+    return map[word] || word;
+  });
+}
+
 function addHint(out, seen, word, kind, params, ret, desc, type) {
   if (!word || seen[word]) return;
   seen[word] = true;
@@ -39,23 +90,39 @@ function addHint(out, seen, word, kind, params, ret, desc, type) {
   });
 }
 
-function addTypeHints(out, seen, typeName, generic) {
+function addTypeHints(out, seen, typeName) {
   var base = baseTypeName(typeName);
   var meta = TYPE_MEMBERS[base];
   if (!meta) return false;
+  var args = genericArgsOf(typeName);
   var i;
   for (i = 0; i < meta.fields.length; i++) {
     var f = meta.fields[i];
-    var ft = f.type === '元素' && generic ? generic : f.type;
+    var ft = concreteGenericType(f.type, base, args);
     addHint(out, seen, f.name, 'field', '', ft, f.desc, ft);
   }
   for (i = 0; i < meta.methods.length; i++) {
     var m = meta.methods[i];
-    var ret = m.ret;
-    if (ret === '元素') ret = generic || '元素';
+    var ret = concreteGenericType(m.ret, base, args);
     addHint(out, seen, m.name, 'method', m.params, ret, m.desc, typeName);
   }
   return true;
+}
+
+function addUnityTypeHints(out, seen, typeName) {
+  if (typeof UNITY_TYPE_MEMBERS === 'undefined') return false;
+  var list = UNITY_TYPE_MEMBERS[typeName];
+  if (!list) return false;
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i];
+    addHint(out, seen, m.name, 'method', m.params, m.ret, '', typeName);
+  }
+  return true;
+}
+
+function addUnityStructTypeHints(out, seen) {
+  if (typeof UNITY_STRUCT_NAMES === 'undefined') return;
+  for (var i = 0; i < UNITY_STRUCT_NAMES.length; i++) addHint(out, seen, UNITY_STRUCT_NAMES[i], 'type');
 }
 
 function completeCall(editor, data, item) {
@@ -266,22 +333,45 @@ function csayHint(editor) {
     if (enums[receiver]) {
       for (var ei = 0; ei < enums[receiver].length; ei++) addHint(pool, seen, enums[receiver][ei], 'field', '', receiver);
     }
+    if (typeof UNITY_ENUM_MEMBERS !== 'undefined' && UNITY_ENUM_MEMBERS[receiver]) {
+      for (var ui = 0; ui < UNITY_ENUM_MEMBERS[receiver].length; ui++) {
+        addHint(pool, seen, UNITY_ENUM_MEMBERS[receiver][ui], 'field', '', receiver);
+      }
+    }
     var info = receiverInfo(text, receiver, editor.indexFromPos(cur));
+    if (!info && !receiver && line.charAt(recvEnd - 1) === ')') {
+      var absEnd = editor.indexFromPos(cur) - (cur.ch - recvEnd);
+      var resultType = callResultTypeAt(text, absEnd);
+      if (resultType) info = receiverInfoForType(text, resultType);
+    }
     if (info) {
-      var generic = info.typeName.replace(/^[^<]*<|>$/g, '');
-      addTypeHints(pool, seen, info.typeName, generic);
+      var genericArgs = genericArgsOf(info.typeName);
+      var generic = genericArgs.length === 1 ? genericArgs[0] : '';
+      var substitute = function (text) {
+        return concreteType(substituteTypeParams(text, info.typeParams, genericArgs), generic);
+      };
+      addTypeHints(pool, seen, info.typeName);
+      if (info.unity) addUnityTypeHints(pool, seen, info.base);
+      if (info.unityEnum && typeof UNITY_ENUM_MEMBERS !== 'undefined') {
+        for (var ue = 0; ue < UNITY_ENUM_MEMBERS[info.base].length; ue++) {
+          addHint(pool, seen, UNITY_ENUM_MEMBERS[info.base][ue], 'field', '', info.base);
+        }
+      }
       if (info.members) {
         for (var t = 0; t < info.members.length; t++) {
           var member = info.members[t];
           var memberStatic = !!(info.members._static && info.members._static[member]);
+          var memberPrivate = !!(info.members._private && info.members._private[member]);
+          var typeBase = info.typeName.replace(/<.*$/, '');
+          if (memberPrivate && typeBase !== ownerName) continue;
           if (info.staticOnly && !memberStatic) continue;
           if (!info.staticOnly && memberStatic) continue;
           var method = info.members._methods && info.members._methods[member];
           if (method) {
-            addHint(pool, seen, member, 'method', concreteType(method.params, generic), concreteType(method.ret, generic));
+            addHint(pool, seen, member, 'method', substitute(method.params), substitute(method.ret));
           } else {
             var fieldType = info.members._fields && info.members._fields[member];
-            addHint(pool, seen, member, 'field', '', concreteType(fieldType, generic), '', concreteType(fieldType, generic));
+            addHint(pool, seen, member, 'field', '', substitute(fieldType), '', substitute(fieldType));
           }
         }
       }
@@ -289,7 +379,14 @@ function csayHint(editor) {
   } else if (afterNew) {
     // 新 后面只可能是类型。
     for (var bt = 0; bt < HINT_TYPE_NAMES.length; bt++) addHint(pool, seen, HINT_TYPE_NAMES[bt], 'type');
+    if (typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+      for (var ut in UNITY_TYPE_MEMBERS) {
+        if (UNITY_TYPE_MEMBERS.hasOwnProperty(ut)) addHint(pool, seen, ut, 'type');
+      }
+    }
+    addUnityStructTypeHints(pool, seen);
     for (var tn = 0; tn < typeNames.length; tn++) {
+      if (WORKSPACE_PRIVATE_NAMES[typeNames[tn]]) continue;
       addHint(pool, seen, typeNames[tn], 'type', '', '', types[typeNames[tn]]._doc);
     }
   } else {
@@ -302,13 +399,35 @@ function csayHint(editor) {
     }
     var funcs = scanFunctions(text);
     for (var fn in funcs) {
-      if (funcs.hasOwnProperty(fn)) addHint(pool, seen, fn, 'function', funcs[fn].params, funcs[fn].ret, funcs[fn].doc);
+      if (funcs.hasOwnProperty(fn) && !WORKSPACE_PRIVATE_NAMES[fn]) addHint(pool, seen, fn, 'function', funcs[fn].params, funcs[fn].ret, funcs[fn].doc);
+    }
+    if (typeof UNITY_FUNCTIONS !== 'undefined') {
+      for (var uf = 0; uf < UNITY_FUNCTIONS.length; uf++) {
+        var unityFunc = UNITY_FUNCTIONS[uf];
+        addHint(pool, seen, unityFunc.name, 'function', unityFunc.params, unityFunc.ret);
+      }
     }
     for (var un = 0; un < typeNames.length; un++) {
+      if (WORKSPACE_PRIVATE_NAMES[typeNames[un]]) continue;
       addHint(pool, seen, typeNames[un], 'type', '', '', types[typeNames[un]]._doc);
     }
+    if (typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+      for (var utn in UNITY_TYPE_MEMBERS) {
+        if (UNITY_TYPE_MEMBERS.hasOwnProperty(utn)) addHint(pool, seen, utn, 'type');
+      }
+    }
+    if (typeof UNITY_ENUM_MEMBERS !== 'undefined') {
+      for (var uen in UNITY_ENUM_MEMBERS) {
+        if (UNITY_ENUM_MEMBERS.hasOwnProperty(uen)) addHint(pool, seen, uen, 'type');
+      }
+    }
+    addUnityStructTypeHints(pool, seen);
     for (var en = 0; en < enumNames.length; en++) {
+      if (WORKSPACE_PRIVATE_NAMES[enumNames[en]]) continue;
       addHint(pool, seen, enumNames[en], 'type');
+    }
+    for (var wg = 0; wg < WORKSPACE_GLOBALS.length; wg++) {
+      addHint(pool, seen, WORKSPACE_GLOBALS[wg], 'variable');
     }
     for (var k = 0; k < HINT_WORDS.length; k++) {
       if (HINT_TYPE_NAMES.indexOf(HINT_WORDS[k]) >= 0) addHint(pool, seen, HINT_WORDS[k], 'type');

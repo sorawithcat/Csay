@@ -9,7 +9,7 @@
 // 遇到真正做不了的东西抛 Unsupported，绝不生成半截错误的 C。
 
 import { Buffer } from 'node:buffer'
-import type { CompilationUnit, Stmt, Expr, TypeRef, Param, Accessor, Decl } from './ast.ts'
+import type { CompilationUnit, Stmt, Expr, TypeRef, Param, Accessor, Decl, CaseClause } from './ast.ts'
 import { arrangeArguments } from './arguments.ts'
 import { RUNTIME_C } from './runtime.ts'
 import { expandGenerics } from './generics.ts'
@@ -28,8 +28,8 @@ const PRIM: Record<string, CType> = {
   '短整数': '短整数', '无符号短整数': '无符号短整数',
   '整数': '整数', '无符号整数': '无符号整数',
   '长整数': '长整数', '无符号长整数': '无符号长整数',
-  '浮点数': '浮点数', '长小数': '长小数',
-  '文本': '文本', '字符': '字符', '真假': '真假', '无': '无',
+  '浮点数': '浮点数', '长小数': '长小数', '十进制': '十进制',
+  '文本': '文本', '字符': '字符', '真假': '真假', '无': '无', '任意': '任意',
 }
 
 const INT_CASTS: Record<string, string> = {
@@ -142,6 +142,7 @@ export class CodeGen {
   private lambdaProtos: string[] = []
   private lambdaBodies: string[] = []
   private lambdaCounter = 0
+  private mapEntryTypes = new Map<CType, { cn: string; key: CType; value: CType }>()
   private lambdaBlockRet: CType | null = null
   private file: string
   private debug: boolean
@@ -159,17 +160,51 @@ export class CodeGen {
   private usingStack: { close: string; closed: string; loopDepth: number }[] = []
   private usingDepth = 0
   private loopDepth = 0
+  /** 文本 选择 用 if 链生成，跳出 需要跳到链尾而不是跳出外层循环。 */
+  private switchBreakStack: { label: string; loopDepth: number }[] = []
   /** 当前正在生成的方法所属的类，方法表供裸调用同类方法使用 */
   private classMethods: Map<string, { name: string; ret: CType; params: CType[]; defaults: (Expr | null)[]; modes: ('ref' | 'out' | null)[]; minArgs: number; cn: string; paramNames: string[] }[]> | null = null
   /** 顶层变量提升成 C 全局变量，函数里可以读写 */
   private globalNames = new Set<string>()
+  private debuggerMode = false
+  private readsInput = false
+  private debuggerName: string | null = null
 
-  constructor(file: string, debug = false) {
+  constructor(file: string, debug = false, debuggerMode = false) {
     this.file = file
     this.debug = debug
+    this.debuggerMode = debuggerMode
   }
 
   // ---------------- 基础设施 ----------------
+
+  private debuggerAt(line: number): void {
+    const seen = new Set<string>()
+    for (const scope of this.scopes) {
+      for (const [cn, t] of scope) {
+        if (seen.has(cn)) continue
+        seen.add(cn)
+        const ref = this.refNames.get(cn) ?? this.cname(cn)
+        const value = this.debugValue(ref, t)
+        if (value !== null) this.push(`csay_dbg_var_str(${JSON.stringify(cn)}, ${value});`)
+      }
+    }
+    const file = this.file.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    this.push(`#line ${line} "${file}"`)
+    this.push('csay_dbg_line(__FILE__, __LINE__, __func__);')
+  }
+
+  private debugValue(cn: string, t: CType): string | null {
+    if (t === '文本') return cn
+    if (t === '浮点数') return `csay_str_of_float32(${cn})`
+    if (t === '长小数') return `csay_str_of_float(${cn})`
+    if (t === '真假') return `csay_str_of_bool(${cn})`
+    if (t === '字符') return `csay_str_of_int(${cn})`
+    if (t === '任意') return `csay_any_to_str(${cn})`
+    if (t === '十进制') return `csay_dec_to_text(${cn})`
+    if (isIntegerType(t) || t.startsWith('枚举:')) return `csay_str_of_int(${cn})`
+    return null
+  }
 
   private push(line: string): void {
     this.out.push('    '.repeat(this.indent) + line)
@@ -209,19 +244,22 @@ export class CodeGen {
 
   private resolveType(t: TypeRef): CType {
     if (t.kind === 'array') return `${this.resolveType(t.elem)}[]`
+    if (t.kind === 'named' && t.name.endsWith('?')) {
+      return `可空:${this.resolveType({ ...t, name: t.name.slice(0, -1) })}`
+    }
     const alias = this.typeAliases.get(t.name)
     if (alias !== undefined && t.typeArgs.length === 0) return alias
     if (t.name === '列表' || t.name === '集合' || t.name === '队列' || t.name === '栈') {
       if (t.typeArgs.length !== 1) throw new Unsupported(`${t.name} 需要 1 个类型参数`)
       return `列表:${this.resolveType(t.typeArgs[0])}`
     }
-    if (t.name === '表') {
+    if (t.name === '表' || t.name === '字典') {
       if (t.typeArgs.length !== 2) throw new Unsupported('表 需要 2 个类型参数')
       const k = this.resolveType(t.typeArgs[0])
       const v = this.resolveType(t.typeArgs[1])
       if (k !== '文本' && k !== '真假' && !isIntegerType(k)) throw new Unsupported('表的键只支持 文本、整数或真假类型')
-      const nested = v.startsWith('列表:') || v.startsWith('表:') || v.endsWith('[]')
-      if (!nested && !['整数', '浮点数', '长小数', '文本', '字符', '真假'].includes(v)) throw new Unsupported('表的值只支持基本类型、列表、表或数组')
+      const composite = this.isClass(v) || v.startsWith('列表:') || v.startsWith('表:') || v.endsWith('[]')
+      if (!composite && !isIntegerType(v) && !['浮点数', '长小数', '十进制', '文本', '真假'].includes(v)) throw new Unsupported('表的值只支持基本类型、类对象、列表、表或数组')
       return `表:${k}:${v}`
     }
     if (t.typeArgs.length > 0) throw new Unsupported('自定义泛型')
@@ -249,18 +287,17 @@ export class CodeGen {
         return 'CsayInt'
       case '浮点数': return 'CsayFloat32'
       case '长小数': return 'CsayFloat'
+      case '十进制': return 'CsayDec'
       case '文本': return 'CsayStr'
       case '真假': return 'CsayBool'
+      case '任意': return 'CsayAny'
       case '无': return 'void'
       case '条目': return 'CsayEntry'
       case '异常': return 'CsayError'
       default: break
     }
     if (t.startsWith('异常:')) return 'CsayError'
-    if (t.startsWith('条目:')) {
-      const [, k, v] = t.split(':')
-      return `CsayEntry_${k}_${v}`
-    }
+    if (t.startsWith('条目:')) return this.mapEntryType(t).cn
     if (t.startsWith('表:')) return 'CsayMap*'
     if (t.endsWith('[]')) return this.cType(t.slice(0, -2)) + '*'
     if (t.startsWith('列表:')) return 'CsayList*'
@@ -269,6 +306,7 @@ export class CodeGen {
     if (t.startsWith('接口:')) return 'Csay_' + t.slice(3) + '_Ref'
     if (t.startsWith('类:')) return 'Csay_' + t.slice(2) + '*'
     if (t.startsWith('结构:')) return 'Csay_' + t.slice(3)
+    if (t.startsWith('可空:')) return 'CsayAny'
     throw new Unsupported(`类型 ${t}`)
   }
 
@@ -344,17 +382,46 @@ export class CodeGen {
       if (v.t === '文本') return `csay_error(${v.c}, ${errorKindOf(target)})`
       return v.c
     }
+    if (target.startsWith('可空:')) {
+      const base = target.slice(3)
+      if (v.t === target) return v.c
+      if (v.t === '空' || v.c === 'NULL') return 'csay_any_null()'
+      if (v.t === base) return this.boxAny(v)
+      throw new Unsupported(`把「${v.t}」放进「${target}」`)
+    }
+    if (target === '任意') {
+      if (v.t === '任意') return v.c
+      return this.boxAny(v)
+    }
     if (target === '文本' && v.t !== '文本') return this.toStr(v)
+    if (target === '十进制') {
+      if (v.t === '十进制') return v.c
+      if (v.t === '文本') return `csay_dec_from_text(${v.c})`
+      if (v.t === '任意') return `csay_dec_from_text(csay_any_to_str(${v.c}))`
+      if (v.t === '浮点数' || v.t === '长小数') {
+        if (!/^-?\d+(\.\d+)?$/.test(v.c)) return `csay_dec_from_double((double)(${v.c}))`
+        const text = v.c.replace(/\.0$/, '')
+        return `csay_dec_from_text(csay_lit("${text}"))`
+      }
+      return `csay_dec_from_long((CsayInt)(${v.c}))`
+    }
     if (isIntegerType(target)) {
-      const base = v.t === '文本' ? `csay_str_to_int(${v.c})`
+      const base = v.t === '任意' ? `csay_str_to_int(csay_any_to_str(${v.c}))`
+        : v.t === '文本' ? `csay_str_to_int(${v.c})`
+        : v.t === '十进制' ? `csay_dec_to_long(${v.c})`
         : (v.t === '浮点数' || v.t === '长小数') ? `((CsayInt)(${v.c}))`
         : v.c
       return `((CsayInt)((${INT_CASTS[target]})(${base})))`
     }
+    if (target === '浮点数' && v.t === '任意') return `csay_str_to_float32(csay_any_to_str(${v.c}))`
+    if (target === '长小数' && v.t === '任意') return `csay_str_to_float(csay_any_to_str(${v.c}))`
     if (target === '浮点数' && v.t === '文本') return `csay_str_to_float32(${v.c})`
     if (target === '长小数' && v.t === '文本') return `csay_str_to_float(${v.c})`
-    if (target === '浮点数' && v.t !== '浮点数') return `((CsayFloat32)(${v.c}))`
-    if (target === '长小数' && v.t !== '长小数') return `((CsayFloat)(${v.c}))`
+    if (target === '浮点数' && v.t !== '浮点数') return `((CsayFloat32)(${v.t === '十进制' ? `csay_dec_to_double(${v.c})` : v.c}))`
+    if (target === '长小数' && v.t !== '长小数') return `((CsayFloat)(${v.t === '十进制' ? `csay_dec_to_double(${v.c})` : v.c}))`
+    if (target.startsWith('类:') && v.t === '任意') {
+      return `(${this.cType(target)})csay_any_to_ptr(${v.c})`
+    }
     if (!target.startsWith('接口:')) return v.c
     const iface = target.slice(3)
     if (v.c === 'NULL') return `(${this.refType(target)}){ 0 }`
@@ -373,12 +440,14 @@ export class CodeGen {
     if (isIntegerType(t)) return '0'
     if (t === '浮点数') return '0.0f'
     if (t === '长小数') return '0.0'
+    if (t === '十进制') return 'csay_dec_zero()'
     if (t === '文本') return 'csay_str("", 0)'
     if (t === '真假') return 'false'
     if (t === '无') return ''
     if (isErrorType(t)) return 'csay_error_null()'
     if (t.startsWith('委托:')) return `(${this.cType(t)}){ 0 }`
     if (t.startsWith('接口:')) return `(${this.cType(t)}){ 0 }`
+    if (t.startsWith('可空:')) return 'csay_any_null()'
     return 'NULL'
   }
 
@@ -565,6 +634,17 @@ export class CodeGen {
   private findMethodWithOwner(owner: string, name: string): { owner: string; method: MethodInfo } | null {
     return this.findMethodsWithOwner(owner, name)[0] ?? null
   }
+  private findMethodBySignature(owner: string, name: string, params: CType[]): { owner: string; method: MethodInfo } | null {
+    return this.findMethodsWithOwner(owner, name).find((x) =>
+      x.method.params.length === params.length && x.method.params.every((p, i) => p === params[i])) ?? null
+  }
+  private dispatchName(name: string, params: CType[]): string {
+    if (params.length === 0) return name
+    const encode = (p: string): string => [...p]
+      .map((ch) => /[A-Za-z0-9_]/.test(ch) ? ch : `_u${ch.codePointAt(0)!.toString(16)}`)
+      .join('')
+    return `${name}__${params.map(encode).join('__')}`
+  }
   private findMethod(owner: string, name: string): MethodInfo | null {
     return this.findMethodsWithOwner(owner, name)[0]?.method ?? null
   }
@@ -715,13 +795,8 @@ export class CodeGen {
       if ((info.kind !== 'class' && info.kind !== 'struct') || info.base === null) continue
       for (const m of info.methods) {
         if (!m.raw.modifiers.includes('覆盖')) continue
-        let base = this.types.get(info.base)
-        let found: MethodInfo | undefined
-        while (base !== undefined && found === undefined) {
-          found = base.methods.find((x) => x.name === m.name)
-          if (found === undefined && base.base !== null) base = this.types.get(base.base)
-          else break
-        }
+        const hit = info.base === null ? null : this.findMethodBySignature(info.base, m.name, m.params)
+        const found = hit?.method
         const mods = found === undefined ? [] : found.raw.modifiers
         if (found === undefined || (!mods.includes('虚拟') && !mods.includes('覆盖') && !mods.includes('抽象'))) {
           throw new Unsupported(`方法「${m.name}」标了 覆盖，但父类没有可覆盖的 虚拟 方法`)
@@ -744,7 +819,7 @@ export class CodeGen {
         if (bi === undefined) break
         for (const bm of bi.methods) {
           if (!bm.raw.modifiers.includes('抽象')) continue
-          const found = this.findMethodWithOwner(info.name, bm.name)
+          const found = this.findMethodBySignature(info.name, bm.name, bm.params)
           if (found === null || found.method.raw.modifiers.includes('抽象')) {
             throw new Unsupported(`类「${info.name}」没有实现抽象方法「${bm.name}」`)
           }
@@ -804,12 +879,11 @@ export class CodeGen {
     while (cur !== null) {
       const info = this.types.get(cur)
       if (info === undefined) return null
-      const md = info.methods.find((x) => x.name === m.name && x.params.length === m.params.length)
-      if (md !== undefined) {
-        const sameModes = md.modes.every((x, i) => x === m.modes[i])
-        if (!sameModes || md.params.some((x, i) => x !== m.params[i])) return null
-        return { owner: cur, method: md }
-      }
+      const md = info.methods.find((x) =>
+        x.name === m.name && x.params.length === m.params.length &&
+        x.params.every((p, i) => p === m.params[i]) &&
+        x.modes.every((mode, i) => mode === m.modes[i]))
+      if (md !== undefined) return { owner: cur, method: md }
       cur = info.base
     }
     return null
@@ -886,6 +960,11 @@ export class CodeGen {
       case 'unary': {
         const v = this.expr(e.operand)
         if (e.op === '!') return { c: `(!${v.c})`, t: '真假' }
+        if (v.t === '十进制') {
+          if (e.op === '-') return { c: `csay_dec_neg(${v.c})`, t: '十进制' }
+          if (e.op === '++') return { c: `csay_dec_add(${v.c}, csay_dec_from_long(1))`, t: '十进制' }
+          if (e.op === '--') return { c: `csay_dec_sub(${v.c}, csay_dec_from_long(1))`, t: '十进制' }
+        }
         if (e.op === '-') return { c: `(-${v.c})`, t: v.t }
         if (e.op === '++' || e.op === '--') return { c: `(${e.op}${v.c})`, t: v.t }
         throw new Unsupported(`前缀运算符 ${e.op}`)
@@ -906,6 +985,12 @@ export class CodeGen {
           }
         }
         const v = this.expr(e.operand)
+        if (v.t === '十进制') {
+          const tmp = this.fresh('dec')
+          const one = 'csay_dec_from_long(1)'
+          const upd = e.op === '++' ? `csay_dec_add(${v.c}, ${one})` : `csay_dec_sub(${v.c}, ${one})`
+          return { c: `({ CsayDec ${tmp} = ${v.c}; ${v.c} = ${upd}; ${tmp}; })`, t: '十进制' }
+        }
         return { c: `(${v.c}${e.op})`, t: v.t }
       }
       case 'binary': return this.binary(e.op, e.left, e.right)
@@ -920,6 +1005,7 @@ export class CodeGen {
       case 'member': return this.member(e)
       case 'index': return this.index(e)
       case 'new': return this.newObject(e)
+      case 'copy': return this.copyObject(e)
       case 'array': {
         if (e.elems.length === 0) throw new Unsupported('空数组字面量')
         const first = this.expr(e.elems[0])
@@ -1068,6 +1154,40 @@ export class CodeGen {
     return acc ?? 'csay_str("", 0)'
   }
 
+  private nullableUnbox(v: Value, base: string): string {
+    if (base === '真假') return `${v.c}.u.b`
+    if (base === '浮点数') return `${v.c}.u.f32`
+    if (base === '长小数') return `${v.c}.u.f`
+    if (base === '文本') return `${v.c}.u.s`
+    if (base === '十进制') return `csay_dec_from_text(${v.c}.u.s)`
+    if (isIntegerType(base) || base.startsWith('枚举:')) {
+      return `((${this.cType(base)})(${v.c}.u.i))`
+    }
+    throw new Unsupported(`可空值不支持类型「${base}」`)
+  }
+
+  private nullableEquals(base: CType, left: string, right: string): string {
+    if (base === '文本') return `csay_str_eq(${left}, ${right})`
+    if (base === '十进制') return `csay_dec_cmp(${left}, ${right}) == 0`
+    return `${left} == ${right}`
+  }
+
+  private boxAny(v: Value): string {
+    if (v.c === 'NULL' || v.t === '空' || v.t === '未知') return 'csay_any_null()'
+    if (v.t === '文本') return `csay_any_text(${v.c})`
+    if (v.t === '字符') return `csay_any_char(${v.c})`
+    if (v.t === '真假') return `csay_any_bool(${v.c})`
+    if (v.t === '浮点数') return `csay_any_float32(${v.c})`
+    if (v.t === '长小数') return `csay_any_float(${v.c})`
+    if (v.t === '十进制') return `csay_any_decimal(${v.c})`
+    if (isIntegerType(v.t)) return `csay_any_int(${v.c})`
+    if (v.t.startsWith('枚举:')) return `csay_any_int((CsayInt)(${v.c}))`
+    if (v.t.startsWith('类:') || v.t.startsWith('列表:') || v.t.startsWith('表:') || v.t.endsWith('[]')) {
+      return `csay_any_ptr((void*)(${v.c}))`
+    }
+    throw new Unsupported(`把「${v.t}」放进任意`)
+  }
+
   private toStr(v: Value): string {
     if (isErrorType(v.t)) return `${v.c}.msg`
     switch (v.t) {
@@ -1075,7 +1195,9 @@ export class CodeGen {
       case '字符': return `csay_char_of_code(${v.c})`
       case '浮点数': return `csay_str_of_float32(${v.c})`
       case '长小数': return `csay_str_of_float(${v.c})`
+      case '十进制': return `csay_dec_to_text(${v.c})`
       case '真假': return `csay_str_of_bool(${v.c})`
+      case '任意': return `csay_any_to_str(${v.c})`
       default:
         if (isIntegerType(v.t)) return `csay_str_of_int(${v.c})`
         if (v.t.startsWith('枚举:')) return `csay_str_of_int((CsayInt)(${v.c}))`
@@ -1089,9 +1211,39 @@ export class CodeGen {
   }
 
   private binary(op: string, le: Expr, re: Expr): Value {
+    if (op === '是') {
+      if (re.kind !== 'name') throw new Unsupported('「是」右边必须是类型名')
+      const tags: Record<string, number> = { '整数': 1, '长小数': 2, '浮点数': 3, '真假': 4, '文本': 5, '字符': 6, '空': 0 }
+      const tag = tags[re.name]
+      if (tag === undefined) throw new Unsupported(`「是」不支持类型「${re.name}」`)
+      const l = this.expr(le)
+      if (l.t !== '任意') throw new Unsupported('「是」左边必须是 任意')
+      return { c: `(${l.c}.tag == ${tag})`, t: '真假' }
+    }
     const l = this.expr(le)
     const r = this.expr(re)
+    if (op === '..') {
+      const a = this.fresh('range_start')
+      const b = this.fresh('range_end')
+      const list = this.fresh('range')
+      return {
+        c: `({ CsayInt ${a} = ${l.c}; CsayInt ${b} = ${r.c}; CsayList* ${list} = csay_list_new((int64_t)sizeof(CsayInt)); for (CsayInt ${list}_i = ${a}; ${list}_i < ${b}; ${list}_i++) csay_list_push_int(${list}, ${list}_i); ${list}; })`,
+        t: '列表:整数',
+      }
+    }
     if (op === '??') {
+      const nb = l.t.startsWith('可空:') ? l.t.slice(3) : null
+      if (nb !== null) {
+        const r = this.expr(re)
+        const tmp = this.fresh('opt')
+        if (r.t === nb) {
+          return { c: `({ CsayAny ${tmp} = ${l.c}; ${tmp}.tag ? ${this.nullableUnbox({ c: tmp, t: l.t }, nb)} : ${r.c}; })`, t: nb }
+        }
+        if (r.t === l.t || r.t === '空') {
+          return { c: `({ CsayAny ${tmp} = ${l.c}; ${tmp}.tag ? ${tmp} : ${this.coerce(r, l.t)}; })`, t: l.t }
+        }
+        throw new Unsupported(`?? 右边不能是「${r.t}」`)
+      }
       if (isErrorType(l.t)) {
         return { c: `csay_error_coalesce(${l.c}, ${this.coerce(r, l.t)})`, t: l.t }
       }
@@ -1125,6 +1277,28 @@ export class CodeGen {
         const eq = `csay_error_equal(${this.coerce(l, target)}, ${this.coerce(r, target)})`
         return { c: op === '==' ? eq : `(!${eq})`, t: '真假' }
       }
+      if (l.t.startsWith('可空:') || r.t.startsWith('可空:')) {
+        const opt = l.t.startsWith('可空:') ? l : r
+        const other = opt === l ? r : l
+        const base = opt.t.slice(3)
+        const isNull = other.t === '空' || other.c === 'NULL' || other.c === 'csay_any_null()'
+        let eq: string
+        if (isNull) {
+          eq = `(${opt.c}.tag == 0)`
+        } else if (other.t === base) {
+          const a = this.fresh('opt')
+          const same = this.nullableEquals(base, this.nullableUnbox({ c: a, t: opt.t }, base), other.c)
+          eq = `({ CsayAny ${a} = ${opt.c}; ${a}.tag != 0 && (${same}); })`
+        } else if (other.t === opt.t) {
+          const a = this.fresh('opt')
+          const b = this.fresh('opt')
+          const same = this.nullableEquals(base, this.nullableUnbox({ c: a, t: opt.t }, base), this.nullableUnbox({ c: b, t: opt.t }, base))
+          eq = `({ CsayAny ${a} = ${l.c}; CsayAny ${b} = ${r.c}; ${a}.tag == ${b}.tag && (${a}.tag == 0 || (${same})); })`
+        } else {
+          throw new Unsupported(`可空值不能与「${other.t}」比较`)
+        }
+        return { c: op === '==' ? eq : `(!${eq})`, t: '真假' }
+      }
       if (l.t.startsWith('接口:') && r.t.startsWith('接口:')) {
         const a = this.fresh('itf')
         const b = this.fresh('itf')
@@ -1155,10 +1329,17 @@ export class CodeGen {
         const eq = `csay_str_eq(${l.c}, ${r.c})`
         return { c: op === '==' ? eq : `(!${eq})`, t: '真假' }
       }
+      if (l.t === '十进制' || r.t === '十进制') {
+        const cmp = `(csay_dec_cmp(${this.coerce(l, '十进制')}, ${this.coerce(r, '十进制')}) == 0)`
+        return { c: op === '==' ? cmp : `(!${cmp})`, t: '真假' }
+      }
       return { c: `(${l.c} ${op} ${r.c})`, t: '真假' }
     }
     if (op === '<' || op === '<=' || op === '>' || op === '>=') {
       if (l.t === '文本') throw new Unsupported('文本比较大小')
+      if (l.t === '十进制' || r.t === '十进制') {
+        return { c: `(csay_dec_cmp(${this.coerce(l, '十进制')}, ${this.coerce(r, '十进制')}) ${op} 0)`, t: '真假' }
+      }
       return { c: `(${l.c} ${op} ${r.c})`, t: '真假' }
     }
     if (op === '&&' || op === '||') return { c: `(${l.c} ${op} ${r.c})`, t: '真假' }
@@ -1167,6 +1348,13 @@ export class CodeGen {
       if (l.t === '文本' || r.t === '文本') throw new Unsupported('文本与数字相加')
     }
     if (op === '+' || op === '-' || op === '*' || op === '/' || op === '%') {
+      if (l.t === '十进制' || r.t === '十进制') {
+        const a = this.coerce(l, '十进制')
+        const b = this.coerce(r, '十进制')
+        const fn = op === '+' ? 'csay_dec_add' : op === '-' ? 'csay_dec_sub'
+          : op === '*' ? 'csay_dec_mul' : op === '/' ? 'csay_dec_div' : 'csay_dec_mod'
+        return { c: `${fn}(${a}, ${b})`, t: '十进制' }
+      }
       const t: CType = l.t === '长小数' || r.t === '长小数'
         ? '长小数'
         : l.t === '浮点数' || r.t === '浮点数'
@@ -1269,6 +1457,99 @@ export class CodeGen {
     return { k: rest.slice(0, i), v: rest.slice(i + 1) }
   }
 
+  private mapEntryType(t: CType): { cn: string; key: CType; value: CType } {
+    let entry = this.mapEntryTypes.get(t)
+    if (entry === undefined) {
+      const { k, v } = this.mapParts('表:' + t.slice('条目:'.length))
+      entry = { cn: `CsayMapEntry_${this.mapEntryTypes.size}`, key: k, value: v }
+      this.mapEntryTypes.set(t, entry)
+    }
+    return entry
+  }
+
+  /** 列表字段/变量用数组字面量赋值时，构造真正的 CsayList。 */
+  private listAssign(target: string, t: CType, elems: Expr[]): string {
+    const elem = t.slice(3)
+    const elemC = this.cType(elem)
+    const list = this.fresh('list')
+    let code = `({ CsayList* ${list} = csay_list_new((int64_t)sizeof(${elemC})); `
+    for (const x of elems) {
+      const item = this.fresh('item')
+      code += `{ ${elemC} ${item} = ${this.coerce(this.expr(x), elem)}; csay_list_add(${list}, &${item}); } `
+    }
+    code += `(${target} = ${list}); })`
+    return code
+  }
+
+  /** 生成容器深复制描述；叶子只支持基本类型和文本，支持任意层嵌套。 */
+  private keepDescExpr(t: CType): string | null {
+    const basic = (x: CType): boolean =>
+      x === '浮点数' || x === '长小数' || x === '十进制' || x === '真假' || isIntegerType(x)
+    if (basic(t)) {
+      return `&(CsayKeepDesc){0, (int64_t)sizeof(${this.cType(t)}), NULL, NULL}`
+    }
+    if (t === '文本') {
+      return '&(CsayKeepDesc){1, (int64_t)sizeof(CsayStr), NULL, NULL}'
+    }
+    if (t.startsWith('列表:')) {
+      const elem = this.keepDescExpr(t.slice(3))
+      if (elem === null) return null
+      return `&(CsayKeepDesc){2, (int64_t)sizeof(CsayList*), ${elem}, NULL}`
+    }
+    if (t.startsWith('表:')) {
+      const { k, v } = this.mapParts(t)
+      const key = this.keepDescExpr(k)
+      const val = this.keepDescExpr(v)
+      if (key === null || val === null) return null
+      return `&(CsayKeepDesc){3, (int64_t)sizeof(CsayMap*), ${val}, ${key}}`
+    }
+    return null
+  }
+
+  /** 类对象移出区域时使用的深复制辅助函数；字段含类/结构/数组时暂不支持。 */
+  private keepClassHelper(name: string): string | null {
+    const info = this.types.get(name)
+    if (info === undefined || info.kind !== 'class' || info.base !== null) return null
+    const basic = (t: CType): boolean =>
+      t === '文本' || t === '浮点数' || t === '长小数' || t === '十进制' || t === '真假' || isIntegerType(t)
+    const lines: string[] = []
+    for (const f of info.fields) {
+      if (f.isStatic) continue
+      const t = f.type
+      if (basic(t)) {
+        if (t === '文本') {
+          lines.push(`out->${f.cn} = v->${f.cn}.p == NULL ? v->${f.cn} : csay_keep_str(v->${f.cn});`)
+        }
+        continue
+      }
+      if (t.startsWith('列表:')) {
+        const desc = this.keepDescExpr(t)
+        if (desc === null) return null
+        lines.push(`out->${f.cn} = v->${f.cn} == NULL ? NULL : csay_keep_list_as(v->${f.cn}, ${desc});`)
+        continue
+      }
+      if (t.startsWith('表:')) {
+        const desc = this.keepDescExpr(t)
+        if (desc === null) return null
+        lines.push(`out->${f.cn} = v->${f.cn} == NULL ? NULL : csay_keep_map_as(v->${f.cn}, ${desc});`)
+        continue
+      }
+      return null
+    }
+    return [
+      `static ${info.cn}* csay_keep_obj_${info.cn}(${info.cn}* v) {`,
+      '    if (v == NULL) return NULL;',
+      '    CsayRegion* r = csay_region_top;',
+      '    csay_region_top = r == NULL ? NULL : r->prev;',
+      `    ${info.cn}* out = (${info.cn}*)csay_alloc(sizeof(${info.cn}));`,
+      '    *out = *v;',
+      ...lines.map((x) => `    ${x}`),
+      '    csay_region_top = r;',
+      '    return out;',
+      '}',
+    ].join('\n')
+  }
+
   /**
    * 表的读写都要传地址。文本是结构体，没法用复合字面量取地址，
    * 所以统一用 GNU 语句表达式：先在块内落成局部变量，再取地址调用。
@@ -1340,6 +1621,9 @@ export class CodeGen {
           if (field.isReadonly && !this.inCtor) throw new Unsupported(`只读字段「${field.name}」只能在构造器里赋值`)
           const path = field.path.join('.')
           const acc = this.isClass(tgt.t) ? `${this.objPtr(tgt)}->${path}` : e.target.target.kind === 'this' ? `self->${path}` : `${tgt.c}.${path}`
+          if (e.op === '=' && field.type.startsWith('列表:') && e.value.kind === 'array') {
+            return { c: this.listAssign(acc, field.type, e.value.elems), t: field.type }
+          }
           const v = this.coerce(this.expr(e.value), field.type)
           if (e.op !== '=' && field.type.startsWith('委托:')) throw new Unsupported('委托字段只能用 = 赋值')
           return { c: `(${acc} ${e.op} ${v})`, t: field.type }
@@ -1363,7 +1647,7 @@ export class CodeGen {
         const val = this.expr(e.value)
         if (e.op === '=') {
           return {
-            c: this.kvBlock(k, key.c, v, val.c,
+            c: this.kvBlock(k, this.coerce(key, k), v, this.coerce(val, v),
               (kk, vv) => `(csay_map_set(${tgt.c}, &${kk}, &${vv}), ${vv})`),
             t: v,
           }
@@ -1387,7 +1671,17 @@ export class CodeGen {
       }
     }
     const target = this.expr(e.target)
+    if (e.op === '=' && target.t.startsWith('列表:') && e.value.kind === 'array') {
+      return { c: this.listAssign(target.c, target.t, e.value.elems), t: target.t }
+    }
     const value = this.expr(e.value)
+    if (e.op === '??=') {
+      if (!target.t.startsWith('类:') && !target.t.startsWith('列表:') && !target.t.startsWith('表:')) {
+        throw new Unsupported('??= 只支持类、列表或表引用')
+      }
+      const v = this.coerce(value, target.t)
+      return { c: `(${target.c} = ${target.c} != NULL ? ${target.c} : ${v})`, t: target.t }
+    }
     if (e.op === '=' && this.isArray(target.t)) {
       const field = this.isArrayField(e.target)
       if (e.value.kind === 'null') {
@@ -1415,6 +1709,21 @@ export class CodeGen {
       return { c: `(${target.c} = ${this.coerce(value, target.t)})`, t: target.t }
     }
     if (target.t.startsWith('委托:')) throw new Unsupported('委托只能用 = 赋值')
+    if (target.t.startsWith('可空:')) {
+      if (e.op !== '=') throw new Unsupported('可空值只支持 = 赋值')
+      return { c: `(${target.c} = ${this.coerce(value, target.t)})`, t: target.t }
+    }
+    if (target.t === '十进制' && e.op !== '=') {
+      const fn: Record<string, string> = { '+=': 'csay_dec_add', '-=': 'csay_dec_sub', '*=': 'csay_dec_mul', '/=': 'csay_dec_div', '%=': 'csay_dec_mod' }
+      const callee = fn[e.op]
+      if (callee === undefined) throw new Unsupported(`十进制不支持 ${e.op}`)
+      const v = this.coerce(value, '十进制')
+      return { c: `(${target.c} = ${callee}(${target.c}, ${v}))`, t: '十进制' }
+    }
+    if (target.t === '任意') {
+      if (e.op !== '=') throw new Unsupported('任意 只支持 = 赋值')
+      return { c: `(${target.c} = ${this.coerce(value, '任意')})`, t: '任意' }
+    }
     return { c: `(${target.c} ${e.op} ${value.c})`, t: target.t }
   }
 
@@ -1634,9 +1943,9 @@ export class CodeGen {
     }
 
     if (tgt.t.startsWith('条目:')) {
-      const [, k, v] = tgt.t.split(':')
-      if (name === '键') return { c: `${tgt.c}.key`, t: k }
-      if (name === '值') return { c: `${tgt.c}.val`, t: v }
+      const { key, value } = this.mapEntryType(tgt.t)
+      if (name === '键') return { c: `${tgt.c}.key`, t: key }
+      if (name === '值') return { c: `${tgt.c}.val`, t: value }
       throw new Unsupported(`条目的成员「${name}」`)
     }
     if (isErrorType(tgt.t)) {
@@ -1653,6 +1962,35 @@ export class CodeGen {
     if (tgt.t === '文本' && name === '长度') return { c: `csay_utf8_len(${tgt.c})`, t: '整数' }
 
     throw new Unsupported(`成员访问「${name}」`)
+  }
+
+  private copyObject(e: Extract<Expr, { kind: 'copy' }>): Value {
+    const target = this.expr(e.target)
+    const t = target.t
+    if (!this.isObj(t)) throw new Unsupported('只能复制类或结构对象')
+    const info = this.typeInfo(t)
+    if (info.isAbstract) throw new Unsupported(`抽象类「${info.name}」不能复制`)
+    const cn = this.cType(t)
+    const tmp = this.fresh('copyobj')
+    const src = this.fresh('copysrc')
+    const assigns: string[] = []
+    for (const init of e.inits) {
+      const field = this.findField(info.name, init.name)
+      if (field === null) throw new Unsupported(`类型「${info.name}」没有字段「${init.name}」`)
+      this.checkAccess(field.vis, field.owner, '字段', field.name)
+      if (field.isConst) throw new Unsupported(`常字段「${field.name}」不能复制更新`)
+      if (field.isReadonly) throw new Unsupported(`只读字段「${field.name}」不能在复制更新里赋值`)
+      const value = this.coerce(this.expr(init.value), field.type)
+      const access = this.isClass(t) ? `${tmp}->${field.path.join('.')}` : `${tmp}.${field.path.join('.')}`
+      assigns.push(`${access} = ${value};`)
+    }
+    if (this.isClass(t)) {
+      return {
+        c: `({ ${cn} ${src} = ${target.c}; ${cn} ${tmp} = (${cn})csay_clone((const void*)${src}, (int64_t)sizeof(*${src})); ${assigns.join(' ')} ${tmp}; })`,
+        t,
+      }
+    }
+    return { c: `({ ${cn} ${tmp} = ${target.c}; ${assigns.join(' ')} ${tmp}; })`, t }
   }
 
   private newObject(e: Extract<Expr, { kind: 'new' }>): Value {
@@ -1686,7 +2024,26 @@ export class CodeGen {
     if (ctor === undefined) throw new Unsupported(`${info.name} 没有匹配的构造器`)
     this.checkCtorAccess(ctor, info.name)
     const args = this.callArgsWithDefaults(ordered, ctor.params, ctor.defaults, ctor.modes, true)
-    return { c: `${ctor.cn}(${args.join(', ')})`, t }
+    const call = `${ctor.cn}(${args.join(', ')})`
+    const inits = e.inits ?? []
+    if (inits.length === 0) return { c: call, t }
+    const tmp = this.fresh('newobj')
+    const assigns: string[] = []
+    for (const init of inits) {
+      const field = this.findField(info.name, init.name)
+      if (field === null) throw new Unsupported(`类型「${info.name}」没有字段「${init.name}」`)
+      this.checkAccess(field.vis, field.owner, '字段', field.name)
+      if (field.isConst) throw new Unsupported(`常字段「${field.name}」不能初始化`)
+      if (field.isReadonly) throw new Unsupported(`只读字段「${field.name}」不能在对象初始化里赋值`)
+      const value = this.coerce(this.expr(init.value), field.type)
+      const access = this.isClass(t) ? `${tmp}->${field.path.join('.')}` : `${tmp}.${field.path.join('.')}`
+      assigns.push(`${access} = ${value};`)
+    }
+    const cn = this.cType(t)
+    return {
+      c: `({ ${cn} ${tmp} = ${call}; ${assigns.join(' ')} ${tmp}; })`,
+      t,
+    }
   }
 
   private delegateCall(t: CType, recv: string, args: Expr[]): Value {
@@ -1709,9 +2066,13 @@ export class CodeGen {
     if (tgt.t.startsWith('接口:')) {
       const iface = this.types.get(tgt.t.slice(3))
       if (iface === undefined) throw new Unsupported(`接口 ${tgt.t}`)
-      const slot = iface.ifaceMethods.findIndex((x) => x.name === member.name)
-      if (slot < 0) throw new Unsupported(`方法「${member.name}」`)
-      const m = iface.ifaceMethods[slot]
+      const candidates = iface.ifaceMethods
+        .map((method, index) => ({ method, index }))
+        .filter((x) => x.method.name === member.name)
+      const picked = candidates.length > 1 ? candidates[e.overload ?? 0] : candidates[0]
+      if (picked === undefined) throw new Unsupported(`方法「${member.name}」`)
+      const slot = picked.index
+      const m = picked.method
       const args = this.callArgsWithDefaults(this.orderedArgs(e.args, m.paramNames, m.defaults, `方法「${m.name}」`), m.params, m.defaults, m.modes)
       if (m.ret === '文本') {
         const ps = this.methodParamTypes(m).map((p, i) => `${p} p${i}`)
@@ -1743,15 +2104,9 @@ export class CodeGen {
         const def = this.expr(e.args[1])
         const tmp = this.fresh('_ns')
         this.push(`${this.cType(tgt.t)} ${tmp};`)
-        if (v === '文本') {
-          const call = this.kvBlock(k, key.c, '文本', def.c, (kk, vv) => `csay_map_text_or(${tmp}, &${kk}, ${vv})`)
-          return { c: `((${tmp} = ${tgt.c}), ${call})`, t: v }
-        }
-        if (v !== '整数' && v !== '浮点数' && v !== '长小数' && v !== '真假' && !v.startsWith('列表:') && !v.startsWith('表:') && !v.endsWith('[]')) {
-          throw new Unsupported(`?. 表取值不支持值类型 ${v}`)
-        }
-        const call = this.kvBlock(k, key.c, v, def.c, (kk, vv) => `*(${this.cType(v)}*)csay_map_ptr_or(${tmp}, &${kk}, &${vv})`)
-        return { c: `((${tmp} = ${tgt.c}), ${tmp} != NULL ? ${call} : ${def.c})`, t: v }
+        const fallback = this.coerce(def, v)
+        const call = this.kvBlock(k, this.coerce(key, k), v, fallback, (kk, vv) => `*(${this.cType(v)}*)csay_map_ptr_or(${tmp}, &${kk}, &${vv})`)
+        return { c: `((${tmp} = ${tgt.c}), ${tmp} != NULL ? ${call} : ${fallback})`, t: v }
       }
       if (member.name !== '含') throw new Unsupported(`?. 表只支持 含/取值`)
       const key = this.expr(e.args[0])
@@ -1774,14 +2129,14 @@ export class CodeGen {
     if (m.ret === '文本') {
       const ps = this.methodParamTypes(m).map((p, i) => `${p} p${i}`)
       const ns = ['self', ...m.params.map((_, i) => `p${i}`)].join(', ')
-      const call = dispatch ? `Csay_dispatch_${member.name}(${ns})` : `${m.cn}(${ns})`
+      const call = dispatch ? `Csay_dispatch_${this.dispatchName(m.name, m.params)}(${ns})` : `${m.cn}(${ns})`
       const cn = this.nullSafeTextHelper(tgt.t, call, 'm', ps)
       return { c: `${cn}(${[tgt.c, ...args].join(', ')})`, t: m.ret }
     }
     const tmp = this.fresh('_ns')
     this.push(`${this.cType(tgt.t)} ${tmp};`)
     const call = dispatch
-      ? `Csay_dispatch_${member.name}(${[tmp, ...args].join(', ')})`
+      ? `Csay_dispatch_${this.dispatchName(m.name, m.params)}(${[tmp, ...args].join(', ')})`
       : `${m.cn}(${[tmp, ...args].join(', ')})`
     return {
       c: `((${tmp} = ${tgt.c}), ${tmp} != NULL ? ${call} : ${this.nullValue(m.ret)})`,
@@ -1790,6 +2145,16 @@ export class CodeGen {
   }
 
   private call(e: Extract<Expr, { kind: 'call' }>): Value {
+    if (e.callee.kind === 'name' && e.callee.name === '取可空值') {
+      const v = this.expr(e.args[0])
+      const base = v.t.startsWith('可空:') ? v.t.slice(3) : null
+      if (base === null) throw new Unsupported('取可空值 的参数必须是可空值')
+      const tmp = this.fresh('opt')
+      return {
+        c: `({ CsayAny ${tmp} = ${v.c}; if (!${tmp}.tag) csay_throw_error(csay_error(csay_lit("可空值为 空"), CSAY_ERR_STATE)); ${this.nullableUnbox({ c: tmp, t: v.t }, base)}; })`,
+        t: base,
+      }
+    }
     if (e.callee.kind === 'member' && e.callee.nullSafe === true) return this.nullSafeCall(e)
     if (e.callee.kind === 'name') {
       const t = this.lookup(e.callee.name)
@@ -1828,9 +2193,13 @@ export class CodeGen {
       if (recv.t.startsWith('接口:')) {
         const iface = this.types.get(recv.t.slice(3))
         if (iface === undefined) throw new Unsupported(`接口 ${recv.t}`)
-        const idx = iface.ifaceMethods.findIndex((m) => m.name === name)
-        if (idx < 0) throw new Unsupported(`接口「${iface.name}」没有方法「${name}」`)
-        const m = iface.ifaceMethods[idx]
+        const candidates = iface.ifaceMethods
+          .map((method, index) => ({ method, index }))
+          .filter((x) => x.method.name === name)
+        const picked = candidates.length > 1 ? candidates[e.overload ?? 0] : candidates[0]
+        if (picked === undefined) throw new Unsupported(`接口「${iface.name}」没有方法「${name}」`)
+        const idx = picked.index
+        const m = picked.method
         const args = this.callArgsWithDefaults(this.orderedArgs(e.args, m.paramNames, m.defaults, `接口方法「${name}」`), m.params, m.defaults, m.modes)
         return {
           c: `${recv.c}.vt->m${idx}(${[`${recv.c}.obj`, ...args].join(', ')})`,
@@ -1851,7 +2220,7 @@ export class CodeGen {
           throw new Unsupported(`不能通过「基」调用抽象方法「${name}」`)
         }
         if (e.callee.target.kind !== 'base' && (mods.includes('虚拟') || mods.includes('覆盖') || mods.includes('抽象'))) {
-          return { c: `Csay_dispatch_${name}(${[this.objPtr(recv), ...args].join(', ')})`, t: m.ret }
+          return { c: `Csay_dispatch_${this.dispatchName(m.name, m.params)}(${[this.objPtr(recv), ...args].join(', ')})`, t: m.ret }
         }
         return { c: `${m.cn}(${[this.objPtr(recv), ...args].join(', ')})`, t: m.ret }
       }
@@ -2038,17 +2407,19 @@ export class CodeGen {
         }
         if (name === '取值') {
           return {
-            c: this.kvBlock(k, this.expr(e.args[0]).c, v, this.expr(e.args[1]).c,
+            c: this.kvBlock(k, this.coerce(this.expr(e.args[0]), k), v, this.coerce(this.expr(e.args[1]), v),
               (kk, vv) => `*(${this.cType(v)}*)csay_map_ptr_or(${recv.c}, &${kk}, &${vv})`),
             t: v,
           }
         }
         if (name === '条目') {
-          return { c: `csay_map_entries_${k}_${v}(${recv.c})`, t: `列表:条目:${k}:${v}` }
+          const entryType = `条目:${k}:${v}`
+          const { cn } = this.mapEntryType(entryType)
+          return { c: `${cn}_list(${recv.c})`, t: `列表:${entryType}` }
         }
         if (name === '设置') {
           return {
-            c: this.kvBlock(k, this.expr(e.args[0]).c, v, this.expr(e.args[1]).c,
+            c: this.kvBlock(k, this.coerce(this.expr(e.args[0]), k), v, this.coerce(this.expr(e.args[1]), v),
               (kk, vv) => `(csay_map_set(${recv.c}, &${kk}, &${vv}), 0LL)`),
             t: '无',
           }
@@ -2171,16 +2542,35 @@ export class CodeGen {
       const b = this.expr(e.args[1])
       return { c: `pow((double)(${a.c}), (double)(${b.c}))`, t: '长小数' }
     }
-    if (name === '向下取整') return { c: `(int64_t)floor((double)(${this.expr(e.args[0]).c}))`, t: '整数' }
-    if (name === '向上取整') return { c: `(int64_t)ceil((double)(${this.expr(e.args[0]).c}))`, t: '整数' }
-    if (name === '截断') return { c: `(int64_t)trunc((double)(${this.expr(e.args[0]).c}))`, t: '整数' }
+    if (name === '向下取整') {
+      const a = this.expr(e.args[0])
+      if (a.t === '十进制') return { c: `csay_dec_to_long(csay_dec_floor(${a.c}))`, t: '整数' }
+      return { c: `(int64_t)floor((double)(${a.c}))`, t: '整数' }
+    }
+    if (name === '向上取整') {
+      const a = this.expr(e.args[0])
+      if (a.t === '十进制') return { c: `csay_dec_to_long(csay_dec_ceil(${a.c}))`, t: '整数' }
+      return { c: `(int64_t)ceil((double)(${a.c}))`, t: '整数' }
+    }
+    if (name === '截断') {
+      const a = this.expr(e.args[0])
+      if (a.t === '十进制') return { c: `csay_dec_to_long(csay_dec_trunc(${a.c}))`, t: '整数' }
+      return { c: `(int64_t)trunc((double)(${a.c}))`, t: '整数' }
+    }
     if (name === '符号') {
       const a = this.expr(e.args[0])
+      if (a.t === '十进制') return { c: `csay_dec_sign(${a.c})`, t: '整数' }
       return { c: `((${a.c}) > 0 ? 1LL : ((${a.c}) < 0 ? -1LL : 0LL))`, t: '整数' }
     }
     if (name === '最大' || name === '最小') {
       const a = this.expr(e.args[0])
       const b = this.expr(e.args[1])
+      if (a.t === '十进制' || b.t === '十进制') {
+        const da = this.coerce(a, '十进制')
+        const db = this.coerce(b, '十进制')
+        const op = name === '最大' ? '>' : '<'
+        return { c: `(csay_dec_cmp(${da}, ${db}) ${op} 0 ? ${da} : ${db})`, t: '十进制' }
+      }
       const rt = a.t === '长小数' || b.t === '长小数'
         ? '长小数'
         : a.t === '浮点数' || b.t === '浮点数'
@@ -2247,11 +2637,46 @@ export class CodeGen {
       const p = this.expr(e.args[1])
       return { c: `csay_regex_find(${s.c}, ${p.c})`, t: '整数' }
     }
+    if (name === '正则查找全部') {
+      const s = this.expr(e.args[0])
+      const p = this.expr(e.args[1])
+      return { c: `csay_regex_find_all(${s.c}, ${p.c})`, t: '列表:整数' }
+    }
+    if (name === '正则取匹配') {
+      const s = this.expr(e.args[0])
+      const p = this.expr(e.args[1])
+      return { c: `csay_regex_match_text(${s.c}, ${p.c})`, t: '文本' }
+    }
+    if (name === '正则取匹配全部') {
+      const s = this.expr(e.args[0])
+      const p = this.expr(e.args[1])
+      return { c: `csay_regex_match_all_text(${s.c}, ${p.c})`, t: '列表:文本' }
+    }
+    if (name === '正则捕获') {
+      const s = this.expr(e.args[0])
+      const p = this.expr(e.args[1])
+      return { c: `csay_regex_captures(${s.c}, ${p.c})`, t: '列表:文本' }
+    }
+    if (name === '正则分割') {
+      const s = this.expr(e.args[0])
+      const p = this.expr(e.args[1])
+      return { c: `csay_regex_split(${s.c}, ${p.c})`, t: '列表:文本' }
+    }
+    if (name === '正则转义') {
+      const s = this.expr(e.args[0])
+      return { c: `csay_regex_escape(${s.c})`, t: '文本' }
+    }
     if (name === '正则替换') {
       const s = this.expr(e.args[0])
       const p = this.expr(e.args[1])
       const r = this.expr(e.args[2])
       return { c: `csay_regex_replace(${s.c}, ${p.c}, ${r.c})`, t: '文本' }
+    }
+    if (name === '正则替换全部') {
+      const s = this.expr(e.args[0])
+      const p = this.expr(e.args[1])
+      const r = this.expr(e.args[2])
+      return { c: `csay_regex_replace_all(${s.c}, ${p.c}, ${r.c})`, t: '文本' }
     }
     if (name === 'JSON字符串') return { c: `csay_json_text(${this.expr(e.args[0]).c})`, t: '文本' }
     if (name === 'JSON解析') {
@@ -2308,17 +2733,40 @@ export class CodeGen {
     if (name === '字符') return { c: `csay_char_of_code(${this.expr(e.args[0]).c})`, t: '文本' }
     if (name === '移出区域') {
       const a = this.expr(e.args[0])
-      if (a.t !== '文本') throw new Unsupported('移出区域() 目前只支持文本')
-      return { c: `csay_keep_str(${a.c})`, t: '文本' }
+      if (a.t === '文本') return { c: `csay_keep_str(${a.c})`, t: '文本' }
+      if (a.t.startsWith('列表:') || a.t.startsWith('表:')) {
+        const desc = this.keepDescExpr(a.t)
+        if (desc !== null) {
+          const fn = a.t.startsWith('列表:') ? 'csay_keep_list_as' : 'csay_keep_map_as'
+          return { c: `${fn}(${a.c}, ${desc})`, t: a.t }
+        }
+      }
+      if (a.t.startsWith('类:')) {
+        const name = a.t.slice(2)
+        if (this.keepClassHelper(name) !== null) {
+          return { c: `csay_keep_obj_${this.types.get(name)!.cn}(${a.c})`, t: a.t }
+        }
+      }
+      throw new Unsupported(`移出区域() 暂不支持「${a.t}」`)
     }
-    if (name === '输入') return { c: 'csay_read_line()', t: '文本' }
-    if (name === '询问') return { c: 'csay_ask(' + this.expr(e.args[0]).c + ')', t: '文本' }
+    if (name === '输入' || name === '询问') {
+      this.readsInput = true
+      return name === '输入'
+        ? { c: 'csay_read_line()', t: '文本' }
+        : { c: 'csay_ask(' + this.expr(e.args[0]).c + ')', t: '文本' }
+    }
     if (name === '转整数') return { c: 'csay_str_to_int(' + this.expr(e.args[0]).c + ')', t: '整数' }
     if (name === '转长小数') return { c: 'csay_str_to_float(' + this.expr(e.args[0]).c + ')', t: '长小数' }
     if (name === '转浮点数') return { c: 'csay_str_to_float32(' + this.expr(e.args[0]).c + ')', t: '浮点数' }
-    if (name === '四舍五入') return { c: `csay_round(${this.expr(e.args[0]).c})`, t: '整数' }
+    if (name === '转文本') return { c: this.toStr(this.expr(e.args[0])), t: '文本' }
+    if (name === '四舍五入') {
+      const a = this.expr(e.args[0])
+      if (a.t === '十进制') return { c: `csay_dec_to_long(csay_dec_round(${a.c}))`, t: '整数' }
+      return { c: `csay_round(${a.c})`, t: '整数' }
+    }
     if (name === '绝对值') {
       const a = this.expr(e.args[0])
+      if (a.t === '十进制') return { c: `csay_dec_abs(${a.c})`, t: '十进制' }
       if (a.t === '浮点数') return { c: `fabsf(${a.c})`, t: '浮点数' }
       return { c: `fabs((double)(${a.c}))`, t: '长小数' }
     }
@@ -2365,7 +2813,8 @@ export class CodeGen {
 
   // ---------------- 语句 ----------------
 
-  stmt(s: Stmt): void {
+  stmt(s: Stmt, hook = true): void {
+    if (this.debuggerMode && hook && s.kind !== 'block') this.debuggerAt(s.line)
     if (this.debug) {
       const file = this.file.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
       this.push(`#line ${s.line} "${file}"`)
@@ -2385,29 +2834,30 @@ export class CodeGen {
       case 'expr': this.exprStmt(s.expr); return
       case 'if': {
         this.push(`if (${this.expr(s.cond).c})`)
-        this.stmt(s.then)
+        this.stmt(s.then, false)
         if (s.els !== null) {
           this.push('else')
-          this.stmt(s.els)
+          this.stmt(s.els, false)
         }
         return
       }
       case 'while': {
         this.push(`while (${this.expr(s.cond).c})`)
         this.loopDepth++
-        this.stmt(s.body)
+        this.stmt(s.body, false)
         this.loopDepth--
         return
       }
       case 'dowhile': {
         this.push('do')
         this.loopDepth++
-        this.stmt(s.body)
+        this.stmt(s.body, false)
         this.loopDepth--
         this.push(`while (${this.expr(s.cond).c});`)
         return
       }
       case 'for': {
+        this.enter()
         let init = ''
         if (s.init !== null) {
           if (s.init.kind === 'var') {
@@ -2426,8 +2876,9 @@ export class CodeGen {
         const step = s.step.map((x) => this.stepExpr(x)).join(', ')
         this.push(`for (${init}; ${cond}; ${step})`)
         this.loopDepth++
-        this.stmt(s.body)
+        this.stmt(s.body, false)
         this.loopDepth--
+        this.leave()
         return
       }
       case 'foreach':
@@ -2511,6 +2962,7 @@ export class CodeGen {
             this.push(`${u.close};`)
           }
           for (const r of [...this.regionStack].reverse()) this.push(`csay_region_end(${r.id});`)
+          if (this.debuggerMode && this.debuggerName !== null) this.push('csay_dbg_leave();')
           this.push('return;')
           return
         }
@@ -2534,6 +2986,22 @@ export class CodeGen {
             const tmp = this.fresh('ret')
             this.push(`CsayStr ${tmp} = csay_keep_str(${v.c});`)
             retExpr = tmp
+          } else if (v.t.startsWith('列表:') || v.t.startsWith('表:')) {
+            const moved = s.value.kind === 'call' && s.value.callee.kind === 'name' && s.value.callee.name === '移出区域'
+            if (!moved) {
+              throw new Unsupported(
+                `区域块里不能返回「${v.t}」类型的值：它内部的引用仍指向区域内的内存，`
+                + '区域一回收就是悬垂。先 移出区域(...) 再返回',
+              )
+            }
+          } else if (v.t.startsWith('类:')) {
+            const moved = s.value.kind === 'call' && s.value.callee.kind === 'name' && s.value.callee.name === '移出区域'
+            if (!moved || this.keepClassHelper(v.t.slice(2)) === null) {
+              throw new Unsupported(
+                `区域块里不能返回「${v.t}」类型的值：它内部的引用仍指向区域内的内存，`
+                + '区域一回收就是悬垂。先 移出区域(...) 再返回',
+              )
+            }
           } else {
             throw new Unsupported(
               `区域块里不能返回「${v.t}」类型的值：它内部的引用仍指向区域内的内存，`
@@ -2542,6 +3010,12 @@ export class CodeGen {
           }
           for (const r of [...this.regionStack].reverse()) this.push(`csay_region_end(${r.id});`)
         }
+        if (this.debuggerMode && this.debuggerName !== null) {
+          const dbgRet = this.fresh('dbgret')
+          this.push(`${this.cType(this.currentRet ?? v.t)} ${dbgRet} = ${retExpr};`)
+          retExpr = dbgRet
+        }
+        if (this.debuggerMode && this.debuggerName !== null) this.push('csay_dbg_leave();')
         this.push(`return ${retExpr};`)
         return
       }
@@ -2555,7 +3029,9 @@ export class CodeGen {
         // 只结束「当前循环体内」的区域：循环外的区域在跳转后仍然有效
         const inner = this.regionStack.filter((r) => r.loopDepth >= this.loopDepth)
         for (const r of [...inner].reverse()) this.push(`csay_region_end(${r.id});`)
-        this.push(s.kind === 'break' ? 'break;' : 'continue;')
+        const sw = this.switchBreakStack[this.switchBreakStack.length - 1]
+        if (s.kind === 'break' && sw !== undefined && sw.loopDepth === this.loopDepth) this.push(`goto ${sw.label};`)
+        else this.push(s.kind === 'break' ? 'break;' : 'continue;')
         return
       }
       case 'empty': this.push(';'); return
@@ -2586,10 +3062,31 @@ export class CodeGen {
       this.checkCtorAccess(ctor, info.name)
       const args = this.callArgsWithDefaults(ordered, ctor.params, ctor.defaults, ctor.modes, true)
       this.push(`${cn} = ${ctor.cn}(${args.join(', ')});`)
+      this.pushStructInits(info, cn, s.init.inits ?? [])
+      return
+    }
+    if (t.startsWith('列表:') && s.init !== null && s.init.kind === 'array') {
+      const elem = t.slice(3)
+      const elemC = this.cType(elem)
+      this.push(`${cn} = csay_list_new((int64_t)sizeof(${elemC}));`)
+      for (const x of s.init.elems) {
+        this.push(`{ ${elemC} item = ${this.coerce(this.expr(x), elem)}; csay_list_add(${cn}, &item); }`)
+      }
       return
     }
     const v = this.expr(s.init)
     this.push(`${cn} = ${this.coerce(v, t)};`)
+  }
+
+  private pushStructInits(info: TypeInfo, target: string, inits: { name: string; value: Expr }[]): void {
+    for (const init of inits) {
+      const field = this.findField(info.name, init.name)
+      if (field === null) throw new Unsupported(`类型「${info.name}」没有字段「${init.name}」`)
+      this.checkAccess(field.vis, field.owner, '字段', field.name)
+      if (field.isConst) throw new Unsupported(`常字段「${field.name}」不能初始化`)
+      if (field.isReadonly) throw new Unsupported(`只读字段「${field.name}」不能在对象初始化里赋值`)
+      this.push(`${target}.${field.path.join('.')} = ${this.coerce(this.expr(init.value), field.type)};`)
+    }
   }
 
   private varDecl(s: Extract<Stmt, { kind: 'var' }>): void {
@@ -2623,6 +3120,19 @@ export class CodeGen {
       return
     }
 
+    if (t.startsWith('列表:') && s.init !== null && s.init.kind === 'array') {
+      const elem = t.slice(3)
+      const elemC = this.cType(elem)
+      const tmp = this.fresh('list')
+      this.push(`CsayList* ${tmp} = csay_list_new((int64_t)sizeof(${elemC}));`)
+      for (const x of s.init.elems) {
+        this.push(`{ ${elemC} item = ${this.coerce(this.expr(x), elem)}; csay_list_add(${tmp}, &item); }`)
+      }
+      this.push(`${this.cType(t)} ${cn} = ${tmp}; /* ${s.name} */`)
+      this.declareVar(s.name, t)
+      return
+    }
+
     if (t.startsWith('结构:') && s.init !== null && s.init.kind === 'new') {
       const info = this.typeInfo(t)
       const ctor = info.ctors.find((c) => s.init!.args.length >= c.minArgs && s.init!.args.length <= c.params.length)
@@ -2631,6 +3141,7 @@ export class CodeGen {
       const args = this.callArgsWithDefaults(s.init.args, ctor.params, ctor.defaults, ctor.modes, true)
       this.push(`${this.cType(t)} ${cn}; /* ${s.name} */`)
       this.push(`${ctor.initCn}(${['&' + cn, ...args].join(', ')});`)
+      this.pushStructInits(info, cn, s.init.inits ?? [])
       this.declareVar(s.name, t)
       return
     }
@@ -2656,9 +3167,11 @@ export class CodeGen {
       switch (v.t) {
         case '浮点数': this.push(`csay_println_float32(${v.c});`); return
         case '长小数': this.push(`csay_println_float(${v.c});`); return
+        case '十进制': this.push(`csay_println_str(csay_dec_to_text(${v.c}));`); return
         case '文本': this.push(`csay_println_str(${v.c});`); return
         case '字符': this.push(`csay_println_str(csay_char_of_code(${v.c}));`); return
         case '真假': this.push(`csay_println_bool(${v.c});`); return
+        case '任意': this.push(`csay_println_any(${v.c});`); return
         case '空':
         case '未知': this.push(`csay_println_str(${strLit('空')});`); return
         default:
@@ -2723,14 +3236,21 @@ export class CodeGen {
     if (v.t.startsWith('列表:')) {
       const elemType = v.t.slice(3)
       const idx = this.fresh('i')
-      this.push(`for (CsayInt ${idx} = 0; ${idx} < ${v.c}->len; ${idx}++)`)
+      const snap = this.fresh('snap')
+      this.push('{')
+      this.indent++
+      this.push(`CsayList* ${snap} = csay_list_new(${v.c}->elem);`)
+      this.push(`for (CsayInt ${snap}_i = 0; ${snap}_i < ${v.c}->len; ${snap}_i++) csay_list_add(${snap}, csay_list_at(${v.c}, ${snap}_i));`)
+      this.push(`for (CsayInt ${idx} = 0; ${idx} < ${snap}->len; ${idx}++)`)
       this.push('{')
       this.indent++
       this.enter()
-      this.push(`${this.cType(elemType)} ${cn} = *(${this.cType(elemType)}*)csay_list_at(${v.c}, ${idx}); /* ${s.name} */`)
+      this.push(`${this.cType(elemType)} ${cn} = *(${this.cType(elemType)}*)csay_list_at(${snap}, ${idx}); /* ${s.name} */`)
       this.declareVar(s.name, elemType)
       for (const st of body.stmts) this.stmt(st)
       this.leave()
+      this.indent--
+      this.push('}')
       this.indent--
       this.push('}')
       return
@@ -2741,11 +3261,17 @@ export class CodeGen {
 
   private switchStmt(s: Extract<Stmt, { kind: 'switch' }>): void {
     const subj = this.expr(s.subject)
-    if (subj.t !== '整数' && !subj.t.startsWith('枚举:')) throw new Unsupported('选择 只支持整数或枚举')
+    if (subj.t === '文本') {
+      this.textSwitch(s, subj)
+      return
+    }
+    if (subj.t !== '整数' && !subj.t.startsWith('枚举:')) throw new Unsupported('选择 只支持整数、枚举或文本')
     this.push(`switch (${subj.c}) {`)
     this.indent++
     for (const c of s.clauses) {
-      if (c.label !== null) this.push(`case ${this.expr(c.label).c}:`)
+      const range = this.caseRange(c.label)
+      if (range !== null) for (const v of range) this.push(`case ${v}:`)
+      else if (c.label !== null) this.push(`case ${this.expr(c.label).c}:`)
       else this.push('default:')
       if (c.stmts.length === 0) continue
       this.push('{')
@@ -2757,6 +3283,88 @@ export class CodeGen {
       this.push('}')
       this.push('break;')
     }
+    this.indent--
+    this.push('}')
+  }
+
+  private caseRange(label: Expr | null): number[] | null {
+    if (!label || label.kind !== 'binary' || label.op !== '..') return null
+    const lo = this.intConst(label.left)
+    const hi = this.intConst(label.right)
+    if (lo === null || hi === null) throw new Unsupported('选择 的整数范围只能使用整数字面量')
+    if (hi < lo) throw new Unsupported('选择 的整数范围起点不能大于终点')
+    if (hi - lo > 1000) throw new Unsupported('选择 的整数范围过大')
+    const values: number[] = []
+    for (let v = lo; v <= hi; v++) values.push(v)
+    return values
+  }
+
+  private intConst(e: Expr): number | null {
+    if (e.kind === 'int') {
+      const n = Number(e.text.replace(/_/g, ''))
+      return Number.isSafeInteger(n) ? n : null
+    }
+    if (e.kind === 'unary' && e.op === '-') {
+      const n = this.intConst(e.operand)
+      return n === null ? null : -n
+    }
+    return null
+  }
+
+  private textSwitch(s: Extract<Stmt, { kind: 'switch' }>, subj: Value): void {
+    const id = this.fresh('sw')
+    const end = this.fresh('sw_end')
+    this.push('{')
+    this.indent++
+    this.push(`${this.cType(subj.t)} ${id} = ${subj.c};`)
+    this.switchBreakStack.push({ label: end, loopDepth: this.loopDepth })
+
+    let pending: string[] = []
+    let hasBranch = false
+    let fallback: CaseClause | null = null
+    for (const c of s.clauses) {
+      if (c.label === null) {
+        fallback = c
+        continue
+      }
+      const cond = `csay_str_eq(${id}, ${this.expr(c.label).c})`
+      if (c.stmts.length === 0) {
+        pending.push(cond)
+        continue
+      }
+      const all = [...pending, cond].join(' || ')
+      pending = []
+      this.push(`${hasBranch ? 'else if' : 'if'} (${all}) {`)
+      this.indent++
+      this.push('{')
+      this.indent++
+      this.enter()
+      for (const st of c.stmts) this.stmt(st)
+      this.leave()
+      this.indent--
+      this.push('}')
+      this.indent--
+      this.push('}')
+      hasBranch = true
+    }
+
+    if (fallback !== null && fallback.stmts.length > 0) {
+      this.push(hasBranch ? 'else {' : '{')
+      this.indent++
+      this.push('{')
+      this.indent++
+      this.enter()
+      for (const st of fallback.stmts) this.stmt(st)
+      this.leave()
+      this.indent--
+      this.push('}')
+      this.indent--
+      this.push('}')
+    }
+
+    if (!hasBranch && fallback === null) this.push(`(void)${id};`)
+    this.push(`${end}: ;`)
+    this.switchBreakStack.pop()
     this.indent--
     this.push('}')
   }
@@ -2825,7 +3433,7 @@ export class CodeGen {
 
   // ---------------- 顶层 ----------------
 
-  generate(unit: CompilationUnit): { code: string } {
+  generate(unit: CompilationUnit): { code: string; readsInput: boolean } {
     try {
       unit = expandGenerics(unit)
     } catch (e) {
@@ -2916,6 +3524,11 @@ export class CodeGen {
     }
 
     for (const info of this.types.values()) {
+      const helper = this.keepClassHelper(info.name)
+      if (helper !== null) head.push(helper, '')
+    }
+
+    for (const info of this.types.values()) {
       if (info.kind === 'interface' || info.kind === 'enum') continue
       for (const f of info.fields) {
         if (f.isStatic) {
@@ -2983,19 +3596,20 @@ export class CodeGen {
       for (const m of info.methods) {
         const mods = m.raw.modifiers as string[]
         if (!mods.includes('虚拟') && !mods.includes('覆盖') && !mods.includes('抽象')) continue
-        const seen = virtualMethods.get(m.name)
+        const key = this.dispatchName(m.name, m.params)
+        const seen = virtualMethods.get(key)
         if (seen !== undefined) {
-          if (seen.ret !== m.ret || seen.params.length !== m.params.length || seen.params.some((p, i) => p !== m.params[i]) || seen.modes.some((x, i) => x !== m.modes[i])) {
+          if (seen.ret !== m.ret || seen.modes.some((x, i) => x !== m.modes[i])) {
             throw new Unsupported(`虚方法「${m.name}」在不同类里的签名不一致`)
           }
         } else {
-          virtualMethods.set(m.name, m)
+          virtualMethods.set(key, m)
         }
       }
     }
-    for (const [name, m] of virtualMethods) {
+    for (const [key, m] of virtualMethods) {
       const ps = ['void* self', ...this.methodParamTypes(m).map((p, i) => `${p} a${i}`)]
-      protos.push(`static ${this.cType(m.ret)} Csay_dispatch_${name}(${ps.join(', ')});`)
+      protos.push(`static ${this.cType(m.ret)} Csay_dispatch_${key}(${ps.join(', ')});`)
     }
 
     head.push(...protos)
@@ -3070,7 +3684,7 @@ export class CodeGen {
     for (const { f, sig } of localInfos) {
       const ps = this.paramDecls(f.params, sig.params)
       bodies.push(`static ${this.cType(sig.ret)} ${sig.cn}(${ps.length > 0 ? ps.join(', ') : 'void'}) {`)
-      bodies.push(...this.bodyOf(f.params, sig.params, (f.body as Extract<Stmt, { kind: 'block' }>).stmts, null, sig.ret))
+      bodies.push(...this.bodyOf(f.params, sig.params, (f.body as Extract<Stmt, { kind: 'block' }>).stmts, null, sig.ret, sig.cn))
       bodies.push('}')
       bodies.push('')
     }
@@ -3190,6 +3804,8 @@ for (const m of info.methods) {
     const savedLoop = this.loopDepth
         const savedUsing = this.usingDepth
         const savedUsingStack = this.usingStack
+        const savedDbgName = this.debuggerName
+        this.debuggerName = m.cn
         this.out = []
         this.indent = 1
         this.selfType = selfT
@@ -3199,6 +3815,7 @@ for (const m of info.methods) {
         this.usingDepth = 0
         this.usingStack = []
         this.enter()
+        if (this.debuggerMode) this.push(`csay_dbg_enter(${JSON.stringify(m.cn)});`)
         const savedRefs = this.refNames
         this.refNames = new Map(savedRefs)
         if (!m.isStatic) this.declareVar('自', selfT)
@@ -3207,6 +3824,7 @@ for (const m of info.methods) {
           if (p.mode === 'ref' || p.mode === 'out') this.refNames.set(p.name, `(*${p.name})`)
         })
         for (const st of (node.body as Extract<Stmt, { kind: 'block' }>).stmts) this.stmt(st)
+        if (this.debuggerMode) this.push('csay_dbg_leave();')
         this.refNames = savedRefs
         this.leave()
         this.selfType = null
@@ -3215,6 +3833,7 @@ for (const m of info.methods) {
     this.loopDepth = savedLoop
         this.usingDepth = savedUsing
         this.usingStack = savedUsingStack
+        this.debuggerName = savedDbgName
         bodies.push(...this.out)
         bodies.push('}')
         bodies.push('')
@@ -3229,13 +3848,13 @@ for (const m of info.methods) {
         for (const a of node.accessors as Accessor[]) {
           if (a.kind === 'get' && p.getCn !== null) {
             bodies.push(`static ${this.cType(p.type)} ${p.getCn}(${selfParam.join(', ')}) {`)
-            bodies.push(...this.bodyOf([], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, null, p.type))
+            bodies.push(...this.bodyOf([], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, null, p.type, p.getCn))
             bodies.push('}')
             bodies.push('')
           }
           if (a.kind === 'set' && p.setCn !== null) {
             bodies.push(`static void ${p.setCn}(${[...selfParam, `${this.cType(p.type)} _value`].join(', ')}) {`)
-            bodies.push(...this.bodyOf([], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, p.type, '无'))
+            bodies.push(...this.bodyOf([], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, p.type, '无', p.setCn))
             bodies.push('}')
             bodies.push('')
           }
@@ -3244,14 +3863,14 @@ for (const m of info.methods) {
       }
     }
 
-    for (const [name, sig] of virtualMethods) {
+    for (const [key, sig] of virtualMethods) {
       const ps = ['void* self', ...this.methodParamTypes(sig).map((p, i) => `${p} a${i}`)]
-      bodies.push(`static ${this.cType(sig.ret)} Csay_dispatch_${name}(${ps.join(', ')}) {`)
+      bodies.push(`static ${this.cType(sig.ret)} Csay_dispatch_${key}(${ps.join(', ')}) {`)
       bodies.push('    switch (((CsayClassHeader*)self)->tag) {')
       let cases = 0
       for (const info of this.types.values()) {
         if (info.kind !== 'class' || info.tag === 0) continue
-        const found = this.findMethodWithOwner(info.name, name)
+        const found = this.findMethodBySignature(info.name, sig.name, sig.params)
         if (found === null) continue
         const mods = found.method.raw.modifiers as string[]
         if (!mods.includes('虚拟') && !mods.includes('覆盖') && !mods.includes('抽象')) continue
@@ -3311,15 +3930,33 @@ for (const m of info.methods) {
     this.out = saved
     this.indent = 0
 
-    const code = [RUNTIME_C, ...head, ...this.lambdaProtos, ...this.lambdaBodies, ...bodies, ''].join('\n')
-    return { code }
+    for (const { cn, key, value } of this.mapEntryTypes.values()) {
+      head.push(
+        `typedef struct { ${this.cType(key)} key; ${this.cType(value)} val; } ${cn};`,
+        `static CsayList* ${cn}_list(CsayMap* map) {`,
+        `    CsayList* list = csay_list_new(sizeof(${cn}));`,
+        '    for (int64_t i = 0; i < map->cap; i++) {',
+        '        if (!map->used[i]) continue;',
+        `        ${cn} entry = {0};`,
+        '        memcpy(&entry.key, map->keys + i * map->keySize, map->keySize);',
+        '        memcpy(&entry.val, map->vals + i * map->valSize, map->valSize);',
+        '        csay_list_add(list, &entry);',
+        '    }',
+        '    return list;',
+        '}',
+      )
+    }
+    const code = [...(this.debuggerMode ? ['#define CSAY_DEBUGGER 1'] : []), RUNTIME_C, ...head, ...this.lambdaProtos, ...this.lambdaBodies, ...bodies, ''].join('\n')
+    return { code, readsInput: this.readsInput }
   }
 
   /** 生成函数体：参数入作用域、值上下文可选，返回缩进后的行数组 */
   private bodyOf(
     params: Param[], paramTypes: CType[], stmts: Stmt[],
-    valueType: CType | null, retType: CType | null = null,
+    valueType: CType | null, retType: CType | null = null, dbgName: string | null = null,
   ): string[] {
+    const savedDbgName = this.debuggerName
+    this.debuggerName = dbgName
     const saved = this.out
     const savedIndent = this.indent
     const savedRet = this.currentRet
@@ -3335,6 +3972,7 @@ for (const m of info.methods) {
     this.usingDepth = 0
     this.usingStack = []
     this.enter()
+    if (this.debuggerMode && dbgName !== null) this.push(`csay_dbg_enter(${JSON.stringify(dbgName)});`)
     const savedRefs = this.refNames
     this.refNames = new Map(savedRefs)
     params.forEach((p, i) => {
@@ -3343,6 +3981,7 @@ for (const m of info.methods) {
     })
     if (valueType !== null) this.declareVar('__value__', valueType)
     for (const st of stmts) this.stmt(st)
+    if (this.debuggerMode && dbgName !== null) this.push('csay_dbg_leave();')
     this.leave()
     this.refNames = savedRefs
     const result = this.out
@@ -3353,10 +3992,11 @@ for (const m of info.methods) {
     this.loopDepth = savedLoop
     this.usingDepth = savedUsing
     this.usingStack = savedUsingStack
+    this.debuggerName = savedDbgName
     return result
   }
 }
 
-export function generate(unit: CompilationUnit, file: string, debug = false): { code: string } {
-  return new CodeGen(file, debug).generate(unit)
+export function generate(unit: CompilationUnit, file: string, debug = false, debuggerMode = false): { code: string; readsInput: boolean } {
+  return new CodeGen(file, debug, debuggerMode).generate(unit)
 }

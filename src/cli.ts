@@ -8,9 +8,11 @@
 //   --debug  生成 #line 源码映射，并让 C 编译器带调试信息
 //   --tokens  列出词法单元
 //   --print   解析后把语法树还原成规范源码
+//   --csharp  生成 C# 源码
+//   --unity   生成 Unity MonoBehaviour 脚本
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, cpSync, rmSync } from 'node:fs'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { resolve, basename, join, relative, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tokenize } from './lexer.ts'
@@ -19,6 +21,7 @@ import { loadProgram } from './loader.ts'
 import { parse } from './parser.ts'
 import { formatAll } from './diag.ts'
 import { generate, Unsupported } from './codegen.ts'
+import { generateCSharp, CSharpGen, CSharpUnsupported } from './csharp.ts'
 import { findCompiler, compile } from './compiler.ts'
 import type { CompilationUnit } from './ast.ts'
 import type { Token } from './token.ts'
@@ -112,7 +115,7 @@ function compileProjectTarget(
     return 0
   }
   const lex = tokenize(src)
-  const loaded = loadProgram(path)
+  const loaded = loadProgram(path, { unity: flags.includes('--unity') })
   const all = loaded.diags
   if (all.length > 0) {
     const sourceFor = (name: string): string => {
@@ -207,8 +210,12 @@ function runDependencyProjects(dir: string, dependencies: string[], flags: strin
 
 function main(argv: string[]): number {
   const args = argv.slice(2)
+  const separator = args.indexOf('--')
+  const forwardedArgs = separator < 0 ? [] : args.splice(separator).slice(1)
   const flags = args.filter((a) => a.startsWith('--'))
-  let file = args.find((a) => !a.startsWith('--'))
+  const [entry, ...positionalArgs] = args.filter((a) => !a.startsWith('--'))
+  let file: string | undefined = entry
+  const programArgs = [...positionalArgs, ...forwardedArgs]
   const testMode = flags.includes('--test')
   const projectMode = flags.includes('--project')
   let outputName: string | undefined
@@ -221,7 +228,7 @@ function main(argv: string[]): number {
   }
 
   if (file === undefined && !testMode && !projectMode) {
-    console.log(`用法：csay <文件.csay> [选项]
+    console.log(`用法：csay <文件.csay> [选项] [-- 程序参数...]
        csay --test [目录]
        csay --project [目录]
 
@@ -233,9 +240,12 @@ function main(argv: string[]): number {
   --project    读取项目目录里的 项目.csayproj，先构建依赖项目，再按 entry 或 targets 编译
   --format     按规范格式重写源文件
   --debug      生成 #line 源码映射，并让 C 编译器带调试信息
+  --debugger   生成调试器行钩子，供 DAP 适配器使用（需配合 --build）
   --fast       用 TCC 编译（快 10 倍，不优化）
   --print      把语法树还原成规范源码
-  --tokens     列出所有词法单元`)
+  --tokens     列出所有词法单元
+  --csharp     生成 C# 源码到 build/<名>.cs，不编译
+  --unity      生成 Unity MonoBehaviour 脚本，不编译`)
     return 2
   }
 
@@ -396,8 +406,16 @@ function main(argv: string[]): number {
     return 0
   }
 
-  const lex = tokenize(src)
-  const loaded = loadProgram(path)
+  const unity = flags.includes('--unity')
+  const dependencyFile = unity ? process.env.CSAY_UNITY_DEPENDENCY_FILE : undefined
+  const inputs: Array<{ path: string; modified: number; size: number }> = []
+  const loaded = loadProgram(path, {
+    unity,
+    beforeRead: dependencyFile ? (file) => {
+      const stat = statSync(file, { bigint: true })
+      inputs.push({ path: file, modified: Number(stat.mtimeNs / 1_000_000n), size: Number(stat.size) })
+    } : undefined,
+  })
   const unit = loaded.unit
   // loadProgram 内部的 parse 已经把词法与语法诊断合并好了，直接用
   const all = loaded.diags
@@ -408,7 +426,8 @@ function main(argv: string[]): number {
       return dep === undefined ? src : readFileSync(dep, 'utf8')
     }
     console.log('')
-    console.log(formatAll(all, src, sourceFor))
+    const displayed = dependencyFile ? all.map((d) => ({ ...d, file: d.filePath ?? d.file })) : all
+    console.log(formatAll(displayed, src, sourceFor))
   } else {
     console.log('检查通过，没有发现问题。')
   }
@@ -420,7 +439,7 @@ function main(argv: string[]): number {
   }
 
   if (flags.includes('--tokens')) {
-    const real = lex.tokens.filter((t) => t.kind !== 'eof')
+    const real = tokenize(src).tokens.filter((t) => t.kind !== 'eof')
     console.log('')
     console.log(`Token 共 ${real.length} 个：`)
     for (const t of real) {
@@ -435,7 +454,52 @@ function main(argv: string[]): number {
   //   csay a.csay --build  只编译
   //   csay a.csay --check  检查语法、名字、成员和参数数量
   if (flags.includes('--check')) return 0
-  return build(unit, path, !flags.includes('--build'), flags, loaded.files, outputName, runCwd, projectAfterBuild)
+
+  if (flags.includes('--csharp') || unity) {
+    if (!existsSync(BUILD)) mkdirSync(BUILD, { recursive: true })
+    const name = outputName ?? (unity ? process.env.CSAY_OUTPUT_NAME?.trim() || undefined : undefined) ?? basename(path, '.csay')
+    const outPath = join(BUILD, name + '.cs')
+    try {
+      if (unity) {
+        const preludeUnit = loaded.preludeUnit
+        const projectOutput = process.env.CSAY_UNITY_RUNTIME_DIR
+        const runtimeDir = projectOutput === undefined ? BUILD : resolve(projectOutput)
+        const runtimePath = join(runtimeDir, 'CsayUnity运行时.cs')
+        const preludeNames = new Set((preludeUnit?.decls ?? []).map((d) => d.name))
+        const entryName = `Csay入口_${name.replace(/[^\p{L}\p{N}_]/gu, '_')}`
+        const output = new CSharpGen(loaded.entryUnit ?? unit, { unity: true, runtime: false, skipDecls: preludeNames, entryName })
+        const scripts = projectOutput === undefined
+          ? [{ name: basename(outPath), code: output.generate() }]
+          : output.generateUnityFiles()
+        if (preludeUnit !== undefined) {
+          mkdirSync(runtimeDir, { recursive: true })
+          if (projectOutput === undefined || !existsSync(runtimePath)) {
+            writeFileSync(runtimePath, generateCSharp(preludeUnit, { unity: true, entry: false }), 'utf8')
+          }
+        }
+        for (const script of scripts) writeFileSync(join(BUILD, script.name), script.code, 'utf8')
+        if (dependencyFile) writeFileSync(dependencyFile, JSON.stringify({ inputs }), 'utf8')
+        console.log('')
+        console.log(`已生成 Unity 共享运行时：${runtimePath}`)
+        console.log(`已生成 Unity C# 源码：${scripts.map(script => join(BUILD, script.name)).join('、')}`)
+        return 0
+      } else {
+        writeFileSync(outPath, generateCSharp(unit, { unity: false }), 'utf8')
+      }
+    } catch (e) {
+      if (e instanceof CSharpUnsupported) {
+        console.log('')
+        console.log(`C# 后端暂时不支持：${e.message}`)
+        return 1
+      }
+      throw e
+    }
+    console.log('')
+    console.log(`已生成 C# 源码：${outPath}`)
+    return 0
+  }
+
+  return build(unit, path, !flags.includes('--build'), flags, loaded.files, outputName, runCwd, projectAfterBuild, programArgs)
 }
 
 /** exe 比所有源文件新，且编译器和编译选项都没变 */
@@ -450,31 +514,27 @@ function isUpToDate(exePath: string, stampPath: string, want: string, sources: s
   return true
 }
 
-function runExe(exePath: string, cwd?: string): number {
+function runExe(exePath: string, args: string[], cwd?: string): number {
   console.log('---- 运行输出 ----')
-  try {
-    // 由 csay 启动的进程不该在结束时停下来等回车，那是给双击准备的
-    const out = execFileSync(exePath, [], {
-      encoding: 'utf8',
-      cwd,
-      env: { ...process.env, CSAY_NO_PAUSE: '1' },
-    })
-    process.stdout.write(out)
-    if (out !== '' && !out.endsWith('\n')) process.stdout.write('\n')
-    return 0
-  } catch (e) {
-    const err = e as { stdout?: string; stderr?: string; status?: number }
-    if (err.stdout) process.stdout.write(err.stdout)
-    if (err.stderr) process.stderr.write(err.stderr)
-    console.log(`程序退出码：${err.status ?? '未知'}`)
-    return 1
+  const result = spawnSync(exePath, args, {
+    cwd,
+    stdio: 'inherit',
+    env: { ...process.env, CSAY_NO_PAUSE: '1' },
+  })
+  if (result.error !== undefined) {
+    console.error(`程序无法启动：${result.error.message}`)
+  } else if (result.signal !== null) {
+    console.error(`程序因信号 ${result.signal} 退出`)
+  } else if (result.status !== 0) {
+    console.error(`程序退出码：${result.status}`)
   }
+  return result.status ?? 1
 }
 
 function build(
   unit: CompilationUnit, file: string, run: boolean,
   flags: string[], depFiles: string[] = [], outputName?: string, runCwd?: string,
-  afterBuild?: () => boolean,
+  afterBuild?: () => boolean, programArgs: string[] = [],
 ): number {
   if (!existsSync(BUILD)) mkdirSync(BUILD, { recursive: true })
   const stem = outputName ?? basename(file, '.csay')
@@ -491,11 +551,17 @@ function build(
     return 1
   }
 
-  if (flags.includes('--debug')) {
+  if (flags.includes('--debug') || flags.includes('--debugger')) {
     cc = { ...cc, flags: [...cc.flags, '-g'] }
   }
 
-  const stamp = `${cc.name}|${cc.flags.join(' ')}`
+  const stamp = JSON.stringify({
+    entry: file,
+    dependencies: depFiles,
+    compiler: cc.path,
+    flags: cc.flags,
+    debugger: flags.includes('--debugger'),
+  })
 
   // 源码没动、编译器没换，就不重复编译。双击运行时代价是 0.7s，省下来很值。
   if (!flags.includes('--rebuild') && isUpToDate(exePath, stampPath, stamp, [file, ...depFiles])) {
@@ -506,22 +572,22 @@ function build(
       return 0
     }
     console.log(`没改动，直接运行已有程序（${cc.name}）`)
-    return runExe(exePath, runCwd)
+    return runExe(exePath, programArgs, runCwd)
   }
 
   let code: string
   try {
-    code = generate(unit, file, flags.includes('--debug')).code
+    code = generate(unit, file, flags.includes('--debug') || flags.includes('--debugger'), flags.includes('--debugger')).code
   } catch (e) {
     if (e instanceof Unsupported) {
       console.log('')
       console.log(`暂时不支持：${e.message}`)
-      console.log('后端 v1 只覆盖变量、算术、分支、循环、函数、文本与打印。')
       return 1
     }
     throw e
   }
 
+  rmSync(stampPath, { force: true })
   writeFileSync(cPath, code, 'utf8')
 
   if (!existsSync(cc.path)) {
@@ -549,8 +615,8 @@ function build(
   console.log(`已生成：${exePath}  编译器 ${cc.name}${optNote}`)
 
   if (afterBuild !== undefined && !afterBuild()) return 1
-  if (run) return runExe(exePath, runCwd)
+  if (run) return runExe(exePath, programArgs, runCwd)
   return 0
 }
 
-process.exit(main(process.argv))
+process.exitCode = main(process.argv)

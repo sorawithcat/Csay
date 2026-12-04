@@ -131,7 +131,26 @@ function readLayer(path) {
 }
 
 export function loadProgramSources(entry, source) {
-  return loadLayers(entry, source).map((layer) => ({ path: layer.path, text: layer.source }))
+  const layers = loadLayers(entry, source)
+  const publicNames = new Set()
+  for (const layer of layers) {
+    for (const d of layer.unit.decls) if (!(d.modifiers || []).includes('私有')) publicNames.add(d.name)
+    for (const s of layer.unit.stmts) {
+      if (s.kind === 'localFunc' && !(s.modifiers || []).includes('私有')) publicNames.add(s.name)
+    }
+  }
+  return layers.map((layer) => {
+    const hidden = []
+    const globals = []
+    for (const d of layer.unit.decls) {
+      if ((d.modifiers || []).includes('私有') && !publicNames.has(d.name)) hidden.push(d.name)
+    }
+    for (const s of layer.unit.stmts) {
+      if (s.kind === 'localFunc' && (s.modifiers || []).includes('私有') && !publicNames.has(s.name)) hidden.push(s.name)
+      else if (s.kind === 'var') globals.push(s.name)
+    }
+    return { path: layer.path, text: layer.source, private: hidden, globals }
+  })
 }
 
 function loadLayers(entry, entrySource) {

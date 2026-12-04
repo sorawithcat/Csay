@@ -2,7 +2,7 @@
 // 名称是否存在由 checker.ts 负责；这里不重复报未定义名字。
 import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from './ast.ts'
 import { arrangeArguments } from './arguments.ts'
-import { BUILTIN_NAMES } from './stdlib.ts'
+import { BUILTIN_NAMES, STDLIB } from './stdlib.ts'
 import { collectRegionEffects } from './region-effects.ts'
 import type { Diagnostic } from './token.ts'
 
@@ -39,6 +39,7 @@ interface Shape {
   ctor?: { params: Ty[]; modes?: ('ref' | 'out' | null)[]; minArgs: number; maxArgs: number; paramNames?: string[]; defaults?: (Expr | null)[] }
   typeParams?: string[]
   typeConstraints?: Record<string, TypeRef[]>
+  baseRefs?: TypeRef[]
 }
 
 interface FnSig {
@@ -54,6 +55,7 @@ interface FnSig {
 interface Ctx {
   diags: Diagnostic[]
   reported: Set<string>
+  unity: boolean
   shapes: Map<string, Shape>
   funcs: Map<string, FnSig[]>
   thisType: Ty | null
@@ -118,7 +120,10 @@ function addLambdaRefs(e: Expr, bound: Set<string>, out: Set<string>): void {
     case 'string':
       for (const seg of e.segs) if (seg.kind === 'expr') addLambdaRefs(seg.expr, bound, out)
       return
-    case 'binary': addLambdaRefs(e.left, bound, out); addLambdaRefs(e.right, bound, out); return
+    case 'binary':
+      addLambdaRefs(e.left, bound, out)
+      if (e.op !== '是') addLambdaRefs(e.right, bound, out)
+      return
     case 'unary': case 'postfix': addLambdaRefs(e.operand, bound, out); return
     case 'cast': case 'paren': addLambdaRefs(e.expr, bound, out); return
     case 'assign': addLambdaRefs(e.target, bound, out); addLambdaRefs(e.value, bound, out); return
@@ -128,7 +133,8 @@ function addLambdaRefs(e: Expr, bound: Set<string>, out: Set<string>): void {
     case 'byref': addLambdaRefs(e.expr, bound, out); return
     case 'member': addLambdaRefs(e.target, bound, out); return
     case 'index': addLambdaRefs(e.target, bound, out); addLambdaRefs(e.index, bound, out); return
-    case 'new': for (const a of e.args) addLambdaRefs(a, bound, out); return
+    case 'copy': addLambdaRefs(e.target, bound, out); for (const i of e.inits) addLambdaRefs(i.value, bound, out); return
+    case 'new': for (const a of e.args) addLambdaRefs(a, bound, out); for (const i of e.inits ?? []) addLambdaRefs(i.value, bound, out); return
     case 'array': for (const a of e.elems) addLambdaRefs(a, bound, out); return
     case 'lambda': {
       const inner = new Set(bound)
@@ -265,7 +271,7 @@ function checkRegionCtor(name: string, args: Expr[], ctx: Ctx): void {
 }
 
 function isNullTracked(t: Ty | null | undefined): boolean {
-  return t !== undefined && t !== null && (t.startsWith('类:') || t.startsWith('接口:') || t.startsWith('委托:'))
+  return t !== undefined && t !== null && (t.startsWith('类:') || t.startsWith('接口:') || t.startsWith('委托:') || t.startsWith('可空:'))
 }
 
 function withNullScope<T>(ctx: Ctx, fn: () => T): T {
@@ -385,7 +391,7 @@ function walkExprs(e: Expr, fn: (e: Expr) => void): void {
       return
     case 'binary':
       walkExprs(e.left, fn)
-      walkExprs(e.right, fn)
+      if (e.op !== '是') walkExprs(e.right, fn)
       return
     case 'unary':
     case 'postfix':
@@ -417,8 +423,13 @@ function walkExprs(e: Expr, fn: (e: Expr) => void): void {
       walkExprs(e.target, fn)
       walkExprs(e.index, fn)
       return
+    case 'copy':
+      walkExprs(e.target, fn)
+      for (const i of e.inits) walkExprs(i.value, fn)
+      return
     case 'new':
       for (const a of e.args) walkExprs(a, fn)
+      for (const i of e.inits ?? []) walkExprs(i.value, fn)
       return
     case 'cast':
       walkExprs(e.expr, fn)
@@ -509,23 +520,167 @@ function walkStmtExprs(s: Stmt, fn: (e: Expr) => void): void {
   }
 }
 
-function collectNullArgs(unit: CompilationUnit): Map<string, Set<number>> {
+export function collectNullArgs(unit: CompilationUnit): Map<string, Set<number>> {
   const out = new Map<string, Set<number>>()
-  for (const s of unit.stmts) {
-    walkStmtExprs(s, (e) => {
-      if (e.kind !== 'call' || (e.callee.kind !== 'name' && e.callee.kind !== 'member')) return
-      const key = e.callee.kind === 'name' ? e.callee.name : `方法:${e.callee.name}`
-      const set = out.get(key) ?? new Set<number>()
-      for (const [i, a] of e.args.entries()) if (a.kind === 'null') set.add(i)
-      if (set.size > 0) out.set(key, set)
-    })
+  type NState = { vars: Set<string>; fields: Set<string> }
+  const clone = (s: NState): NState => ({ vars: new Set(s.vars), fields: new Set(s.fields) })
+  const intersect = (target: NState, a: NState, b: NState): void => {
+    for (const v of [...target.vars]) if (!a.vars.has(v) || !b.vars.has(v)) target.vars.delete(v)
+    for (const f of [...target.fields]) if (!a.fields.has(f) || !b.fields.has(f)) target.fields.delete(f)
   }
+  const scan = (root: Stmt, owner: string | null): void => {
+    const scanExpr = (e: Expr, st: NState): void => {
+      walkExprs(e, (x) => {
+        if (x.kind !== 'call' || (x.callee.kind !== 'name' && x.callee.kind !== 'member')) return
+        const base = x.callee.kind === 'name' ? x.callee.name : `方法:${x.callee.name}`
+        const names = [base]
+        if (x.callee.kind === 'name' && owner !== null) names.push(`方法:${x.callee.name}`)
+        const keys = owner === null ? names : [...names.map((n) => `${n}@${owner}`), ...names]
+        const nullArg = (a: Expr): boolean => {
+          if (a.kind === 'null') return true
+          if (a.kind === 'name') return st.vars.has(a.name)
+          if (a.kind === 'member') {
+            const key = memberKey(a)
+            return key !== null && st.fields.has(key)
+          }
+          return false
+        }
+        for (const key of keys) {
+          const set = out.get(key) ?? new Set<number>()
+          for (const [i, a] of x.args.entries()) if (nullArg(a)) set.add(i)
+          if (set.size > 0) out.set(key, set)
+        }
+      })
+    }
+    const update = (target: Expr, value: Expr, op: string, st: NState): void => {
+      if (target.kind === 'name') {
+        if (op === '=' && (value.kind === 'null' || (value.kind === 'name' && st.vars.has(value.name)))) st.vars.add(target.name)
+        else st.vars.delete(target.name)
+      } else if (target.kind === 'member') {
+        const key = memberKey(target)
+        if (key === null) return
+        if (op === '=' && (value.kind === 'null' || (value.kind === 'name' && st.vars.has(value.name)))) st.fields.add(key)
+        else st.fields.delete(key)
+      }
+    }
+    const scanStmt = (s: Stmt, st: NState): void => {
+      switch (s.kind) {
+        case 'block':
+          for (const x of s.stmts) scanStmt(x, st)
+          return
+        case 'var':
+          if (s.init !== null) scanExpr(s.init, st)
+          if (s.init !== null && (s.init.kind === 'null' || (s.init.kind === 'name' && st.vars.has(s.init.name)))) st.vars.add(s.name)
+          else st.vars.delete(s.name)
+          return
+        case 'expr':
+          scanExpr(s.expr, st)
+          if (s.expr.kind === 'assign') update(s.expr.target, s.expr.value, s.expr.op, st)
+          return
+        case 'if': {
+          scanExpr(s.cond, st)
+          const tv = clone(st)
+          scanStmt(s.then, tv)
+          const ev = clone(st)
+          if (s.els !== null) scanStmt(s.els, ev)
+          intersect(st, tv, ev)
+          return
+        }
+        case 'while':
+          scanExpr(s.cond, st)
+          scanStmt(s.body, clone(st))
+          return
+        case 'dowhile':
+          scanStmt(s.body, st)
+          scanExpr(s.cond, st)
+          return
+        case 'for':
+          if (s.init !== null) scanStmt(s.init, st)
+          if (s.cond !== null) scanExpr(s.cond, st)
+          for (const x of s.step) scanExpr(x, st)
+          scanStmt(s.body, clone(st))
+          return
+        case 'foreach':
+          scanExpr(s.iter, st)
+          scanStmt(s.body, clone(st))
+          return
+        case 'switch': {
+          scanExpr(s.subject, st)
+          let merged: NState | null = null
+          for (const c of s.clauses) {
+            const cv = clone(st)
+            if (c.label !== null) scanExpr(c.label, cv)
+            for (const x of c.stmts) scanStmt(x, cv)
+            if (merged === null) merged = cv
+            else intersect(merged, merged, cv)
+          }
+          if (merged !== null) {
+            st.vars = merged.vars
+            st.fields = merged.fields
+          }
+          return
+        }
+        case 'return':
+          if (s.value !== null) scanExpr(s.value, st)
+          return
+        case 'throw':
+          scanExpr(s.value, st)
+          return
+        case 'try': {
+          const body = clone(st)
+          scanStmt(s.body, body)
+          for (const c of s.catches) {
+            const cv = clone(st)
+            if (c.filter !== undefined && c.filter !== null) scanExpr(c.filter, cv)
+            scanStmt(c.body, cv)
+            intersect(st, st, cv)
+          }
+          intersect(st, st, body)
+          if (s.fin !== null) scanStmt(s.fin, st)
+          return
+        }
+        case 'region':
+          scanStmt(s.body, st)
+          return
+        case 'using':
+          scanExpr(s.target, st)
+          scanStmt(s.body, st)
+          return
+        case 'localFunc':
+          scanStmt(s.body, { vars: new Set(), fields: new Set() })
+          return
+        default:
+          return
+      }
+    }
+    scanStmt(root, { vars: new Set(), fields: new Set() })
+  }
+  for (const s of unit.stmts) scan(s, null)
+  const collect = (decls: Decl[]): void => {
+    for (const d of decls) {
+      if (d.kind === 'namespace') {
+        collect(d.decls)
+      } else if (d.kind === 'class' || d.kind === 'struct') {
+        const owner = `${d.kind === 'class' ? '类' : '结构'}:${d.name}`
+        for (const m of d.members) {
+          if (m.kind === 'method' && m.body !== null) scan(m.body, owner)
+          else if (m.kind === 'ctor' && m.body !== null) scan(m.body, owner)
+          else if (m.kind === 'prop') for (const a of m.accessors) scan(a.body, owner)
+        }
+      }
+    }
+  }
+  collect(unit.decls)
   return out
 }
 
 function definitelyNull(e: Expr, ctx: Ctx): boolean {
   if (e.kind === 'null') return true
   if (e.kind === 'name') return ctx.nullVars.has(e.name)
+  if (e.kind === 'member') {
+    const key = memberKey(e)
+    return key !== null && ctx.nullFields.has(key)
+  }
   if (e.kind === 'call' && (e.callee.kind === 'name' || e.callee.kind === 'member')) {
     return ctx.nullReturns.get(e.callee.name) === true
   }
@@ -655,11 +810,16 @@ function resolveTypeRef(t: TypeRef, shapes: Map<string, Shape>): Ty | null {  if
     const e = resolveTypeRef(t.elem, shapes)
     return e === null ? null : e + '[]'
   }
+  if (t.kind === 'named' && t.name.endsWith('?')) {
+    if (t.typeArgs.length > 0) return null
+    const base = resolveTypeRef({ ...t, name: t.name.slice(0, -1) }, shapes)
+    return base !== null && isNullableBase(base) ? `可空:${base}` : null
+  }
   if (t.name === '列表' || t.name === '集合' || t.name === '队列' || t.name === '栈') {
     const e = t.typeArgs[0] ? resolveTypeRef(t.typeArgs[0], shapes) : null
     return e === null ? null : `列表:${e}`
   }
-  if (t.name === '表') {
+  if (t.name === '表' || t.name === '字典') {
     const k = t.typeArgs[0] ? resolveTypeRef(t.typeArgs[0], shapes) : null
     const v = t.typeArgs[1] ? resolveTypeRef(t.typeArgs[1], shapes) : null
     if (k === null || v === null) return null
@@ -669,7 +829,7 @@ function resolveTypeRef(t: TypeRef, shapes: Map<string, Shape>): Ty | null {  if
   switch (t.name) {
     case '字节': case '有符号字节': case '短整数': case '无符号短整数':
     case '整数': case '无符号整数': case '长整数': case '无符号长整数':
-    case '浮点数': case '长小数': case '文本': case '字符': case '真假': case '无':
+    case '浮点数': case '长小数': case '十进制': case '文本': case '字符': case '真假': case '无': case '任意':
       return t.name
     case '异常': case '参数异常': case '状态异常': case '文件异常': case '越界异常': case '格式异常':
       return t.name === '异常' ? '异常' : `异常:${t.name}`
@@ -695,7 +855,7 @@ function resolveTypeInShape(t: TypeRef, shape: Shape, shapes: Map<string, Shape>
     const e = t.typeArgs[0] ? resolveTypeInShape(t.typeArgs[0], shape, shapes) : null
     return e === null ? null : `列表:${e}`
   }
-  if (t.name === '表') {
+  if (t.name === '表' || t.name === '字典') {
     const k = t.typeArgs[0] ? resolveTypeInShape(t.typeArgs[0], shape, shapes) : null
     const v = t.typeArgs[1] ? resolveTypeInShape(t.typeArgs[1], shape, shapes) : null
     return k === null || v === null ? null : `表:${k}:${v}`
@@ -756,6 +916,7 @@ function collectShapes(decls: Decl[]): Map<string, Shape> {
         bases: d.bases.flatMap((b) => b.kind === 'named' ? [b.name] : []),
         typeParams: d.typeParams,
         typeConstraints: d.typeConstraints,
+        baseRefs: d.bases,
         fields: new Map(), methods: new Map(), methodOverloads: new Map(), props: new Map(), enumItems: new Set(),
       })
     }
@@ -1063,6 +1224,16 @@ function builtinMember(t: Ty, name: string): BuiltinMember | null {
   const m = table.get(name)
   if (m === undefined) return null
   let params = m.params
+  if (t.startsWith('表:') || t.startsWith('条目:')) {
+    const separator = t.indexOf(':', t.indexOf(':') + 1)
+    const key = t.slice(t.indexOf(':') + 1, separator)
+    const value = t.slice(separator + 1)
+    if (t.startsWith('条目:')) return { ...m, type: name === '键' ? key : value }
+    if (name === '条目') return { ...m, type: `列表:条目:${key}:${value}` }
+    if (name === '取值') return { ...m, params: [key, value], type: value }
+    if (name === '设置') return { ...m, params: [key, value] }
+    if (name === '含' || name === '删除') return { ...m, params: [key] }
+  }
   if (t.startsWith('列表:')) {
     const elem = listElem(t) ?? '?'
     if (name === '追加' || name === '含' || name === '查找' || name === '集合添加' || name === '入队' || name === '入栈') {
@@ -1119,8 +1290,10 @@ function castAllowed(from: Ty, to: Ty): boolean {
   if (from === '整数' && to.startsWith('枚举:')) return true
   if (from.startsWith('枚举:') && to === '整数') return true
   if (from.startsWith('枚举:') && to.startsWith('枚举:')) return true
-  if (to === '文本' && (isInteger(from) || from === '长小数' || from === '浮点数' || from === '真假' || from.startsWith('枚举:'))) return true
+  if (to === '文本' && (isInteger(from) || from === '长小数' || from === '浮点数' || from === '十进制' || from === '真假' || from.startsWith('枚举:'))) return true
   if (from === '文本' && numeric(to)) return true
+  if (from === '任意' && (to === '文本' || numeric(to))) return true
+  if (from === '任意' && to.startsWith('类:')) return true
   if (from === '空' && (to.startsWith('类:') || to.startsWith('接口:'))) return true
   if ((from.startsWith('类:') || from.startsWith('接口:')) && (to.startsWith('类:') || to.startsWith('接口:'))) return true
   return false
@@ -1174,10 +1347,30 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
         return '真假'
       }
       const l = infer(e.left, env, ctx)
+      if (e.op === '是') {
+        if (l !== '任意') err(ctx, `「是」左边必须是 任意，实际是「${l ?? '未知'}」`, e.line, e.col)
+        if (e.right.kind !== 'name') err(ctx, '「是」右边必须是类型名', e.right.line, e.right.col)
+        const names = new Set(['整数', '长小数', '浮点数', '真假', '文本', '字符', '空'])
+        if (e.right.kind === 'name' && !names.has(e.right.name)) {
+          err(ctx, `「是」不支持类型「${e.right.name}」`, e.right.line, e.right.col)
+        }
+        return '真假'
+      }
       const r = infer(e.right, env, ctx)
+      if (e.op === '..') {
+        if (l !== null && !isInteger(l)) err(ctx, `范围左边必须是整数，实际是「${l}」`, e.left.line, e.left.col)
+        if (r !== null && !isInteger(r)) err(ctx, `范围右边必须是整数，实际是「${r}」`, e.right.line, e.right.col)
+        return '列表:整数'
+      }
       if (e.op === '??') {
+        const nb = nullableBaseOf(l ?? '')
+        if (nb !== null) {
+          if (r === nb || r === l || r === '空') return r === nb ? nb : l
+          if (l !== null && r !== null) checkValue(ctx, '?? 右边的值', l, r, e.right.line, e.right.col)
+          return l
+        }
         if (l !== null && !isObjectLike(l)) {
-          err(ctx, `?? 左边必须是类、列表或表，实际是「${l}」`, e.line, e.col)
+          err(ctx, `?? 左边必须是类、列表、表或可空值，实际是「${l}」`, e.line, e.col)
         }
         if (l !== null && r !== null) {
           checkValue(ctx, '?? 右边的值', l, r, e.right.line, e.right.col)
@@ -1187,13 +1380,22 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
       if (['==', '!=', '<', '<=', '>', '>=', '且', '或'].includes(e.op)) {
         if (e.op === '==' || e.op === '!=') {
           const other = l === '空' ? r : r === '空' ? l : null
-          if (other !== null && other !== '空' && !isObjectLike(other)) {
-            err(ctx, `「${other}」不能和 空 比较`, e.line, e.col, '空 目前只能用于类、接口、列表、表、数组、委托和异常')
+          if (other !== null && other !== '空' && !isObjectLike(other) && nullableBaseOf(other) === null) {
+            err(ctx, `「${other}」不能和 空 比较`, e.line, e.col, '空 目前只能用于类、接口、列表、表、数组、委托、异常和可空值')
+          }
+          const lb = nullableBaseOf(l ?? '')
+          const rb = nullableBaseOf(r ?? '')
+          if (other === null && lb !== null && r !== null && r !== lb && rb !== lb) {
+            err(ctx, `可空值「${l}」只能和「${lb}」或 空 比较`, e.line, e.col)
+          }
+          if (other === null && rb !== null && l !== null && l !== rb && lb !== rb) {
+            err(ctx, `可空值「${r}」只能和「${rb}」或 空 比较`, e.line, e.col)
           }
         }
         return '真假'
       }
       if (e.op === '+' && (l === '文本' || r === '文本')) return '文本'
+      if (l === '十进制' || r === '十进制') return '十进制'
       if (l === '长小数' || r === '长小数') return '长小数'
       if (l === '浮点数' || r === '浮点数') return '浮点数'
       if (l === '长整数' || r === '长整数' || l === '无符号长整数' || r === '无符号长整数') return '长整数'
@@ -1258,6 +1460,23 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
       }
       if (e.callee.kind === 'name') {
         const argTypes = e.args.map((a) => infer(a, env, ctx))
+        const name = e.callee.name
+        if (ctx.unity && STDLIB.json.some((builtin) => builtin === name)) {
+          err(ctx, `Unity 模式暂不提供「${name}」`, e.line, e.col)
+          return null
+        }
+        if (e.callee.name === '取可空值') {
+          if (e.args.length !== 1) {
+            err(ctx, '取可空值 需要正好一个参数', e.line, e.col)
+            return null
+          }
+          const base = nullableBaseOf(argTypes[0] ?? '')
+          if (base === null) err(ctx, `取可空值 的参数必须是可空值，实际是「${argTypes[0] ?? '未知'}」`, e.args[0].line, e.args[0].col)
+          else if (e.args[0].kind === 'name' && ctx.nullVars.has(e.args[0].name)) {
+            err(ctx, `可空值「${e.args[0].name}」可能为 空，不能直接取`, e.args[0].line, e.args[0].col, '先用 != 空 判断')
+          }
+          return base
+        }
         const list = ctx.funcs.get(e.callee.name)
         if (list === undefined) {
           const self = ctx.thisType === null ? null : objParts(ctx.thisType)
@@ -1318,14 +1537,6 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           if (b.kind !== 'method') {
             err(ctx, `「${name}」不是方法，不能这样调用`, e.callee.line, e.callee.col)
             return null
-          }
-          if (e.callee.nullSafe && recv.startsWith('表:') && name === '取值') {
-            const rest = recv.slice(2)
-            const vt = rest.slice(rest.indexOf(':') + 1)
-            if (!isNumeric(vt) && vt !== '真假' && vt !== '文本' && !vt.startsWith('列表:') && !vt.startsWith('表:') && !vt.endsWith('[]')) {
-              err(ctx, `?. 表取值不支持值类型 ${vt}`, e.callee.line, e.callee.col)
-              return null
-            }
           }
           if (e.args.some((a) => a.kind === 'named')) {
             err(ctx, `内建方法「${name}」不支持命名参数`, e.callee.line, e.callee.col)
@@ -1570,10 +1781,40 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
       }
       return listElem(t ?? '') ?? (t !== null && t.startsWith('表:') ? t.slice(t.indexOf(':', 2) + 1) : null)
     }
+    case 'copy': {
+      const t = infer(e.target, env, ctx)
+      const p = t === null ? null : objParts(t)
+      if (p === null || p.kind === 'interface') {
+        err(ctx, '只能复制类或结构对象', e.line, e.col)
+        return null
+      }
+      for (const init of e.inits) {
+        const field = ctx.shapes.get(p.name)?.fields.get(init.name)
+        if (field === undefined) {
+          err(ctx, `类型「${p.name}」没有字段「${init.name}」`, init.line, init.col)
+        } else {
+          const value = infer(init.value, env, ctx)
+          if (value !== null) {
+            checkValue(ctx, `字段「${init.name}」的初始值`, field.type, value, init.value.line, init.value.col)
+          }
+        }
+      }
+      return t
+    }
     case 'new': {
       for (const a of e.args) infer(a, env, ctx)
       const t = resolveTypeRef(e.type, ctx.shapes)
       const p = t === null ? null : objParts(t)
+      for (const init of e.inits ?? []) {
+        const value = infer(init.value, env, ctx)
+        if (p === null) continue
+        const field = ctx.shapes.get(p.name)?.fields.get(init.name)
+        if (field === undefined) {
+          err(ctx, `类型「${p.name}」没有字段「${init.name}」`, init.line, init.col)
+        } else if (value !== null) {
+          checkValue(ctx, `字段「${init.name}」的初始值`, field.type, value, init.value.line, init.value.col)
+        }
+      }
       if (p !== null) {
         const s = ctx.shapes.get(p.name)
         if (s?.ctor !== undefined) {
@@ -1655,11 +1896,19 @@ function isInteger(t: Ty): boolean {
 }
 
 function isNumeric(t: Ty): boolean {
-  return isInteger(t) || t === '浮点数' || t === '长小数'
+  return isInteger(t) || t === '浮点数' || t === '长小数' || t === '十进制'
+}
+
+function nullableBaseOf(t: Ty): string | null {
+  return t.startsWith('可空:') ? t.slice(3) : null
+}
+
+function isNullableBase(t: Ty): boolean {
+  return isNumeric(t) || t === '文本' || t === '真假' || t.startsWith('枚举:')
 }
 
 function isObjectLike(t: Ty): boolean {
-  return t.startsWith('类:') || t.startsWith('接口:') || t.startsWith('列表:') || t.startsWith('表:') || t.startsWith('委托:') || t.endsWith('[]') || t === '异常' || t.startsWith('异常:')
+  return t === '任意' || t.startsWith('类:') || t.startsWith('接口:') || t.startsWith('列表:') || t.startsWith('表:') || t.startsWith('委托:') || t.endsWith('[]') || t === '异常' || t.startsWith('异常:')
 }
 
 function isNullSafeResult(t: Ty): boolean {
@@ -1682,6 +1931,11 @@ function isSubtype(ctx: Ctx, src: Ty, dst: Ty, seen = new Set<string>()): boolea
       params.every((p, i) => p === shape.delegateParams![i])
   }
   if (isNumeric(src) && isNumeric(dst)) return true
+  const srcNullable = nullableBaseOf(src)
+  const dstNullable = nullableBaseOf(dst)
+  if (src === '空' && dstNullable !== null) return true
+  if (srcNullable !== null && dstNullable !== null) return srcNullable === dstNullable
+  if (dstNullable !== null && src === dstNullable) return true
   if (src === '空') return isObjectLike(dst)
   if (isNumeric(src) || isNumeric(dst)) return false
 
@@ -1705,6 +1959,10 @@ function isSubtype(ctx: Ctx, src: Ty, dst: Ty, seen = new Set<string>()): boolea
 function checkValue(ctx: Ctx, what: string, dst: Ty | null, src: Ty | null, line: number, col: number): void {
   if (dst === null || src === null) return
   if (dst === '?' || src === '?' || dst.includes('?') || src.includes('?')) return
+  if (dst === '任意' && (src.startsWith('结构:') || src.startsWith('接口:') || src.startsWith('委托:') || src.startsWith('函数:'))) {
+    err(ctx, `${what}是「${src}」，暂时不能放进「任意」`, line, col, '任意 目前支持基本类型、文本、枚举、类对象、数组、列表和表')
+    return
+  }
   if (isSubtype(ctx, src, dst)) return
   err(ctx, `${what}的类型是「${src}」，不能当成「${dst}」使用`, line, col, '检查类型，或先用转换函数显式转换')
 }
@@ -1736,6 +1994,37 @@ function satisfiesGenericConstraint(
   return shape.bases.some((b) => satisfiesGenericConstraint(shapes, shapeTyOf(b, shapes), constraint, seen))
 }
 
+function typeRefKey(t: TypeRef): string {
+  if (t.kind === 'array') return `${typeRefKey(t.elem)}[]`
+  return t.typeArgs.length === 0 ? t.name : `${t.name}<${t.typeArgs.map(typeRefKey).join(',')}>`
+}
+
+function substTypeRef(t: TypeRef, env: Map<string, TypeRef>): TypeRef {
+  if (t.kind === 'array') return { ...t, elem: substTypeRef(t.elem, env) }
+  if (env.has(t.name) && t.typeArgs.length === 0) return substTypeRef(env.get(t.name)!, env)
+  return { ...t, typeArgs: t.typeArgs.map((a) => substTypeRef(a, env)) }
+}
+
+function satisfiesTypeConstraint(
+  shapes: Map<string, Shape>, actual: TypeRef, expected: TypeRef, seen: Set<string> = new Set(),
+): boolean {
+  if (typeRefKey(actual) === typeRefKey(expected)) return true
+  if (actual.kind !== 'named' || expected.kind !== 'named') return false
+  const simple = resolveTypeRef(actual, shapes)
+  if (simple !== null) return satisfiesGenericConstraint(shapes, simple, expected)
+  const shape = shapes.get(actual.name)
+  if (shape === undefined) return true
+  if (shape.baseRefs === undefined) return false
+  const key = typeRefKey(actual)
+  if (seen.has(key)) return false
+  seen.add(key)
+  const env = new Map<string, TypeRef>()
+  ;(shape.typeParams ?? []).forEach((p, i) => {
+    if (actual.typeArgs[i] !== undefined) env.set(p, actual.typeArgs[i])
+  })
+  return shape.baseRefs.some((b) => satisfiesTypeConstraint(shapes, substTypeRef(b, env), expected, seen))
+}
+
 function typeRefLabel(t: TypeRef): string {
   return t.typeArgs.length === 0 ? t.name : `${t.name}<${t.typeArgs.map(typeRefLabel).join(',')}>`
 }
@@ -1746,7 +2035,6 @@ function checkTypeRef(ctx: Ctx, t: TypeRef): void {
     return
   }
   if (t.name === '任意') {
-    err(ctx, `类型「${t.name}」还没有实现`, t.line, t.col, '当前可用的基本类型是 整数、长整数、字节、浮点数、长小数、文本、真假、无')
     return
   }
   for (const a of t.typeArgs) checkTypeRef(ctx, a)
@@ -1755,17 +2043,16 @@ function checkTypeRef(ctx: Ctx, t: TypeRef): void {
     shape.typeParams.forEach((p, i) => {
       const constraints = shape.typeConstraints?.[p] ?? []
       if (constraints.length === 0 || i >= t.typeArgs.length) return
-      const actual = resolveTypeRef(t.typeArgs[i], ctx.shapes)
-      if (actual === null) return
+      const actual = t.typeArgs[i]
       for (const constraint of constraints) {
-        if (!satisfiesGenericConstraint(ctx.shapes, actual, constraint)) {
-          err(ctx, `类型实参「${actual.replace(/^(类|结构|接口|枚举|委托):/, '')}」不满足泛型参数「${p}」的约束「${typeRefLabel(constraint)}」`, t.typeArgs[i].line, t.typeArgs[i].col)
+        if (!satisfiesTypeConstraint(ctx.shapes, actual, constraint)) {
+          err(ctx, `类型实参「${typeRefLabel(actual)}」不满足泛型参数「${p}」的约束「${typeRefLabel(constraint)}」`, actual.line, actual.col)
           return
         }
       }
     })
   }
-  if (t.name !== '表') return
+  if (t.name !== '表' && t.name !== '字典') return
   if (t.typeArgs.length < 2) {
     err(ctx, '表 需要两个类型参数：键类型和值类型', t.line, t.col)
     return
@@ -1775,9 +2062,9 @@ function checkTypeRef(ctx: Ctx, t: TypeRef): void {
   if (k !== null && k !== '文本' && k !== '真假' && !isInteger(k)) {
     err(ctx, `表的键只支持 文本、整数或真假类型，实际是「${k}」`, t.typeArgs[0].line, t.typeArgs[0].col)
   }
-  const nested = v !== null && (v.startsWith('列表:') || v.startsWith('表:') || v.endsWith('[]'))
-  if (v !== null && !nested && !isNumeric(v) && v !== '文本' && v !== '真假') {
-    err(ctx, `表的值只支持基本类型、列表、表或数组，实际是「${v}」`, t.typeArgs[1].line, t.typeArgs[1].col)
+  const composite = v !== null && (v.startsWith('类:') || v.startsWith('列表:') || v.startsWith('表:') || v.endsWith('[]'))
+  if (v !== null && !composite && !isNumeric(v) && v !== '文本' && v !== '真假') {
+    err(ctx, `表的值只支持基本类型、类对象、列表、表或数组，实际是「${v}」`, t.typeArgs[1].line, t.typeArgs[1].col)
   }
 }
 
@@ -2009,7 +2296,8 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       const it = infer(s.iter, env, ctx)
       const inner = new Map(env)
       if (s.elemType !== null) checkTypeRef(ctx, s.elemType)
-      const elem = resolveTypeRef(s.elemType ?? { kind: 'named', name: '整数', typeArgs: [], line: s.line, col: s.col }, ctx.shapes) ?? listElem(it ?? '')
+      const declared = s.elemType === null ? null : resolveTypeRef(s.elemType, ctx.shapes)
+      const elem = declared === null || declared === '条目' ? listElem(it ?? '') ?? declared : declared
       if (elem !== null) inner.set(s.name, elem)
       if (ctx.regionDepth > 0 && isRegionType(elem ?? undefined)) ctx.regionVars.add(s.name)
       checkStmt(s.body, inner, ctx)
@@ -2019,13 +2307,32 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
     }
     case 'switch': {
       const before = new Set(ctx.nullVars)
-      infer(s.subject, env, ctx)
+      const subjectType = infer(s.subject, env, ctx)
       const states: Set<string>[] = []
       ctx.breakStack.push({ loop: false, states: [] })
       for (const c of s.clauses) {
         ctx.nullVars = new Set(before)
         const regionBefore = new Set(ctx.regionVars)
-        if (c.label !== null) infer(c.label, env, ctx)
+        if (c.label !== null) {
+          const range = c.label.kind === 'binary' && c.label.op === '..'
+          if (range) {
+            if (subjectType !== '整数') err(ctx, '只有整数 选择 可以使用范围分支', c.label.line, c.label.col)
+            const left = infer(c.label.left, env, ctx)
+            const right = infer(c.label.right, env, ctx)
+            if (!isInteger(left) || !isInteger(right)) err(ctx, '范围分支的两端必须是整数', c.label.line, c.label.col)
+          } else {
+            const labelType = infer(c.label, env, ctx)
+            if (subjectType === '文本') {
+              if (labelType !== '文本') err(ctx, '文本 选择 的 情况 必须是文本', c.label.line, c.label.col)
+            } else if (subjectType === '整数') {
+              if (!isInteger(labelType)) err(ctx, '整数 选择 的 情况 必须是整数', c.label.line, c.label.col)
+            } else if (subjectType !== null && subjectType.startsWith('枚举:')) {
+              if (labelType !== subjectType) err(ctx, `选择 的 情况 必须是「${subjectType}」`, c.label.line, c.label.col)
+            } else {
+              err(ctx, `选择 不支持「${subjectType ?? '未知'}」类型`, s.subject.line, s.subject.col)
+            }
+          }
+        }
         checkStmt({ kind: 'block', stmts: c.stmts, line: c.line, col: c.col }, new Map(env), ctx)
         restoreRegionVars(ctx, regionBefore)
         states.push(new Set(ctx.nullVars))
@@ -2273,7 +2580,9 @@ function checkMemberDecl(m: Member, env: Map<string, Ty>, ctx: Ctx): void {
       withNullScope(ctx, () => {
         seedNullParams(m.params, ctx)
         if (m.kind === 'method') {
-          const nullArgs = ctx.nullParams.get(`方法:${m.name}`)
+          const ownerKey = ctx.thisType === null ? null : `方法:${m.name}@${ctx.thisType}`
+          const nullArgs = (ownerKey === null ? undefined : ctx.nullParams.get(ownerKey))
+            ?? ctx.nullParams.get(`方法:${m.name}`)
           if (nullArgs !== undefined) {
             for (const i of nullArgs) {
               const p = m.params[i]
@@ -2303,15 +2612,6 @@ function checkDuplicateMembers(members: Member[], ctx: Ctx, kind: 'class' | 'str
     }
     const bothMethods = (prev.kind === 'method' || prev.kind === 'ifaceMethod') && (m.kind === 'method' || m.kind === 'ifaceMethod')
     if (bothMethods) {
-      if (kind === 'interface') {
-        err(ctx, `接口方法「${m.name}」不能重载`, m.line, m.col)
-        continue
-      }
-      const mods = [...(prev.kind === 'method' ? prev.modifiers : []), ...(m.kind === 'method' ? m.modifiers : [])]
-      if (mods.some((x) => x === '虚拟' || x === '覆盖' || x === '抽象')) {
-        err(ctx, `虚拟、覆盖或抽象方法「${m.name}」不能重载`, m.line, m.col)
-        continue
-      }
       const sigKeyOf = (x: Member): string => x.params.map((p) => resolveTypeRef(p.type, ctx.shapes) ?? '?').join('|')
       if (sigKeyOf(prev) === sigKeyOf(m)) {
         err(ctx, `方法「${m.name}」的重载签名重复`, m.line, m.col)
@@ -2334,7 +2634,12 @@ function checkDecl(d: Decl, ctx: Ctx): void {
     for (const [name, m] of s.props) env.set(name, m.type)
     const old = ctx.thisType
     ctx.thisType = `${d.kind === 'class' ? '类' : '结构'}:${d.name}`
-    for (const m of d.members) checkMemberDecl(m, env, ctx)
+    for (const m of d.members) {
+      if (ctx.unity && d.kind === 'struct' && m.kind === 'ctor' && m.params.length === 0) {
+        err(ctx, 'Unity C# 8 不支持显式无参结构构造器', m.line, m.col)
+      }
+      checkMemberDecl(m, env, ctx)
+    }
     ctx.thisType = old
   } else if (d.kind === 'interface') {
     const old = ctx.thisType
@@ -2349,22 +2654,28 @@ function checkDecl(d: Decl, ctx: Ctx): void {
   }
 }
 
-export function checkSemantics(unit: CompilationUnit, extraDecls: Decl[] = [], extraFuncs: Stmt[] = [], regionUnit: CompilationUnit = unit): Diagnostic[] {
+export function checkSemantics(unit: CompilationUnit, extraDecls: Decl[] = [], extraFuncs: Stmt[] = [], regionUnit: CompilationUnit = unit, externalNullParams: Map<string, Set<number>> = new Map(), options: { nullUnit?: CompilationUnit; unity?: boolean } = {}): Diagnostic[] {
   const analysisUnit: CompilationUnit = {
     usings: unit.usings,
     stmts: [...regionUnit.stmts, ...unit.stmts.filter((s) => !regionUnit.stmts.includes(s))],
     decls: [...regionUnit.decls, ...unit.decls.filter((d) => !regionUnit.decls.includes(d))],
   }
+  const nullParams = collectNullArgs(analysisUnit)
+  for (const [key, indexes] of externalNullParams) {
+    const set = nullParams.get(key) ?? new Set<number>()
+    for (const i of indexes) set.add(i)
+    nullParams.set(key, set)
+  }
   const ctx: Ctx = {
-    diags: [], reported: new Set(),
+    diags: [], reported: new Set(), unity: options.unity === true,
     shapes: collectShapes([...extraDecls, ...unit.decls]),
     funcs: new Map(),
     thisType: null,
     retType: null,
     nullVars: new Set(),
     nullFields: new Set(),
-    nullReturns: collectNullReturns(analysisUnit),
-    nullParams: collectNullArgs(analysisUnit),
+    nullReturns: collectNullReturns(options.nullUnit ?? regionUnit),
+    nullParams,
     regionDepth: 0,
     regionVars: new Set(),
     regionEffects: collectRegionEffects(regionUnit),

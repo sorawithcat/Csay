@@ -521,6 +521,16 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 34px 0; }
 
 /* ---------- 静态代码 ---------- */
 
+.unity-note {
+  margin: 16px 0 -8px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg-code);
+  color: var(--text-dim);
+  font-size: 13px;
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+
 .code-static {
   margin: 16px 0 22px;
   padding: 14px 16px;

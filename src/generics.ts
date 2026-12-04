@@ -177,6 +177,10 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
       case 'call': rewriteExpr(e.callee, env); e.args.forEach((x) => rewriteExpr(x, env)); return
       case 'member': rewriteExpr(e.target, env); return
       case 'index': rewriteExpr(e.target, env); rewriteExpr(e.index, env); return
+      case 'copy':
+        rewriteExpr(e.target, env)
+        for (const i of e.inits) rewriteExpr(i.value, env)
+        return
       case 'new':
         e.type = rewriteType(e.type, env)
         e.args.forEach((x) => rewriteExpr(x, env))

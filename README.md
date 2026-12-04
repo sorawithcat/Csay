@@ -1,11 +1,12 @@
 # Csay
 
-Csay 是一门使用中文关键字、语法接近 C# 的静态类型编程语言。源码编译为 C，再生成独立可执行文件，可在 Windows 上直接运行。
+Csay 是一门使用中文关键字、语法接近 C# 的静态类型编程语言。源码编译为 C，再生成独立可执行文件，可在 Windows 上直接运行；也可以用 `--csharp` 生成 C# 源码。
 
 ## 特性
 
 - 中文关键字，可选分号，支持全角标点
 - 数值类型含 `字节`、`短整数`、`整数`、`长整数`、`浮点数`、`长小数`，另有 `字符`、`文本`、`真假`；控制流用 `循环`、`选择`、`情况`
+- 可空值类型 `整数?`、`真假?`、枚举可空等，支持 `空`、`??` 与 `取可空值`
 - 类、属性、单继承、虚拟方法与覆盖、接口与运行时分派，以及普通/静态方法重载
 - 枚举、数组、`列表<T>`、`表<K,V>`，以及列表别名 `集合<T>`/`队列<T>`/`栈<T>`
 - 异常类型与多捕获、`使用` 自动关闭、区域内存分配、保守垃圾回收、文件读写
@@ -16,6 +17,8 @@ Csay 是一门使用中文关键字、语法接近 C# 的静态类型编程语�
 - `--debug` 生成 `#line` 源码映射并传入 `-g`
 - `--format` 按规范格式原地重写源文件
 - `--tokens` / `--print` 查看词法单元与规范化的语法树，便于排查解析问题
+- `--csharp` 生成实验性 C# 源码，覆盖基础类型、类、接口、泛型、异常、数组、JSON、文件、时间和常用控制流
+- `--unity` 生成带 `MonoBehaviour` 和 Unity 生命周期的 C# 脚本
 - 时间、路径、目录操作、环境变量、系统命令与输出捕获、流式文件、文本格式化、大小写/去空白、轻量正则与 JSON 序列化/解析
 - 常用数学/随机函数
 
@@ -23,7 +26,7 @@ Csay 是一门使用中文关键字、语法接近 C# 的静态类型编程语�
 
 ### Windows 一键安装
 
-1. 解压发布包 `Csay-0.2.0-win64.zip`。
+1. 解压 `Csay-0.3.0-win64.zip`。
 2. 双击 `安装Csay.bat`。
 3. 打开新的终端，运行：
 
@@ -34,7 +37,7 @@ csay 你的程序.csay
 安装脚本会：
 
 - 安装到 `%LOCALAPPDATA%\Csay`，不需要管理员权限；
-- 使用系统 Node.js 22+，没有时自动下载便携版；
+- 使用系统 Node.js 22.6 或更高版本，没有兼容版本时自动下载便携版；
 - 把 `csay` 加入用户 PATH；
 - 关联 `.csay` 文件；
 - 创建开始菜单中的编辑器快捷方式。
@@ -58,17 +61,24 @@ csay hello.csay
 ```bat
 csay hello.csay --check    检查语法、名字、成员、参数和类型
 csay hello.csay --build    只生成 exe
+csay hello.csay -- 甲 "乙 丙"    将两个参数交给生成的程序
 csay hello.csay --fast     使用 TCC，编译更快
 csay hello.csay --rebuild  强制重新编译
 csay hello.csay --debug    源码行映射 + -g
 csay hello.csay --format   原地格式化
 csay hello.csay --print    打印语法树还原出的源码
 csay hello.csay --tokens   列出词法单元
+csay hello.csay --csharp   生成实验性 C# 源码
+csay hello.csay --unity    生成 Unity 共享运行时和脚本
 csay --project 目录        按 项目.csayproj 的入口构建
 csay --test [目录]         递归运行测试，默认 tests
 ```
 
 生成的 exe 位于 `build\` 目录。
+
+## 接入 Unity
+
+安装后，在 Csay 安装目录双击 `接入Unity.bat`，选择包含 `Assets` 和 `ProjectSettings` 的 Unity 项目。直接使用源码时，可以双击仓库根目录下的同名脚本。保存 `Assets` 内的 `.csay` 后，组件脚本会在原目录生成。Unity 编译完成后，可以直接把 `.csay` 拖入场景或拖到对象上。 [Unity 使用流程](docs/手册/39-CSharp后端.md#unity-使用流程)
 
 ## 编辑器与文档
 
@@ -117,3 +127,4 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1
 - [文档](docs/手册)
 - [语言规范](docs/语言规范.md)
 - [EBNF 与词法](docs/EBNF与词法-v1.md)
+- [未来计划](docs/未来计划.md)

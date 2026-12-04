@@ -166,6 +166,9 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true) {
       if (lang === 'csay') {
         demoNo++
         out.push(demoBlock(text, title, demoNo))
+      } else if (lang === 'csay-unity') {
+        out.push('<div class="unity-note">Unity 专用示例：用 <code>--unity</code> 生成 C# 脚本，不能在浏览器编辑器里直接运行。</div>')
+        out.push(staticBlock(text, 'csay'))
       } else if (lang === 'csay-static') {
         out.push(staticBlock(text, 'csay'))
       } else if (lang === 'text') {

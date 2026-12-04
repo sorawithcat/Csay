@@ -81,7 +81,12 @@
 
 <div id="projectModal" class="hidden">
   <div class="modal-box">
-    <h3>项目设置</h3>
+    <h3 id="projTitle">项目设置</h3>
+    <div id="projUnity" hidden>
+      <p id="projUnityRoot"></p>
+      <p class="proj-note">Csay 脚本工作区为 Assets。保存后由 Unity 导入，运行和打包也在 Unity 中完成。</p>
+    </div>
+    <div id="projStandalone">
     <div class="proj-form">
       <label for="projName">项目名称</label>
       <input id="projName" placeholder="我的项目">
@@ -109,6 +114,7 @@
     </div>
     <p class="proj-note">入口相对项目目录；输出不含 .exe。多目标每行写“入口=输出”，可加“名称|”前缀。</p>
     <div id="projError" class="proj-error"></div>
+    </div>
     <div class="modal-actions">
       <button id="projCancel">取消</button>
       <button id="projSave" class="ok">保存项目</button>
@@ -213,6 +219,7 @@
 <script src="/editor/core.js"></script>
 <script src="/editor/settings.js"></script>
 <script src="/editor/hints-data.js"></script>
+<script src="/editor/unity-hints.js"></script>
 <script src="/editor/syntax.js"></script>
 <script src="/editor/hints.js"></script>
 <script src="/editor/hover.js"></script>

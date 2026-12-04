@@ -58,7 +58,7 @@ document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hide
 cm.on('change', function () {
   if (loading) return;
   var t = current();
-  if (t) { t.content = cm.getValue(); t.dirty = true; renderTabs(); }
+  if (t && !t.dirty) { t.dirty = true; renderTabs(); }
   scheduleCheck();
   updateCursor();
 });
@@ -92,21 +92,26 @@ window.addEventListener('beforeunload', function (e) {
   for (var i = 0; i < TABS.length; i++) if (TABS[i].dirty) { e.preventDefault(); e.returnValue = ''; return; }
 });
 
-var initial = new URLSearchParams(location.search).get('file') || '';
+var launchParams = new URLSearchParams(location.search);
+var initial = launchParams.get('file') || '';
+var initialWorkspace = launchParams.get('workspace') || '';
 if (!initial) {
-  if (!restoreSession()) {
+  if (initialWorkspace || !restoreSession()) {
     updateTitle();
-    loadTree('');
+    loadTree(initialWorkspace);
   }
 } else {
   fetch('/api/load?file=' + encodeURIComponent(initial))
     .then(function (r) { return r.json(); })
     .then(function (d) {
       if (d.error) { setStatus(d.error, 'err'); loadTree(''); return; }
-      WORKSPACE = d.dir;
-      TREE_ROOT = d.dir;
+      WORKSPACE = d.unityProject ? d.unityProject.assets : d.dir;
+      TREE_ROOT = WORKSPACE;
+      var session = d.unityProject ? readSession() : null;
+      var previous = session && under(session.root, WORKSPACE) && session.files.find(function (file) { return file && file.path === d.file; });
       addTab(d);
-      loadTree(d.dir);
+      if (previous && previous.cursor) cm.setCursor(previous.cursor);
+      loadTree(TREE_ROOT);
     })
     .catch(function (e) { setStatus('编辑器初始化失败：' + e, 'err'); });
 }

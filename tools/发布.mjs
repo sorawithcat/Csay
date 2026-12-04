@@ -9,6 +9,9 @@ const run = (args) => execFileSync(process.execPath, args, { cwd: root, stdio: '
 
 try {
   run([fileURLToPath(new URL('./发布校验.mjs', import.meta.url))])
+  run([fileURLToPath(new URL('./生成Unity补全.mjs', import.meta.url))])
+  run([fileURLToPath(new URL('./检查Unity预置.mjs', import.meta.url))])
+  run([fileURLToPath(new URL('./检查文档示例.mjs', import.meta.url))])
   run([fileURLToPath(new URL('../src/cli.ts', import.meta.url)), '--test', 'tests'])
   console.log('发布前检查通过')
 } catch {

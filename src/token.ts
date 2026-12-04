@@ -110,9 +110,13 @@ export const FULLWIDTH_MAP = new Map<string, { half: string; hint: string }>([
 ])
 
 /** 多字符运算符，按长度降序匹配 */
+export const OPERATORS_3 = new Set<string>([
+  '??=',
+])
+
 export const OPERATORS_2 = new Set<string>([
   '++', '--', '+=', '-=', '*=', '/=', '%=',
-  '==', '!=', '<=', '>=', '&&', '||', '=>', '??', '?.',
+  '==', '!=', '<=', '>=', '&&', '||', '=>', '??', '?.', '..',
 ])
 
 export const OPERATORS_1 = new Set<string>([

@@ -96,6 +96,7 @@ function inferNew(e: Extract<Expr, { kind: 'new' }>, templates: Map<string, Gene
 
 function walkExpr(e: Expr, templates: Map<string, GenericDecl>): void {
   switch (e.kind) {
+    case 'copy': walkExpr(e.target, templates); for (const i of e.inits) walkExpr(i.value, templates); return
     case 'new': inferNew(e, templates); e.args.forEach((a) => walkExpr(a, templates)); return
     case 'string': e.segs.forEach((s) => { if (s.kind === 'expr') walkExpr(s.expr, templates) }); return
     case 'binary': walkExpr(e.left, templates); walkExpr(e.right, templates); return
