@@ -1,4 +1,15 @@
 // Csay 编辑器：代码悬浮
+// 原文和等长的字面量遮罩会交替用于补全与悬浮。
+var sourceScanCache = [];
+
+function sourceScans(text) {
+  var index = sourceScanCache.findIndex(function (entry) { return entry.text === text; });
+  var entry = index < 0 ? { text: text } : sourceScanCache.splice(index, 1)[0];
+  sourceScanCache.unshift(entry);
+  if (sourceScanCache.length > 2) sourceScanCache.pop();
+  return entry;
+}
+
 function normalizeDoc(lines) {
   var text = lines.join('\n');
   text = text.replace(/<\/?(?:summary|remarks|example|returns|param|para)(?:\s[^>]*)?>/g, '');
@@ -13,7 +24,7 @@ function docBefore(text, index) {
     var end = pos - 1;
     var start = text.lastIndexOf('\n', end - 1) + 1;
     var line = text.slice(start, end);
-    var m = /^\s*\/\/\/(?:\s?)(.*)$/.exec(line);
+    var m = /^\s*[/／]{3}(?:\s?)(.*)$/.exec(line);
     if (!m) break;
     lines.unshift(m[1]);
     pos = start;
@@ -22,24 +33,28 @@ function docBefore(text, index) {
 }
 
 function scanEnums(text) {
+  var cache = sourceScans(text);
+  if (cache.enums) return cache.enums;
   var out = {};
-  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部)\s+)*枚举\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*\{([^}]*)\}/g;
+  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部)\s+)*枚举\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)\s*\{([^}]*)\}/gu;
   var m;
   while ((m = re.exec(text)) !== null) {
     var items = [];
     var parts = m[2].split(/[,，\n]/);
     for (var i = 0; i < parts.length; i++) {
       var item = parts[i].replace(/\/\/.*$/, '').trim();
-      if (/^[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*$/.test(item)) items.push(item);
+      if (/^[A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*$/u.test(item)) items.push(item);
     }
     out[m[1]] = items;
   }
-  return out;
+  return cache.enums = out;
 }
 
 function scanTypes(text) {
+  var cache = sourceScans(text);
+  if (cache.types) return cache.types;
   var types = {};
-  var re = /(?:类|结构|接口)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:\s*<([^>]*)>)?/g;
+  var re = /(?:类|结构|接口)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)(?:\s*<([^>]*)>)?/gu;
   var m;
   while ((m = re.exec(text))) {
     var name = m[1];
@@ -72,7 +87,7 @@ function scanTypes(text) {
       var lineStartAbs = bodyStart + bodyOffset;
       bodyOffset += lineText.length + 1;
       if (memberDepth === 0) {
-        var memberRe = /^\s*((?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常)\s+)*)([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:?]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*([（(]|;|=|\{)/;
+        var memberRe = /^\s*((?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常)\s+)*)([A-Za-z_\p{Script=Han}][\w\p{Script=Han}<>,\[\]:?]*)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)\s*([（(]|;|=|\{|$)/u;
         var mm = memberRe.exec(lineText);
         if (mm) {
           var isStatic = /静态/.test(mm[1]);
@@ -118,11 +133,11 @@ function scanTypes(text) {
     types[name] = members;
     re.lastIndex = close + 1;
   }
-  return types;
+  return cache.types = types;
 }
 
 function enclosingClassName(text, pos) {
-  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|密封)\s+)*类\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)[^{]*\{/g;
+  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|密封)\s+)*类\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)[^{]*\{/gu;
   var found = null;
   var m;
   while ((m = re.exec(text)) !== null) {
@@ -144,7 +159,7 @@ function enclosingClassName(text, pos) {
 }
 
 function baseClassName(text, cls) {
-  var re = new RegExp('(?:^|\\n)[ \\t]*(?:(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|密封)\\s+)*类\\s+' + cls + '\\s*:\\s*([A-Za-z_\\u4e00-\\u9fa5][\\w\\u4e00-\\u9fa5]*)');
+  var re = new RegExp('(?:^|\\n)[ \\t]*(?:(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|密封)\\s+)*类\\s+' + cls + '\\s*:\\s*(' + CsayLexical.identifier + ')', 'u');
   var m = re.exec(text);
   return m ? m[1] : null;
 }
@@ -160,16 +175,20 @@ function knownUnityStruct(name) {
   return UNITY_STRUCT_NAMES.indexOf(baseTypeName(name)) >= 0;
 }
 
-function detectReceiverType(text, receiver, pos) {
+function detectReceiverType(text, receiver, pos, scoped) {
   if (!receiver) return null;
   if ((receiver === '自' || receiver === '基') && pos !== undefined) {
     var cls = enclosingClassName(text, pos);
     if (cls) return receiver === '基' ? baseClassName(text, cls) : cls;
   }
+  if (pos !== undefined) {
+    scoped ||= scanVariables(text, pos);
+    if (Object.hasOwn(scoped, receiver)) return scoped[receiver];
+  }
   var types = scanTypes(text);
   if (types[receiver]) return receiver;
   var vars = {};
-  var varRe = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:?]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?:=|;|,|\)|\）)/g;
+  var varRe = /([A-Za-z_\p{Script=Han}][\w\p{Script=Han}<>,\[\]:?]*)[ \t]+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)[ \t]*(?=[=;,)）]|$)/gmu;
   var m;
   var scanText = text.replace(/,\s+/g, ',');
   while ((m = varRe.exec(scanText))) {
@@ -177,7 +196,7 @@ function detectReceiverType(text, receiver, pos) {
     if (types[varType] || TYPE_MEMBERS[baseTypeName(varType)] || HINT_TYPE_NAMES.indexOf(varType) >= 0 || knownUnityType(varType) || knownUnityStruct(varType)) vars[m[2]] = m[1];
   }
   // 函数参数：文本 前缀) / 整数 x,
-  var paramRe = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:?]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?:,|\)|\）)/g;
+  var paramRe = /([A-Za-z_\p{Script=Han}][\w\p{Script=Han}<>,\[\]:?]*)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)\s*(?:,|[)）])/gu;
   while ((m = paramRe.exec(scanText))) {
     var paramType = m[1].replace(/\?$/, '');
     if (types[paramType] || TYPE_MEMBERS[baseTypeName(paramType)] || HINT_TYPE_NAMES.indexOf(paramType) >= 0 || knownUnityType(paramType) || knownUnityStruct(paramType)) vars[m[2]] = m[1];
@@ -247,11 +266,13 @@ function receiverInfoForType(text, typeName) {
   return { typeName: typeName, base: base, members: classMembers(text, types, base), typeParams: types[base]._typeParams || [], staticOnly: false };
 }
 
-function receiverInfo(text, receiver, pos) {
-  var typeName = detectReceiverType(text, receiver, pos);
+function receiverInfo(text, receiver, pos, scoped) {
+  if (!receiver) return null;
+  if (scoped === undefined && pos !== undefined) scoped = scanVariables(text, pos);
+  var typeName = detectReceiverType(text, receiver, pos, scoped);
   if (!typeName) return null;
   var info = receiverInfoForType(text, typeName);
-  if (info) info.staticOnly = receiver === typeName;
+  if (info) info.staticOnly = receiver === typeName && !Object.hasOwn(scoped || {}, receiver);
   return info;
 }
 
@@ -275,10 +296,9 @@ function callResultTypeAt(text, end) {
   if (open < 0) return null;
   var j = open - 1;
   while (j >= 0 && /\s/.test(text.charAt(j))) j--;
-  var nameEnd = j + 1;
-  while (j >= 0 && /[\w\u4e00-\u9fa5]/.test(text.charAt(j))) j--;
-  var name = text.slice(j + 1, nameEnd);
+  var name = csayNameBefore.exec(text.slice(text.lastIndexOf('\n', j) + 1, j + 1))?.[0];
   if (!name) return null;
+  j -= name.length;
 
   // 新 类型(...)
   if (/新\s*$/.test(text.slice(0, j + 1))) return name;
@@ -288,9 +308,7 @@ function callResultTypeAt(text, end) {
   if (/[.．]/.test(text.charAt(k))) {
     var re = k - 1;
     while (re >= 0 && /\s/.test(text.charAt(re))) re--;
-    var recvEnd = re + 1;
-    while (re >= 0 && /[\w\u4e00-\u9fa5]/.test(text.charAt(re))) re--;
-    var recv = text.slice(re + 1, recvEnd);
+    var recv = csayReceiverBefore(text.slice(text.lastIndexOf('\n', re) + 1, re + 1));
     var recvType = recv && detectReceiverType(text, recv, open);
     if (!recvType) {
       var beforeDot = k;
@@ -324,37 +342,41 @@ function callResultTypeAt(text, end) {
 
 // 顶层函数和方法的签名，供代码区悬浮提示使用。
 function scanFunctions(text) {
+  var cache = sourceScans(text);
+  if (cache.functions) return cache.functions;
   var out = {};
-  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部)\s+)*([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:[ \t]*[<＜][^()\r\n（）]*[>＞])?\s*[（(]([^）)]*)[）)]\s*\{/g;
-  var m;
-  while ((m = re.exec(text))) {
-    var start = m.index + (m[0].charAt(0) === '\n' ? 1 : 0);
-    out[m[2]] = { ret: m[1], params: m[3].trim(), doc: docBefore(text, start) };
-  }
-  return out;
+  scanFunctionDecls(text, false).forEach(function (decl) {
+    out[decl.name] = { ret: decl.ret, params: decl.paramsText.trim(), doc: docBefore(text, decl.start) };
+  });
+  return cache.functions = out;
 }
 
 // 函数/方法声明的参数表，带正文范围，用于悬浮参数时显示它属于哪个签名。
-function scanFunctionDecls(text) {
+function scanFunctionDecls(text, includeBody = true) {
+  var cache = sourceScans(text);
+  var key = includeBody ? 'bodyDeclarations' : 'signatures';
+  if (cache[key]) return cache[key];
   var out = [];
-  var re = /(?:^|\n)[ \t]*(?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常|密封|异步)\s+)*([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5<>,\[\]:]*)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:[ \t]*[<＜][^()\r\n（）]*[>＞])?\s*[（(]([^）)]*)[）)]\s*(\{|=>)/g;
+  var re = /(?:^|\n)[ \t]*((?:(?:公开|私有|保护|内部|静态|虚拟|覆盖|抽象|只读|常|密封|异步)[ \t]+)*)(?:([A-Za-z_\p{Script=Han}][\w\p{Script=Han}\[\]:?]*(?:[<＜][^(){};\r\n]*[>＞])?(?:\[\])*)[ \t]+)?([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)(?:[ \t]*[<＜][^()\r\n（）]*[>＞])?\s*[（(]([^）)]*)[）)](\s*)(\{|=>)/gu;
   var m;
   while ((m = re.exec(text)) !== null) {
+    if (!m[2]) {
+      if (HINT_WORDS.includes(m[3])) continue;
+      var parameters = m[4].trim() ? splitParamsText(m[4]) : [];
+      if (parameters.some(function (parameter) { return !/^.+\s+[\p{L}_][\p{L}\p{N}_]*(?:\s*=[\s\S]*)?$/u.test(parameter.trim()); })) continue;
+      if (!m[1] && !m[4].trim() && /[\r\n]/.test(m[5])) continue;
+    }
     var start = m.index + (m[0].charAt(0) === '\n' ? 1 : 0);
-    var nameAt = text.indexOf(m[2], m.index);
-    var openParen = text.indexOf('(', nameAt + m[2].length);
-    var openFull = text.indexOf('（', nameAt + m[2].length);
-    if (openParen < 0 || (openFull >= 0 && openFull < openParen)) openParen = openFull;
+    var closeParen = re.lastIndex - m[6].length - m[5].length - 1;
+    var openParen = text.lastIndexOf('(', closeParen);
+    var openFull = text.lastIndexOf('（', closeParen);
+    openParen = Math.max(openParen, openFull);
     if (openParen < 0) continue;
-    var closeParen = text.indexOf(')', openParen + 1);
-    var closeFull = text.indexOf('）', openParen + 1);
-    if (closeParen < 0 || (closeFull >= 0 && closeFull < closeParen)) closeParen = closeFull;
-    if (closeParen < 0) continue;
     var d = {
-      name: m[2], ret: m[1], paramsText: text.slice(openParen + 1, closeParen),
+      name: m[3], ret: m[2] || '无', paramsText: text.slice(openParen + 1, closeParen),
       start: start, openParen: openParen, closeParen: closeParen, bodyOpen: -1, bodyClose: -1
     };
-    if (m[4] === '{') {
+    if (includeBody && m[6] === '{') {
       var open = text.indexOf('{', closeParen + 1);
       if (open >= 0) {
         var depth = 0, close = -1;
@@ -369,7 +391,7 @@ function scanFunctionDecls(text) {
         d.bodyOpen = open;
         d.bodyClose = close;
       }
-    } else {
+    } else if (includeBody) {
       d.bodyOpen = closeParen + 1;
       d.bodyClose = text.indexOf('\n', closeParen + 1);
       if (d.bodyClose < 0) d.bodyClose = text.length;
@@ -377,7 +399,7 @@ function scanFunctionDecls(text) {
     out.push(d);
     re.lastIndex = closeParen + 1;
   }
-  return out;
+  return cache[key] = out;
 }
 
 function splitParamsText(text) {
@@ -425,10 +447,9 @@ function callArgAt(text, offset) {
     var open = opens[oi];
     var j = open - 1;
     while (j >= 0 && /\s/.test(text.charAt(j))) j--;
-    var end = j + 1;
-    while (j >= 0 && /[A-Za-z_\u4e00-\u9fa5]/.test(text.charAt(j))) j--;
-    var name = text.slice(j + 1, end);
-    if (!name || !/^[A-Za-z_\u4e00-\u9fa5]/.test(name)) continue;
+    var name = csayNameBefore.exec(text.slice(text.lastIndexOf('\n', j) + 1, j + 1))?.[0];
+    if (!name) continue;
+    j -= name.length;
     var isDecl = false;
     for (var di = 0; di < decls.length; di++) {
       if (offset >= decls[di].openParen && offset <= decls[di].closeParen) { isDecl = true; break; }
@@ -438,10 +459,7 @@ function callArgAt(text, offset) {
     var dot = j;
     while (dot >= 0 && /\s/.test(text.charAt(dot))) dot--;
     if (text.charAt(dot) === '.') {
-      var rEnd = dot;
-      var rStart = rEnd - 1;
-      while (rStart >= 0 && /[A-Za-z_\u4e00-\u9fa5]/.test(text.charAt(rStart))) rStart--;
-      receiver = text.slice(rStart + 1, rEnd);
+      receiver = csayReceiverBefore(text.slice(text.lastIndexOf('\n', dot) + 1, dot));
     }
     var index = 0;
     var depth = 0;
@@ -466,7 +484,7 @@ function callArgAt(text, offset) {
 function parseParamAt(paramsText, index) {
   var pieces = splitParamsText(paramsText);
   if (index < 0 || index >= pieces.length) return null;
-  var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:\s*=[\s\S]*)?$/.exec(pieces[index].trim());
+  var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)(?:\s*=[\s\S]*)?$/u.exec(pieces[index].trim());
   if (!pm) return { type: pieces[index].trim(), name: '', mode: '' };
   return { type: pm[2].trim(), name: pm[3], mode: pm[1] || '' };
 }
@@ -524,7 +542,7 @@ function parameterAt(text, word, pos) {
     if (!inSig && !inBody) continue;
     var pieces = splitParamsText(d.paramsText);
     for (var j = 0; j < pieces.length; j++) {
-      var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:\s*=[\s\S]*)?$/.exec(pieces[j].trim());
+      var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)(?:\s*=[\s\S]*)?$/u.exec(pieces[j].trim());
       if (!pm || pm[3] !== word) continue;
       if (best === null || d.start > best.start) {
         best = {
@@ -541,29 +559,29 @@ function parameterAt(text, word, pos) {
 function codeWordAt(editor, pos) {
   var line = editor.getLine(pos.line);
   var ch = Math.min(pos.ch, line.length);
-  var numRe = /-?\d+(?:\.\d+)?/g;
+  var name = csayIdentifierAt(line, ch);
+  if (name) return { ...name, line: line };
+  var numRe = /[-－]?[0-9０-９]+(?:[.．][0-9０-９]+)?/g;
   var nm;
   while ((nm = numRe.exec(line)) !== null) {
-    if (nm.index > 0 && /[\w\u4e00-\u9fa5]/.test(line.charAt(nm.index - 1))) continue;
-    if (nm.index + nm[0].length < line.length && /[\w\u4e00-\u9fa5]/.test(line.charAt(nm.index + nm[0].length))) continue;
     if (ch >= nm.index && ch <= nm.index + nm[0].length) {
-      return { word: nm[0], start: nm.index, end: nm.index + nm[0].length, line: line };
+      return { word: CsayLexical.halfwidthNumber(nm[0]).replace('－', '-'), start: nm.index, end: nm.index + nm[0].length, line: line };
     }
   }
-  if (ch > 0 && !/[\w\u4e00-\u9fa5]/.test(line.charAt(ch - 1)) && !/[\w\u4e00-\u9fa5]/.test(line.charAt(ch))) return null;
-  var start = ch;
-  while (start > 0 && /[\w\u4e00-\u9fa5]/.test(line.charAt(start - 1))) start--;
-  var end = ch;
-  while (end < line.length && /[\w\u4e00-\u9fa5]/.test(line.charAt(end))) end++;
-  if (start === end) return null;
-  return { word: line.slice(start, end), start: start, end: end, line: line };
+  return null;
 }
 
 function allSourceText(editor) {
+  var doc = editor.getDoc();
+  var context = editor.state.csayTab?.sourceContext;
+  var cached = editor.state.csaySourceText;
+  if (cached?.doc === doc && cached.context === context && doc.isClean(cached.generation)) return cached.text;
   var text = editor.getValue();
-  var t = editor.state.csayTab;
-  for (var file of t?.sourceContext?.files || []) text += '\n' + file.text;
-  return editorAnalysisText(text, false);
+  for (var file of context?.files || []) text += '\n' + file.text;
+  if (context?.unityAliasSource) text += '\n' + context.unityAliasSource;
+  text = editorAnalysisText(text, false);
+  editor.state.csaySourceText = { doc: doc, context: context, generation: doc.changeGeneration(), text: text };
+  return text;
 }
 
 function refreshWorkspaceSources(t = current()) {
@@ -583,7 +601,7 @@ function refreshWorkspaceSources(t = current()) {
       for (var name of file.private || []) hidden.add(name);
       globals.push(...(file.globals || []));
     }
-    t.sourceContext = { files: files, hidden: hidden, globals: globals };
+    t.sourceContext = { files: files, hidden: hidden, globals: globals, unityAliasSource: d.unityAliasSource };
     refreshCsayHintSources(t.doc.getEditor());
   }).catch(function () {});
 }
@@ -599,11 +617,11 @@ function codeHoverItem(editor, pos) {
 
   if (dot) {
     var recv = before.replace(/\s+$/, '').slice(0, -1);
-    var recvMatch = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)$/.exec(recv);
+    var receiver = csayReceiverBefore(recv);
     var enums = scanEnums(text);
     var info = null;
-    if (recvMatch) {
-      recv = recvMatch[1];
+    if (receiver) {
+      recv = receiver;
       if (enums[recv] && enums[recv].indexOf(word) >= 0) {
         return { name: word, kind: 'field', typeName: recv, meta: '枚举成员' };
       }
@@ -741,6 +759,13 @@ function showCodeHover(editor, event) {
 function bindEditorAssist(editor) {
   var wrapper = editor.getWrapperElement();
   bindCsayEditing(editor);
+  bindBraceGuides(editor);
+  editor.on('gutterClick', function (_, line, gutter, event) {
+    if (event.button !== 0 || gutter !== 'CodeMirror-linenumbers') return;
+    var end = line < editor.lastLine() ? CodeMirror.Pos(line + 1, 0) : CodeMirror.Pos(line, editor.getLine(line).length);
+    editor.setSelection(CodeMirror.Pos(line, 0), end);
+    editor.focus();
+  });
   editor.on('scroll', function () {
     hideHintTip();
     hideProblemHover();

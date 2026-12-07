@@ -1,6 +1,8 @@
 // Csay 抽象语法树。与 docs/EBNF与词法-v1.md 一一对应。
 // 约定：每个节点都带 line/col（1 基），便于报错定位。
 
+import type { UnityAliasMember } from './unity-aliases.ts'
+
 export interface Base {
   line: number
   col: number
@@ -42,7 +44,7 @@ export type Expr =
   | (Base & { kind: 'call'; callee: Expr; args: Expr[]; overload?: number; typeArgs?: TypeRef[]; listQuery?: true; textQuery?: true })
   | (Base & { kind: 'named'; name: string; value: Expr })
   | (Base & { kind: 'byref'; mode: 'ref' | 'out'; expr: Expr })
-  | (Base & { kind: 'member'; target: Expr; name: string; nullSafe?: boolean })
+  | (Base & { kind: 'member'; target: Expr; name: string; nullSafe?: boolean; unityAlias?: UnityAliasMember })
   | (Base & { kind: 'index'; target: Expr; index: Expr })
   | (Base & { kind: 'new'; type: TypeRef; args: Expr[]; inits?: { name: string; value: Expr; line: number; col: number }[] })
   | (Base & { kind: 'copy'; target: Expr; inits: { name: string; value: Expr; line: number; col: number }[] })
@@ -98,7 +100,7 @@ export type Stmt =
   /** 使用块：离开时调用目标对象的 关闭()，异常路径也会关闭 */
   | (Base & { kind: 'using'; target: Expr; body: Stmt })
   | (Base & {
-    kind: 'localFunc'; modifiers?: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt
+    kind: 'localFunc'; modifiers?: Modifier[]; ret: TypeRef; implicitVoid?: true; name: string; params: Param[]; body: Stmt
     typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]>; genericInstance?: true; genericOrigin?: string
   })
   | (Base & { kind: 'empty' })
@@ -112,10 +114,10 @@ export interface Accessor {
 
 export type Member =
   | (Base & { kind: 'field'; modifiers: Modifier[]; type: TypeRef; name: string; init: Expr | null })
-  | (Base & { kind: 'method'; modifiers: Modifier[]; ret: TypeRef; name: string; params: Param[]; body: Stmt | null; exprBody?: Expr | null; typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]> })
+  | (Base & { kind: 'method'; modifiers: Modifier[]; ret: TypeRef; implicitVoid?: true; name: string; params: Param[]; body: Stmt | null; exprBody?: Expr | null; typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]> })
   | (Base & { kind: 'ctor'; modifiers: Modifier[]; name: string; params: Param[]; baseArgs: Expr[] | null; body: Stmt; exprBody?: Expr | null })
   | (Base & { kind: 'prop'; modifiers: Modifier[]; type: TypeRef; name: string; accessors: Accessor[]; exprBody?: Expr | null })
-  | (Base & { kind: 'ifaceMethod'; ret: TypeRef; name: string; params: Param[] })
+  | (Base & { kind: 'ifaceMethod'; ret: TypeRef; implicitVoid?: true; name: string; params: Param[] })
   | (Base & { kind: 'ifaceProp'; type: TypeRef; name: string; hasGet: boolean; hasSet: boolean })
 
 // ---------------- 顶层声明 ----------------
@@ -131,7 +133,7 @@ export type Decl =
   | (Base & { kind: 'class' | 'struct'; modifiers: Modifier[]; name: string; typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]>; bases: TypeRef[]; members: Member[] })
   | (Base & { kind: 'interface'; modifiers: Modifier[]; name: string; typeParams?: string[]; typeConstraints?: Record<string, TypeRef[]>; bases: TypeRef[]; members: Member[] })
   | (Base & { kind: 'enum'; modifiers: Modifier[]; name: string; items: EnumItem[] })
-  | (Base & { kind: 'delegate'; modifiers: Modifier[]; name: string; params: Param[]; ret: TypeRef })
+  | (Base & { kind: 'delegate'; modifiers: Modifier[]; name: string; params: Param[]; ret: TypeRef; implicitVoid?: true })
   | (Base & { kind: 'namespace'; name: string; decls: Decl[] })
 
 export interface ImportDirective extends Base {

@@ -1,7 +1,7 @@
 // 粗粒度的区域逃逸摘要：判断一个函数/方法会不会把某个参数保存到字段、
 // 容器、返回值或未知调用里。只用于抑制明显安全的区域调用警告，不追求精确。
 
-import type { CompilationUnit, Decl, Expr, Member, Stmt } from './ast.ts'
+import type { CompilationUnit, Decl, Expr, Stmt } from './ast.ts'
 import { BUILTIN_NAMES } from './stdlib.ts'
 
 interface FnInfo {
@@ -12,6 +12,13 @@ interface FnInfo {
 
 type AliasMap = Map<string, Set<number>>
 type Effects = Map<string, Set<number>>
+
+interface EscapeFact {
+  parameter: number
+  summary: Set<number>
+  firstPublication: number
+  callers?: { position: number; parameter: number }[]
+}
 
 function collectFuncs(decls: Decl[], stmts: Stmt[], out: FnInfo[]): void {
   for (const d of decls) {
@@ -50,7 +57,7 @@ function collectLocalFuncs(s: Stmt, out: FnInfo[]): void {
   }
 }
 
-function emptySet(): Set<number> { return new Set() }
+const noAliases: ReadonlySet<number> = new Set<number>()
 
 function mergeInto(dst: AliasMap, src: AliasMap): void {
   for (const [k, v] of src) {
@@ -60,22 +67,27 @@ function mergeInto(dst: AliasMap, src: AliasMap): void {
   }
 }
 
-function aliasesOf(e: Expr, aliases: AliasMap): Set<number> {
+function aliasesOf(e: Expr, aliases: AliasMap): ReadonlySet<number> {
   switch (e.kind) {
-    case 'name': return aliases.get(e.name) ?? emptySet()
+    case 'name': return aliases.get(e.name) ?? noAliases
     case 'paren': case 'cast': return aliasesOf(e.expr, aliases)
-    default: return emptySet()
+    default: return noAliases
   }
 }
 
-function mark(out: Set<number>, s: Set<number>): void {
-  for (const n of s) out.add(n)
-}
-
-function analyze(fn: FnInfo, summaries: Effects, known: Set<string>): Set<number> {
-  const escapes = new Set<number>()
+function analyze(
+  fn: FnInfo, summaries: Effects,
+  onForward: (callee: string, argument: number, parameter: number) => void,
+): Set<number> | undefined {
+  let escapes: Set<number> | undefined
   const aliases: AliasMap = new Map()
   fn.params.forEach((p, i) => aliases.set(p, new Set([i])))
+
+  function mark(sources: ReadonlySet<number>): void {
+    if (sources.size === 0) return
+    escapes ??= new Set()
+    for (const parameter of sources) escapes.add(parameter)
+  }
 
   function walkExpr(e: Expr): void {
     switch (e.kind) {
@@ -88,7 +100,7 @@ function analyze(fn: FnInfo, summaries: Effects, known: Set<string>): Set<number
         if (e.target.kind === 'name') {
           aliases.set(e.target.name, new Set(a))
         } else {
-          mark(escapes, a)
+          mark(a)
           if (e.target.kind === 'member') walkExpr(e.target.target)
           else if (e.target.kind === 'index') { walkExpr(e.target.target); walkExpr(e.target.index) }
         }
@@ -99,14 +111,13 @@ function analyze(fn: FnInfo, summaries: Effects, known: Set<string>): Set<number
         e.args.forEach(walkExpr)
         const name = e.callee.kind === 'name' ? e.callee.name : e.callee.kind === 'member' ? e.callee.name : null
         if (name === null) return
-        const effects = summaries.get(name)
-        e.args.forEach((arg, i) => {
-          const a = aliasesOf(arg, aliases)
-          if (effects !== undefined) {
-            if (effects.has(i)) mark(escapes, a)
-          } else if (!known.has(name) && !BUILTIN_NAMES.has(name)) {
-            mark(escapes, a)
-          }
+        const known = summaries.has(name)
+        if (!known && BUILTIN_NAMES.has(name)) return
+        e.args.forEach((arg, index) => {
+          const sources = aliasesOf(arg, aliases)
+          if (known) {
+            for (const parameter of sources) onForward(name, index, parameter)
+          } else mark(sources)
         })
         return
       }
@@ -163,7 +174,7 @@ function analyze(fn: FnInfo, summaries: Effects, known: Set<string>): Set<number
         aliases.clear(); mergeInto(aliases, before); mergeInto(aliases, merged)
         return
       }
-      case 'return': if (s.value !== null) { walkExpr(s.value); mark(escapes, aliasesOf(s.value, aliases)) } return
+      case 'return': if (s.value !== null) { walkExpr(s.value); mark(aliasesOf(s.value, aliases)) } return
       case 'throw': walkExpr(s.value); return
       case 'try': {
         const before = new Map(aliases)
@@ -188,17 +199,46 @@ function analyze(fn: FnInfo, summaries: Effects, known: Set<string>): Set<number
 export function collectRegionEffects(unit: CompilationUnit): Effects {
   const funcs: FnInfo[] = []
   collectFuncs(unit.decls, unit.stmts, funcs)
-  const known = new Set(funcs.map((f) => f.name))
   const summaries: Effects = new Map()
-  for (let pass = 0; pass < funcs.length + 2; pass++) {
-    let changed = false
-    for (const f of funcs) {
-      const esc = analyze(f, summaries, known)
-      let cur = summaries.get(f.name)
-      if (cur === undefined) { cur = new Set(); summaries.set(f.name, cur) }
-      for (const n of esc) if (!cur.has(n)) { cur.add(n); changed = true }
+  for (const fn of funcs) if (!summaries.has(fn.name)) summaries.set(fn.name, new Set())
+  const byName = new Map<string, (EscapeFact | undefined)[]>()
+  function effectOf(name: string, parameter: number): EscapeFact {
+    let parameters = byName.get(name)
+    if (!parameters) byName.set(name, parameters = [])
+    return parameters[parameter] ??= { parameter, summary: summaries.get(name)!, firstPublication: Infinity }
+  }
+
+  const pending = new Set<EscapeFact>()
+  const roundSize = funcs.length
+  const publicationLimit = (roundSize + 2) * roundSize
+  function publish(effect: EscapeFact, time: number): void {
+    if (time >= publicationLimit || time >= effect.firstPublication) return
+    effect.firstPublication = time
+    effect.summary.add(effect.parameter)
+    pending.add(effect)
+  }
+
+  // 局部别名只取决于函数体。扫描一次，记录实参逃逸会传到哪些形参。
+  funcs.forEach((fn, position) => {
+    if (fn.params.length === 0) return
+    const direct = analyze(fn, summaries, (callee, argument, parameter) => {
+      const effect = effectOf(callee, argument)
+      const callers = effect.callers ??= []
+      callers.push({ position, parameter })
+    })
+    if (direct) for (const parameter of direct) publish(effectOf(fn.name, parameter), position)
+  })
+
+  // 保留原来的扫描顺序和轮次上限。已经经过的调用方要到下一轮才能看到新结果。
+  for (const effect of pending) {
+    pending.delete(effect)
+    if (!effect.callers) continue
+    const position = effect.firstPublication % roundSize
+    const roundStart = effect.firstPublication - position
+    for (const caller of effect.callers) {
+      const nextRound = caller.position > position ? roundStart : roundStart + roundSize
+      publish(effectOf(funcs[caller.position].name, caller.parameter), nextRound + caller.position)
     }
-    if (!changed) break
   }
   return summaries
 }

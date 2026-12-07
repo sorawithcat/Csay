@@ -1,6 +1,6 @@
 {
   "name": "csay",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Csay 语言编译器 —— 中文关键字、编译为原生可执行文件",
@@ -9,7 +9,8 @@
     "bootstrap": "node tools/自举.mjs",
     "release": "node tools/发布.mjs",
     "test:csharp": "node tools/测试CSharp.mjs",
-    "debug": "node tools/调试适配器.mjs"
+    "debug": "node tools/调试适配器.mjs",
+    "build:editor-extensions": "node tools/构建编辑器扩展.mjs"
   },
   "engines": {
     "node": ">=22.6"

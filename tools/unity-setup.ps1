@@ -55,20 +55,8 @@ if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) {
     $cli = $command.Source
 }
 $cliVersion = (& $cli --version | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $cliVersion -notmatch '^Csay (\d+\.\d+\.\d+)$' -or [version]$Matches[1] -lt [version]'0.3.0') {
-    throw "Unity 接入需要能运行的 Csay 0.3.0 或更新版本：$cli"
-}
-
-$hasUgui = $false
-foreach ($file in @('Packages\manifest.json', 'Packages\packages-lock.json')) {
-    $path = Join-Path $project $file
-    if (Test-Path -LiteralPath $path -PathType Leaf) {
-        $dependencies = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).dependencies
-        if ($null -ne $dependencies -and $dependencies.PSObject.Properties['com.unity.ugui']) { $hasUgui = $true }
-    }
-}
-if (-not $hasUgui -and -not (Test-Path -LiteralPath (Join-Path $project 'Packages\com.unity.ugui\package.json') -PathType Leaf)) {
-    Write-Warning '工程清单中未确认 Unity UI（uGUI）。生成脚本前，请在 Unity Package Manager 确认它已启用。'
+if ($LASTEXITCODE -ne 0 -or $cliVersion -notmatch '^Csay (\d+\.\d+\.\d+)$' -or [version]$Matches[1] -lt [version]'0.5.0') {
+    throw "此 Unity 导入器需要能运行的 Csay 0.5.0 或更新版本：$cli"
 }
 
 New-Item -ItemType Directory -Path $settings -Force | Out-Null

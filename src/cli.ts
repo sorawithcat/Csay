@@ -11,24 +11,32 @@
 //   --csharp  生成 C# 源码
 //   --unity   生成 Unity MonoBehaviour 脚本
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, cpSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { resolve, basename, join, relative, dirname } from 'node:path'
+import { resolve, basename, join, relative, dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { tokenize } from './lexer.ts'
-import { printUnit } from './printer.ts'
-import { loadProgram } from './loader.ts'
-import { parse } from './parser.ts'
 import { formatAll } from './diag.ts'
-import { generate, Unsupported } from './codegen.ts'
-import { generateCSharp, CSharpGen, CSharpUnsupported } from './csharp.ts'
 import { findCompiler, compile } from './compiler.ts'
+import { compileNativeBuild, nativeBuildCache, readNativeBuild, recordNativeInput, type NativeBuildCache } from './native-cache.ts'
 import type { CompilationUnit } from './ast.ts'
 import type { Token } from './token.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const BUILD = process.env.CSAY_BUILD_DIR ? resolve(process.env.CSAY_BUILD_DIR) : join(ROOT, 'build')
 const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version as string
+
+interface TestOutput {
+  stdout: string[]
+  stderr: string[]
+  log(message: string): void
+  error(message: string): void
+}
+
+interface BuildContext {
+  directory: string
+  stack: string[]
+  env: NodeJS.ProcessEnv
+  output?: TestOutput
+}
 
 function describe(t: Token): string {
   if (t.kind === 'eof') return '<文件结束>'
@@ -50,7 +58,7 @@ function collectTests(dir: string, out: string[]): void {
   }
 }
 
-function runTests(target: string): number {
+async function runTests(target: string, context: BuildContext): Promise<number> {
   if (!existsSync(target)) {
     console.log(`找不到测试路径：${target}`)
     return 2
@@ -66,17 +74,27 @@ function runTests(target: string): number {
   }
 
   const failures: string[] = []
+  const env = { ...context.env, CSAY_NO_PAUSE: '1' }
   for (const test of tests) {
     const name = relative(process.cwd(), test) || test
-    const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), test, '--fast', '--rebuild'], {
-      encoding: 'utf8',
-      env: { ...process.env, CSAY_NO_PAUSE: '1' },
-    })
-    if (r.status === 0) {
+    const stdout: string[] = []
+    const stderr: string[] = []
+    const output: TestOutput = {
+      stdout, stderr,
+      log: message => stdout.push(message + '\n'),
+      error: message => stderr.push(message + '\n'),
+    }
+    let status = 1
+    try {
+      status = await main([process.execPath, fileURLToPath(import.meta.url), test, '--fast', '--rebuild'], { ...context, env, output })
+    } catch (error) {
+      output.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    }
+    if (status === 0) {
       console.log(`通过  ${name}`)
     } else {
       console.log(`失败  ${name}`)
-      failures.push(`--- ${name} ---\n${(r.stdout ?? '') + (r.stderr ?? '')}`)
+      failures.push(`--- ${name} ---\n${stdout.join('')}${stderr.join('')}`)
     }
   }
 
@@ -90,20 +108,30 @@ function runTests(target: string): number {
   return 0
 }
 
-function compileProjectTarget(
+async function compileProjectTarget(
   dir: string,
   target: { name: string; entry: string; output: string },
   flags: string[],
-): number {
+  context: BuildContext,
+): Promise<number> {
   const path = resolve(dir, target.entry)
+  const cache = flags.includes('--print') || flags.includes('--tokens')
+    ? undefined : prepareNativeCache(context, path, flags, target.output)
+  const cached = cache && !flags.includes('--rebuild') ? readNativeBuild(cache) : undefined
+  if (cache && cached !== undefined) {
+    printChecks(cached)
+    return reuseExecutable(cache.exePath, cache.compiler.name, false)
+  }
   let src: string
   try {
+    if (cache) recordNativeInput(cache, path)
     src = readFileSync(path, 'utf8')
   } catch {
     console.log(`读不到文件：${path}`)
     return 2
   }
   if (flags.includes('--format')) {
+    const [{ parse }, { printUnit }] = await Promise.all([import('./parser.ts'), import('./printer.ts')])
     const formatted = parse(src)
     if (formatted.diags.some((d) => d.severity === 'error')) {
       console.log('')
@@ -114,54 +142,60 @@ function compileProjectTarget(
     console.log(`已格式化：${path}`)
     return 0
   }
-  const lex = tokenize(src)
-  const loaded = loadProgram(path, { unity: flags.includes('--unity') })
+  const { loadProgramSource } = await import('./loader.ts')
+  const loaded = loadProgramSource(path, src, {
+    unity: flags.includes('--unity'),
+    beforeRead: cache ? (file) => { if (file !== path) recordNativeInput(cache, file) } : undefined,
+  })
   const all = loaded.diags
+  let diagnostics: string | null = null
   if (all.length > 0) {
     const sourceFor = (name: string): string => {
       const dep = existsSync(name) ? name : loaded.files.find((f) => basename(f) === name)
-      return dep === undefined ? src : readFileSync(dep, 'utf8')
+      return dep === undefined || dep === path ? src : readFileSync(dep, 'utf8')
     }
-    console.log('')
-    console.log(formatAll(all, src, sourceFor))
-  } else {
-    console.log('检查通过，没有发现问题。')
+    diagnostics = formatAll(all, src, sourceFor)
   }
+  printChecks(diagnostics)
   if (flags.includes('--print')) {
+    const { printUnit } = await import('./printer.ts')
     console.log('')
     console.log('---- 语法树还原 ----')
     console.log(printUnit(loaded.unit))
   }
   if (flags.includes('--tokens')) {
-    const real = lex.tokens.filter((t) => t.kind !== 'eof')
+    const { tokenize } = await import('./lexer.ts')
+    const real = tokenize(src).tokens.filter((t) => t.kind !== 'eof')
     console.log('')
     console.log(`Token 共 ${real.length} 个：`)
     for (const t of real) console.log(`  ${`${t.line}:${t.col}`.padEnd(7)}${t.kind.padEnd(9)}${describe(t)}`)
   }
   if (all.some((d) => d.severity === 'error')) return 1
   if (flags.includes('--check') || flags.includes('--print') || flags.includes('--tokens')) return 0
-  return build(loaded.unit, path, false, flags, loaded.files, target.output, BUILD)
+  return build(context, loaded.unit, path, false, flags, loaded.files, { cache, diagnostics }, target.output, context.directory)
 }
 
-function copyProjectResources(dir: string, resources: string[]): boolean {
+async function copyProjectResources(dir: string, resources: string[], buildDir: string, rebuild: boolean): Promise<boolean> {
   for (const rel of resources) {
-    const src = resolve(dir, rel)
-    const dest = join(BUILD, rel)
-    if (!existsSync(src)) {
+    if (!existsSync(resolve(dir, rel))) {
       console.log(`项目资源不存在：${rel}`)
       return false
     }
-    rmSync(dest, { recursive: true, force: true })
-    mkdirSync(dirname(dest), { recursive: true })
-    cpSync(src, dest, { recursive: true })
   }
-  return true
+  try {
+    const { syncProjectResources } = await import('./project-resources.ts')
+    syncProjectResources(dir, resources, buildDir, rebuild)
+    return true
+  } catch (error) {
+    console.error('项目资源同步失败：' + (error instanceof Error ? error.message : String(error)))
+    return false
+  }
 }
 
-function runProjectHook(command: string, dir: string, label: string): boolean {
+function runProjectHook(command: string, dir: string, label: string, env: NodeJS.ProcessEnv): boolean {
   console.log('')
   console.log(`${label}：${command}`)
-  const r = spawnSync(command, { cwd: dir, shell: true, stdio: 'inherit', env: { ...process.env, CSAY_NO_PAUSE: '1' } })
+  const r = spawnSync(command, { cwd: dir, shell: true, stdio: 'inherit', env: { ...env, CSAY_NO_PAUSE: '1' } })
   if (r.error !== undefined) {
     console.log(`${label}无法启动：${r.error.message}`)
     return false
@@ -174,41 +208,61 @@ function runProjectHook(command: string, dir: string, label: string): boolean {
 }
 
 /** 依赖项目先按顺序构建或检查；每个依赖使用独立 build 目录，避免输出名冲突。 */
-function runDependencyProjects(dir: string, dependencies: string[], flags: string[]): boolean {
+async function runDependencyProjects(dir: string, dependencies: string[], flags: string[], context: BuildContext): Promise<boolean> {
   if (dependencies.length === 0) return true
-  const stack = (process.env.CSAY_PROJECT_STACK ?? '').split(';').filter(Boolean).map((x) => resolve(x))
-  if (stack.some((x) => x === dir)) {
+  if (context.stack.includes(dir)) {
     console.log(`项目依赖出现循环：${dir}`)
     return false
   }
-  const nextStack = [...stack, dir].join(';')
-  for (const dep of dependencies) {
-    if (dep === dir || stack.some((x) => x === dep)) {
-      console.log(`项目依赖出现循环：${dep}`)
-      return false
-    }
-    const key = relative(dir, dep).replace(/\\/g, '/').replace(/\.\./g, 'up').replace(/[^0-9A-Za-z_.-]+/g, '_') || basename(dep)
-    const depBuild = join(BUILD, 'deps', key)
-    console.log('')
-    console.log(`依赖项目：${dep}`)
-    const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--project', dep, ...flags], {
-      cwd: ROOT,
-      stdio: 'inherit',
-      env: { ...process.env, CSAY_NO_PAUSE: '1', CSAY_BUILD_DIR: depBuild, CSAY_PROJECT_STACK: nextStack },
-    })
-    if (r.error !== undefined) {
-      console.log(`依赖项目无法启动：${r.error.message}`)
-      return false
-    }
-    if (r.status !== 0) {
-      console.log(`依赖项目失败，退出码：${r.status ?? '未知'}`)
-      return false
-    }
-  }
-  return true
+  const stack = [...context.stack, dir]
+  const failure = await buildDependencies(dir, dependencies, flags, {
+    ...context, stack, env: { ...context.env, CSAY_PROJECT_STACK: stack.join(';') },
+  })
+  return failure === undefined
 }
 
-function main(argv: string[]): number {
+async function buildDependencies(dir: string, dependencies: string[], flags: string[], context: BuildContext): Promise<string | undefined> {
+  for (const dep of dependencies) {
+    if (dep === dir || context.stack.includes(dep)) {
+      console.log(`项目依赖出现循环：${dep}`)
+      return dep
+    }
+    const key = relative(dir, dep).replace(/\\/g, '/').replace(/\.\./g, 'up').replace(/[^0-9A-Za-z_.-]+/g, '_') || basename(dep)
+    const depBuild = join(context.directory, 'deps', key)
+    console.log('')
+    console.log(`依赖项目：${dep}`)
+    const child: BuildContext = {
+      directory: depBuild,
+      stack: context.stack,
+      env: { ...context.env, CSAY_NO_PAUSE: '1', CSAY_BUILD_DIR: depBuild },
+    }
+    try {
+      const status = await main([process.execPath, process.argv[1], '--project', dep, ...flags], child)
+      if (status === 0) continue
+      console.log(`依赖项目失败，退出码：${status}`)
+      return dep
+    } catch (error) {
+      console.error('依赖项目失败：', error)
+      return dep
+    }
+  }
+  return undefined
+}
+
+async function buildEditorDependencyBatch(manifest: string, context: BuildContext): Promise<number> {
+  const input = JSON.parse(readFileSync(manifest, 'utf8')) as { dir?: unknown; dependencies?: unknown }
+  if (typeof input?.dir !== 'string' || !isAbsolute(input.dir) || !Array.isArray(input.dependencies) ||
+      !input.dependencies.every(path => typeof path === 'string' && isAbsolute(path))) {
+    throw new Error('编辑器依赖清单无效。')
+  }
+  const failure = await buildDependencies(resolve(input.dir), input.dependencies.map(path => resolve(path)), ['--build'], context)
+  if (failure === undefined) return 0
+  writeFileSync(manifest + '.failure', failure, 'utf8')
+  return 1
+}
+
+async function main(argv: string[], context: BuildContext): Promise<number> {
+  const buildDir = context.directory
   const args = argv.slice(2)
   const separator = args.indexOf('--')
   const forwardedArgs = separator < 0 ? [] : args.splice(separator).slice(1)
@@ -234,6 +288,7 @@ function main(argv: string[]): number {
 
   （不带选项）  编译并运行
   --version    显示版本号
+  --lsp        通过标准输入输出启动编辑器语言服务
   --build      只编译成 exe，不运行
   --check      只做语法、名字、成员、参数和类型检查
   --test       运行 tests 目录（或指定目录）里的所有 .csay 测试
@@ -249,7 +304,7 @@ function main(argv: string[]): number {
     return 2
   }
 
-  if (testMode) return runTests(resolve(file ?? 'tests'))
+  if (testMode) return runTests(resolve(file ?? 'tests'), context)
 
   if (projectMode) {
     const dir = resolve(file ?? '.')
@@ -303,11 +358,21 @@ function main(argv: string[]): number {
           console.log(`项目资源必须位于项目目录内：${rel}`)
           return 2
         }
-        if (!existsSync(resolve(dir, rel))) {
+        const normalized = relative(dir, resolve(dir, rel)).replace(/\\/g, '/')
+        if (!normalized || normalized === '..' || normalized.startsWith('../') || normalized.includes(':')) {
+          console.log(`项目资源必须位于项目目录内：${rel}`)
+          return 2
+        }
+        const outputName = process.platform === 'win32' ? normalized.toLowerCase() : normalized
+        if (outputName === 'build' || outputName.startsWith('build/')) {
+          console.log(`项目资源路径不合法：${rel}`)
+          return 2
+        }
+        if (!existsSync(resolve(dir, normalized))) {
           console.log(`项目资源不存在：${rel}`)
           return 2
         }
-        resources.push(rel)
+        resources.push(normalized)
       }
     }
     const targets: Array<{ name: string; entry: string; output: string }> = []
@@ -361,90 +426,109 @@ function main(argv: string[]): number {
     const afterBuild = typeof project.afterBuild === 'string' ? project.afterBuild.trim() : ''
     const dependencyFlags = flags.includes('--check') ? ['--check'] : ['--build']
     for (const f of ['--fast', '--debug', '--rebuild']) if (flags.includes(f)) dependencyFlags.push(f)
-    if (!flags.includes('--format') && !flags.includes('--print') && !flags.includes('--tokens') && !runDependencyProjects(dir, dependencies, dependencyFlags)) return 1
-    if (runBuildHooks && beforeBuild !== '' && !runProjectHook(beforeBuild, dir, '构建前命令')) return 1
-    if (copyResources && !copyProjectResources(dir, resources)) return 2
+    if (!flags.includes('--format') && !flags.includes('--print') && !flags.includes('--tokens') &&
+        !await runDependencyProjects(dir, dependencies, dependencyFlags, context)) return 1
+    if (runBuildHooks && beforeBuild !== '' && !runProjectHook(beforeBuild, dir, '构建前命令', context.env)) return 1
+    if (copyResources && !await copyProjectResources(dir, resources, buildDir, flags.includes('--rebuild'))) return 2
     if (targets.length > 1) {
       let failed = false
       for (const target of targets) {
         console.log(`\n项目目标：${target.name}（${target.entry} -> ${target.output}）`)
-        if (compileProjectTarget(dir, target, flags) !== 0) failed = true
+        if (await compileProjectTarget(dir, target, flags, context) !== 0) failed = true
       }
-      if (!failed && runBuildHooks && afterBuild !== '' && !runProjectHook(afterBuild, dir, '构建后命令')) return 1
+      if (!failed && runBuildHooks && afterBuild !== '' && !runProjectHook(afterBuild, dir, '构建后命令', context.env)) return 1
       return failed ? 1 : 0
     }
     file = resolve(dir, targets[0].entry)
     outputName = targets[0].output
-    runCwd = BUILD
+    runCwd = buildDir
     if (runBuildHooks && afterBuild !== '') {
-      projectAfterBuild = () => runProjectHook(afterBuild, dir, '构建后命令')
+      projectAfterBuild = () => runProjectHook(afterBuild, dir, '构建后命令', context.env)
     }
   }
 
   if (file === undefined) return 2
+  const output = context.output ?? console
 
   const path = resolve(file)
+  const unity = flags.includes('--unity')
+  const formatting = flags.includes('--format')
+  const cache = prepareNativeCache(context, path, flags, outputName)
+  const cached = cache && !flags.some(flag => flag === '--print' || flag === '--tokens' || flag === '--rebuild')
+    ? readNativeBuild(cache) : undefined
+  if (cache && cached !== undefined) {
+    output.log(`文件：${file}`)
+    printChecks(cached, output)
+    if (projectAfterBuild !== undefined && !projectAfterBuild()) return 1
+    return reuseExecutable(cache.exePath, cache.compiler.name, !flags.includes('--build'), programArgs, runCwd, context.output)
+  }
+  const dependencyFile = unity && !formatting ? process.env.CSAY_UNITY_DEPENDENCY_FILE : undefined
+  function inputStamp(file: string) {
+    const stat = statSync(file, { bigint: true })
+    return { path: file, modified: Number(stat.mtimeNs / 1_000_000n), size: Number(stat.size) }
+  }
+  let entryInput: ReturnType<typeof inputStamp> | undefined
   let src: string
   try {
+    if (cache) recordNativeInput(cache, path)
+    if (dependencyFile) entryInput = inputStamp(path)
     src = readFileSync(path, 'utf8')
   } catch {
-    console.log(`读不到文件：${path}`)
+    output.log(`读不到文件：${path}`)
     return 2
   }
 
-  console.log(`文件：${file}`)
+  output.log(`文件：${file}`)
 
-  if (flags.includes('--format')) {
+  if (formatting) {
+    const [{ parse }, { printUnit }] = await Promise.all([import('./parser.ts'), import('./printer.ts')])
     const formatted = parse(src)
     if (formatted.diags.some((d) => d.severity === 'error')) {
-      console.log('')
-      console.log(formatAll(formatted.diags, src))
+      output.log('')
+      output.log(formatAll(formatted.diags, src))
       return 1
     }
     writeFileSync(path, printUnit(formatted.unit).trimEnd() + '\n', 'utf8')
-    console.log(`已格式化：${path}`)
+    output.log(`已格式化：${path}`)
     return 0
   }
 
-  const unity = flags.includes('--unity')
-  const dependencyFile = unity ? process.env.CSAY_UNITY_DEPENDENCY_FILE : undefined
-  const inputs: Array<{ path: string; modified: number; size: number }> = []
-  const loaded = loadProgram(path, {
+  const inputs: ReturnType<typeof inputStamp>[] = []
+  const { loadProgramSource } = await import('./loader.ts')
+  const loaded = loadProgramSource(path, src, {
     unity,
     trackSources: flags.includes('--debugger'),
-    beforeRead: dependencyFile ? (file) => {
-      const stat = statSync(file, { bigint: true })
-      inputs.push({ path: file, modified: Number(stat.mtimeNs / 1_000_000n), size: Number(stat.size) })
-    } : undefined,
+    beforeRead: entryInput ? (file) => { inputs.push(file === path ? entryInput! : inputStamp(file)) }
+      : cache ? (file) => { if (file !== path) recordNativeInput(cache, file) } : undefined,
   })
   const unit = loaded.unit
-  // loadProgram 内部的 parse 已经把词法与语法诊断合并好了，直接用
   const all = loaded.diags
 
+  let diagnostics: string | null = null
   if (all.length > 0) {
     const sourceFor = (name: string): string => {
       const dep = existsSync(name) ? name : loaded.files.find((f) => basename(f) === name)
-      return dep === undefined ? src : readFileSync(dep, 'utf8')
+      return dep === undefined || dep === path ? src : readFileSync(dep, 'utf8')
     }
-    console.log('')
     const displayed = dependencyFile ? all.map((d) => ({ ...d, file: d.filePath ?? d.file })) : all
-    console.log(formatAll(displayed, src, sourceFor))
-  } else {
-    console.log('检查通过，没有发现问题。')
+    diagnostics = formatAll(displayed, src, sourceFor)
   }
+  printChecks(diagnostics, output)
 
   if (flags.includes('--print')) {
-    console.log('')
-    console.log('---- 语法树还原 ----')
-    console.log(printUnit(unit))
+    const { printUnit } = await import('./printer.ts')
+    output.log('')
+    output.log('---- 语法树还原 ----')
+    output.log(printUnit(unit))
   }
 
   if (flags.includes('--tokens')) {
+    const { tokenize } = await import('./lexer.ts')
     const real = tokenize(src).tokens.filter((t) => t.kind !== 'eof')
-    console.log('')
-    console.log(`Token 共 ${real.length} 个：`)
+    output.log('')
+    output.log(`Token 共 ${real.length} 个：`)
     for (const t of real) {
-      console.log(`  ${`${t.line}:${t.col}`.padEnd(7)}${t.kind.padEnd(9)}${describe(t)}`)
+      output.log(`  ${`${t.line}:${t.col}`.padEnd(7)}${t.kind.padEnd(9)}${describe(t)}`)
     }
   }
 
@@ -457,52 +541,74 @@ function main(argv: string[]): number {
   if (flags.includes('--check')) return 0
 
   if (flags.includes('--csharp') || unity) {
-    if (!existsSync(BUILD)) mkdirSync(BUILD, { recursive: true })
+    const { generateCSharp, CSharpUnsupported } = await import('./csharp.ts')
+    if (!existsSync(buildDir)) mkdirSync(buildDir, { recursive: true })
     const name = outputName ?? (unity ? process.env.CSAY_OUTPUT_NAME?.trim() || undefined : undefined) ?? basename(path, '.csay')
-    const outPath = join(BUILD, name + '.cs')
+    const outPath = join(buildDir, name + '.cs')
     try {
       if (unity) {
-        const preludeUnit = loaded.preludeUnit
+        const { emitUnity, readUnityLayout } = await import('./unity-emit.ts')
         const projectOutput = process.env.CSAY_UNITY_RUNTIME_DIR
-        const runtimeDir = projectOutput === undefined ? BUILD : resolve(projectOutput)
-        const runtimePath = join(runtimeDir, 'CsayUnity运行时.cs')
-        const preludeNames = new Set((preludeUnit?.decls ?? []).map((d) => d.name))
-        const entryName = `Csay入口_${name.replace(/[^\p{L}\p{N}_]/gu, '_')}`
-        const output = new CSharpGen(loaded.entryUnit ?? unit, {
-          unity: true, runtime: false, skipDecls: preludeNames, entryName, sourcePath: process.env.CSAY_UNITY_SOURCE_PATH,
+        const layout = readUnityLayout(process.env.CSAY_UNITY_LAYOUT)
+        const { runtimePath, scripts } = emitUnity(loaded, {
+          file: path, name, directory: buildDir,
+          runtimeDirectory: projectOutput === undefined ? undefined : resolve(projectOutput),
+          sourcePath: process.env.CSAY_UNITY_SOURCE_PATH, layout,
         })
-        const scripts = projectOutput === undefined
-          ? [{ name: basename(outPath), code: output.generate() }]
-          : output.generateUnityFiles()
-        if (preludeUnit !== undefined) {
-          mkdirSync(runtimeDir, { recursive: true })
-          if (projectOutput === undefined || !existsSync(runtimePath)) {
-            writeFileSync(runtimePath, generateCSharp(preludeUnit, { unity: true, entry: false }), 'utf8')
-          }
-        }
-        for (const script of scripts) writeFileSync(join(BUILD, script.name), script.code, 'utf8')
-        if (dependencyFile) writeFileSync(dependencyFile, JSON.stringify({ inputs }), 'utf8')
-        console.log('')
-        console.log(`已生成 Unity 共享运行时：${runtimePath}`)
-        console.log(`已生成 Unity C# 源码：${scripts.map(script => join(BUILD, script.name)).join('、')}`)
+        if (dependencyFile) writeFileSync(dependencyFile, JSON.stringify({ inputs, layout: layout ? 1 : 0 }), 'utf8')
+        output.log('')
+        output.log(`已生成 Unity 共享运行时：${runtimePath}`)
+        output.log(`已生成 Unity C# 源码：${scripts.join('、')}`)
         return 0
       } else {
         writeFileSync(outPath, generateCSharp(unit, { unity: false }), 'utf8')
       }
     } catch (e) {
       if (e instanceof CSharpUnsupported) {
-        console.log('')
-        console.log(`C# 后端暂时不支持：${e.message}`)
+        output.log('')
+        output.log(`C# 后端暂时不支持：${e.message}`)
         return 1
       }
       throw e
     }
-    console.log('')
-    console.log(`已生成 C# 源码：${outPath}`)
+    output.log('')
+    output.log(`已生成 C# 源码：${outPath}`)
     return 0
   }
 
-  return build(unit, path, !flags.includes('--build'), flags, loaded.files, outputName, runCwd, projectAfterBuild, programArgs)
+  return build(context, unit, path, !flags.includes('--build'), flags, loaded.files, { cache, diagnostics }, outputName, runCwd, projectAfterBuild, programArgs)
+}
+
+function prepareNativeCache(context: BuildContext, file: string, flags: string[], outputName?: string): NativeBuildCache | undefined {
+  if (flags.some(flag => ['--check', '--format', '--unity', '--csharp', '--debug', '--debugger'].includes(flag))) return undefined
+  const stem = outputName ?? basename(file, '.csay')
+  const exe = join(context.directory, stem + '.exe')
+  if (dirname(exe) !== context.directory) return undefined
+  try {
+    const compiler = findCompiler(undefined, flags.includes('--fast'))
+    return nativeBuildCache(ROOT, file, exe, join(context.directory, stem + '.stamp'), compiler)
+  } catch {
+    return undefined
+  }
+}
+
+function printChecks(diagnostics: string | null, output: Pick<Console, 'log'> = console): void {
+  if (diagnostics === null) output.log('检查通过，没有发现问题。')
+  else {
+    output.log('')
+    output.log(diagnostics)
+  }
+}
+
+function reuseExecutable(exePath: string, compiler: string, run: boolean, args: string[] = [], cwd?: string, capture?: TestOutput): number {
+  const output = capture ?? console
+  if (run) {
+    output.log(`没改动，直接运行已有程序（${compiler}）`)
+    return runExe(exePath, args, cwd, capture)
+  }
+  output.log(`没改动，直接使用已有程序（${compiler}）`)
+  output.log('可执行文件：' + exePath)
+  return 0
 }
 
 /** exe 比所有源文件新，且编译器和编译选项都没变 */
@@ -511,46 +617,54 @@ function isUpToDate(exePath: string, stampPath: string, want: string, sources: s
   if (readFileSync(stampPath, 'utf8') !== want) return false
   const exeTime = statSync(exePath).mtimeMs
   for (const s of sources) {
-    if (!existsSync(s)) return false
-    if (statSync(s).mtimeMs > exeTime) return false
+    const stat = statSync(s, { throwIfNoEntry: false })
+    if (!stat || stat.mtimeMs > exeTime) return false
   }
   return true
 }
 
-function runExe(exePath: string, args: string[], cwd?: string): number {
-  console.log('---- 运行输出 ----')
+function runExe(exePath: string, args: string[], cwd?: string, capture?: TestOutput): number {
+  const output = capture ?? console
+  output.log('---- 运行输出 ----')
   const result = spawnSync(exePath, args, {
     cwd,
-    stdio: 'inherit',
+    encoding: 'utf8',
+    stdio: capture ? 'pipe' : 'inherit',
     env: { ...process.env, CSAY_NO_PAUSE: '1' },
   })
+  if (capture) {
+    capture.stdout.push(result.stdout ?? '')
+    capture.stderr.push(result.stderr ?? '')
+  }
   if (result.error !== undefined) {
-    console.error(`程序无法启动：${result.error.message}`)
+    output.error(`程序无法启动：${result.error.message}`)
   } else if (result.signal !== null) {
-    console.error(`程序因信号 ${result.signal} 退出`)
+    output.error(`程序因信号 ${result.signal} 退出`)
   } else if (result.status !== 0) {
-    console.error(`程序退出码：${result.status}`)
+    output.error(`程序退出码：${result.status}`)
   }
   return result.status ?? 1
 }
 
-function build(
-  unit: CompilationUnit, file: string, run: boolean,
-  flags: string[], depFiles: string[] = [], outputName?: string, runCwd?: string,
+async function build(
+  context: BuildContext, unit: CompilationUnit, file: string, run: boolean,
+  flags: string[], depFiles: string[], check: { cache?: NativeBuildCache; diagnostics: string | null }, outputName?: string, runCwd?: string,
   afterBuild?: () => boolean, programArgs: string[] = [],
-): number {
-  if (!existsSync(BUILD)) mkdirSync(BUILD, { recursive: true })
+): Promise<number> {
+  const buildDir = context.directory
+  const output = context.output ?? console
+  if (!existsSync(buildDir)) mkdirSync(buildDir, { recursive: true })
   const stem = outputName ?? basename(file, '.csay')
-  const cPath = join(BUILD, stem + '.c')
-  const exePath = join(BUILD, stem + '.exe')
-  const stampPath = join(BUILD, stem + '.stamp')
+  const cPath = join(buildDir, stem + '.c')
+  const exePath = join(buildDir, stem + '.exe')
+  const stampPath = join(buildDir, stem + '.stamp')
 
   let cc
   try {
-    cc = findCompiler(undefined, flags.includes('--fast'))
+    cc = check.cache?.compiler ?? findCompiler(undefined, flags.includes('--fast'))
   } catch (e) {
-    console.log('')
-    console.log((e as Error).message)
+    output.log('')
+    output.log((e as Error).message)
     return 1
   }
 
@@ -558,7 +672,7 @@ function build(
     cc = { ...cc, flags: [...cc.flags, '-g'] }
   }
 
-  const stamp = JSON.stringify({
+  const stamp = check.cache ? undefined : JSON.stringify({
     entry: file,
     dependencies: depFiles,
     compiler: cc.path,
@@ -566,61 +680,74 @@ function build(
     debugger: flags.includes('--debugger'),
   })
 
-  // 源码没动、编译器没换，就不重复编译。双击运行时代价是 0.7s，省下来很值。
-  if (!flags.includes('--rebuild') && isUpToDate(exePath, stampPath, stamp, [file, ...depFiles])) {
+  const sources = depFiles[0] === file ? depFiles : [file, ...depFiles]
+  if (!flags.includes('--rebuild') && (check.cache ? readNativeBuild(check.cache) !== undefined
+    : stamp !== undefined && isUpToDate(exePath, stampPath, stamp, sources))) {
     if (afterBuild !== undefined && !afterBuild()) return 1
-    if (!run) {
-      console.log(`没改动，直接使用已有程序（${cc.name}）`)
-      console.log('可执行文件：' + exePath)
-      return 0
-    }
-    console.log(`没改动，直接运行已有程序（${cc.name}）`)
-    return runExe(exePath, programArgs, runCwd)
+    return reuseExecutable(exePath, cc.name, run, programArgs, runCwd, context.output)
   }
 
+  const { generate, Unsupported } = await import('./codegen.ts')
   let code: string
   try {
     const debugging = flags.includes('--debugger')
     code = generate(unit, file, flags.includes('--debug') || debugging, debugging).code
   } catch (e) {
     if (e instanceof Unsupported) {
-      console.log('')
-      console.log(`暂时不支持：${e.message}`)
+      output.log('')
+      output.log(`暂时不支持：${e.message}`)
       return 1
     }
     throw e
   }
 
   rmSync(stampPath, { force: true })
-  writeFileSync(cPath, code, 'utf8')
+  if (!check.cache) writeFileSync(cPath, code, 'utf8')
 
   if (!existsSync(cc.path)) {
-    console.log('')
-    console.log(`找不到 C 编译器：${cc.path}`)
-    console.log('已生成 C 源码，可手动编译：' + cPath)
+    if (check.cache) writeFileSync(cPath, code, 'utf8')
+    output.log('')
+    output.log(`找不到 C 编译器：${cc.path}`)
+    output.log('已生成 C 源码，可手动编译：' + cPath)
     return 1
   }
 
   try {
-    compile(cc, cPath, exePath, BUILD)
+    if (check.cache) compileNativeBuild(check.cache, cPath, code, sources, check.diagnostics, context.env)
+    else compile(cc, cPath, exePath, buildDir, context.env)
   } catch (e) {
     const err = e as { stderr?: string; stdout?: string; message?: string }
-    console.log('')
-    console.log(`编译 C 失败（${cc.name}）：`)
-    console.log(err.stderr ?? err.stdout ?? err.message ?? String(e))
-    console.log('生成的 C 源码保留在：' + cPath)
+    output.log('')
+    output.log(`编译 C 失败（${cc.name}）：`)
+    output.log(err.stderr ?? err.stdout ?? err.message ?? String(e))
+    output.log('生成的 C 源码保留在：' + cPath)
     return 1
   }
 
-  writeFileSync(stampPath, stamp, 'utf8')
+  if (stamp !== undefined) writeFileSync(stampPath, stamp, 'utf8')
 
-  console.log('')
+  output.log('')
   const optNote = cc.optimized ? '（-O2）' : '（未优化）'
-  console.log(`已生成：${exePath}  编译器 ${cc.name}${optNote}`)
+  output.log(`已生成：${exePath}  编译器 ${cc.name}${optNote}`)
 
   if (afterBuild !== undefined && !afterBuild()) return 1
-  if (run) return runExe(exePath, programArgs, runCwd)
+  if (run) return runExe(exePath, programArgs, runCwd, context.output)
   return 0
 }
 
-process.exitCode = main(process.argv)
+const context: BuildContext = {
+  directory: process.env.CSAY_BUILD_DIR ? resolve(process.env.CSAY_BUILD_DIR) : join(ROOT, 'build'),
+  stack: (process.env.CSAY_PROJECT_STACK ?? '').split(';').filter(Boolean).map(x => resolve(x)),
+  env: process.env,
+}
+
+if (process.argv.length === 3 && process.argv[2].startsWith('--editor-dependencies=')) {
+  process.exitCode = await buildEditorDependencyBatch(resolve(process.argv[2].slice('--editor-dependencies='.length)), context)
+}
+else if (process.argv.length === 3 && process.argv[2].startsWith('--unity-batch=')) {
+  console.log('CSAY_UNITY_BATCH_1')
+  const { generateUnityBatch } = await import('./unity-emit.ts')
+  generateUnityBatch(resolve(process.argv[2].slice('--unity-batch='.length)))
+}
+else if (process.argv.length === 3 && process.argv[2] === '--lsp') await import('../tools/语言服务.mjs')
+else process.exitCode = await main(process.argv, context)

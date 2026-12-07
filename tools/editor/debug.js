@@ -146,7 +146,7 @@ function moveDebugBreakpoints(from, to) {
 }
 
 function toggleDebugBreakpoint(t, line) {
-  if (!t || t.preview || t.unityProject) return;
+  if (!t || t.preview || t.unitySource) return;
   changeDebugBreakpoint(t.path, line + 1);
 }
 
@@ -154,7 +154,7 @@ function bindDebugEditor(editor, getTab) {
   editor.state.csayDebugTab = getTab;
   editor.setOption('gutters', ['csay-breakpoints']);
   editor.on('gutterClick', function (_, line, gutter, event) {
-    if (event.button !== 0 || (gutter !== 'csay-breakpoints' && gutter !== 'CodeMirror-linenumbers')) return;
+    if (event.button !== 0 || gutter !== 'csay-breakpoints') return;
     toggleDebugBreakpoint(getTab(), line);
   });
   editor.on('swapDoc', function () {
@@ -315,7 +315,7 @@ async function startEditorDebug() {
   var t = current();
   if (!t) { setStatus('请先打开要调试的 .csay 文件。', 'err'); return; }
   if (t.preview) { setStatus('请选择要调试的 Csay 源文件。'); return; }
-  if (t.unityProject) { setStatus('Unity 脚本请在 Unity 中调试。', 'err'); return; }
+  if (t.unitySource) { setStatus('Unity 脚本请在 Unity 中调试。', 'err'); return; }
   var session = { id: null, revision: 0, stop: 0, input: null, changed: new Set(), timer: 0 };
   debugSession = session;
   debugPhase = 'starting';

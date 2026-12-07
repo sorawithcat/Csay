@@ -2,13 +2,59 @@
 // 只生成语义检查已经通过的程序；遇到尚未覆盖的构造时明确报错，不生成半截代码。
 
 import { UNITY_PRELUDE_FUNCS, UNITY_PRELUDE_TYPES } from './unity-prelude.ts'
+import type { ProjectUnityAliases, UnityAliasMember } from './unity-aliases.ts'
 import { STDLIB } from './stdlib.ts'
+import { builtinCallable, callableTypeError } from './callable-types.ts'
 import type {
   CompilationUnit, Decl, Expr, Member, Modifier, Param, Stmt, TypeRef,
 } from './ast.ts'
 import { posix } from 'node:path'
 
 export class CSharpUnsupported extends Error {}
+
+const HIGH_SURROGATE = /[\uD800-\uDBFF]/
+
+// C# 的标识符扫描按 UTF-16 字符处理。λ 属于 C# 标识符字符，Csay 源码的名称里不会出现它。
+export function csharpIdentifier(name: string): string {
+  if (!HIGH_SURROGATE.test(name)) return name
+  return name.replace(/[\u{10000}-\u{10ffff}]/gu, ch => `λ${ch.codePointAt(0)!.toString(16)}λ`)
+}
+
+function mapChangedItems<T>(items: T[], mapper: (item: T) => T): T[] {
+  let copy: T[] | undefined
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    const mapped = mapper(item)
+    if (mapped !== item) {
+      copy ??= items.slice()
+      copy[i] = mapped
+    }
+  }
+  return copy ?? items
+}
+
+function mapCSharpIdentifiers(node: unknown): unknown {
+  if (node === null || typeof node !== 'object') return node
+  if (Array.isArray(node)) return mapChangedItems(node, mapCSharpIdentifiers)
+  let copy: Record<string, unknown> | undefined
+  const source = node as Record<string, unknown>
+  for (const key of Object.keys(source)) {
+    const value = source[key]
+    let mapped = value
+    if ((key === 'name' || key === 'retType') && typeof value === 'string') mapped = csharpIdentifier(value)
+    else if (key === 'typeParams' && Array.isArray(value)) {
+      mapped = mapChangedItems(value, csharpIdentifier)
+    } else if (key === 'typeConstraints' && value && typeof value === 'object') {
+      const entries = Object.entries(value).map(([name, type]) => [csharpIdentifier(name), mapCSharpIdentifiers(type)] as const)
+      if (entries.some(([name, type]) => (value as Record<string, unknown>)[name] !== type)) mapped = Object.fromEntries(entries)
+    } else mapped = mapCSharpIdentifiers(value)
+    if (mapped !== value) {
+      copy ??= { ...source }
+      copy[key] = mapped
+    }
+  }
+  return copy ?? node
+}
 
 type ClassLike = Extract<Decl, { kind: 'class' | 'struct' | 'interface' }>
 
@@ -63,8 +109,8 @@ const UNITY_TYPES: Record<string, string> = {
   '矩形': 'Rect', '分辨率': 'Resolution',
   '刚体2D': 'Rigidbody2D', '碰撞体2D': 'Collider2D', '盒碰撞体2D': 'BoxCollider2D', '圆碰撞体2D': 'CircleCollider2D', '边碰撞体2D': 'EdgeCollider2D', '胶囊碰撞体2D': 'CapsuleCollider2D', '多边形碰撞体2D': 'PolygonCollider2D', '复合碰撞体2D': 'CompositeCollider2D', '效应器2D': 'Effector2D', '平台效应器2D': 'PlatformEffector2D', '区域效应器2D': 'AreaEffector2D', '点效应器2D': 'PointEffector2D', '浮力效应器2D': 'BuoyancyEffector2D', '表面效应器2D': 'SurfaceEffector2D', '效应器力模式2D': 'EffectorForceMode2D', '效应器选择2D': 'EffectorSelection2D', '胶囊方向2D': 'CapsuleDirection2D', '复合几何类型': 'CompositeCollider2D.GeometryType', '复合生成类型': 'CompositeCollider2D.GenerationType', '刚体插值2D': 'RigidbodyInterpolation2D', '碰撞检测2D': 'CollisionDetectionMode2D', '碰撞2D': 'Collision2D',
   '刚体': 'Rigidbody', '恒定力': 'ConstantForce', '关节体': 'UnityEngine.ArticulationBody', '细节层次组': 'LODGroup', '关节类型': 'UnityEngine.ArticulationJointType', '碰撞体': 'Collider', '轮碰撞体': 'WheelCollider', '关节': 'Joint', '铰链关节': 'HingeJoint', '弹簧关节': 'SpringJoint', '固定关节': 'FixedJoint', '角色关节': 'CharacterJoint', '可配置关节': 'ConfigurableJoint', '关节2D': 'Joint2D', '距离关节2D': 'DistanceJoint2D', '弹簧关节2D': 'SpringJoint2D', '铰链关节2D': 'HingeJoint2D', '滑动关节2D': 'SliderJoint2D', '车轮关节2D': 'WheelJoint2D', '固定关节2D': 'FixedJoint2D', '盒碰撞体': 'BoxCollider', '球碰撞体': 'SphereCollider', '胶囊碰撞体': 'CapsuleCollider', '碰撞': 'Collision', '渲染器': 'Renderer', '相机': 'Camera',
-  '物理材质': 'PhysicMaterial',
-  '物理材质2D': 'PhysicsMaterial2D', '摩擦组合': 'PhysicMaterialCombine',
+  '物理材质': 'CsayPhysicsMaterial',
+  '物理材质2D': 'PhysicsMaterial2D', '摩擦组合': 'CsayPhysicsMaterialCombine',
   '动画器': 'Animator', '动画曲线': 'AnimationCurve', '音源': 'AudioSource', '地形': 'Terrain', '地形数据': 'TerrainData', '地形碰撞体': 'TerrainCollider', '风区': 'WindZone', '天空盒': 'Skybox', '场景加载': 'AsyncOperation', '四元数': 'Quaternion', '角色控制器': 'CharacterController', '碰撞标志': 'UnityEngine.CollisionFlags', '导航代理': 'UnityEngine.AI.NavMeshAgent', '导航障碍': 'UnityEngine.AI.NavMeshObstacle', '避障类型': 'UnityEngine.AI.ObstacleAvoidanceType', '导航障碍形状': 'UnityEngine.AI.NavMeshObstacleShape', '音频片段': 'AudioClip', '字体': 'Font',
   '灯光': 'Light', '画布组': 'CanvasGroup', '矩形变换': 'RectTransform', '光斑': 'Flare',
   '精灵': 'Sprite', '精灵渲染器': 'SpriteRenderer', '粒子系统': 'ParticleSystem', '线段渲染器': 'LineRenderer', '轨迹渲染器': 'TrailRenderer', '材质': 'Material', '材质属性块': 'MaterialPropertyBlock', '着色器': 'Shader', '资源包': 'UnityEngine.AssetBundle', '纹理': 'Texture', '纹理2D': 'Texture2D', '渲染纹理': 'RenderTexture', '渲染纹理格式': 'UnityEngine.RenderTextureFormat', '网格': 'Mesh', '网格过滤器': 'MeshFilter', '网格渲染器': 'MeshRenderer', '蒙皮网格渲染器': 'SkinnedMeshRenderer', '布料': 'UnityEngine.Cloth', '包围盒': 'Bounds', '网格碰撞体': 'MeshCollider',
@@ -367,7 +413,7 @@ const UNITY_ENUM_MEMBERS: Record<string, [string, Record<string, string>]> = {
   '导航障碍形状': ['UnityEngine.AI.NavMeshObstacleShape', {
     '胶囊': 'Capsule', '盒': 'Box',
   }],
-  '摩擦组合': ['UnityEngine.PhysicMaterialCombine', {
+  '摩擦组合': ['CsayPhysicsMaterialCombine', {
     '平均': 'Average', '最小': 'Minimum', '乘': 'Multiply', '最大': 'Maximum',
   }],
   '胶囊方向2D': ['UnityEngine.CapsuleDirection2D', {
@@ -440,6 +486,11 @@ export interface CSharpOptions {
   entryName?: string
   /** Unity 工程内的 .csay 路径，用于将 C# 编译诊断映射回源码。 */
   sourcePath?: string
+  /** Unity 工程中的程序集各自拥有一组顶层声明。 */
+  unityGlobals?: string
+  unityImports?: string[]
+  unityUi?: boolean
+  unityAliases?: ProjectUnityAliases['types']
 }
 
 function isInterface(decl: Decl): boolean {
@@ -465,17 +516,23 @@ export class CSharpGen {
   private constFields = new Map<string, Expr>()
   private memberTypes = new Map<string, TypeRef>()
   private localTypes = new Map<string, TypeRef>()
+  private expressionTypes?: WeakMap<Expr, string | null>
   private captureAliases = new Map<string, string>()
   private captureSeq = 0
   private suppressCapture = false
   private unity: boolean
   private emitRuntimeCode: boolean
   private emitEntryCode: boolean
+  private unityGlobals: string
+  private unityImports: string[]
+  private unityUi: boolean
+  private unityAliases: ProjectUnityAliases['types'] | undefined
   private skipDecls: Set<string>
   private entryName: string
   private sourcePath: string | undefined
   private captured = false
   private fresh = 0
+  private emittedLambdas = 0
 
   private funcParams = new Map<string, TypeRef[][]>()
   private genericFunctionReturns = new Map<string, TypeRef>()
@@ -484,12 +541,18 @@ export class CSharpGen {
   private ctorDefaults = new Map<string, (Expr | null)[][]>()
 
   constructor(unit: CompilationUnit, options: CSharpOptions = {}) {
+    unit = mapCSharpIdentifiers(unit) as CompilationUnit
     this.unit = unit
     this.unity = options.unity === true
     this.emitRuntimeCode = options.runtime !== false
     this.emitEntryCode = options.entry !== false
-    this.skipDecls = options.skipDecls ?? new Set()
-    this.entryName = options.entryName ?? 'Csay入口'
+    this.unityGlobals = options.unityGlobals ?? 'Csay全局'
+    this.unityImports = options.unityImports ?? []
+    this.unityUi = options.unityUi !== false
+    this.unityAliases = this.unity && options.unityAliases
+      ? new Map([...options.unityAliases].map(([name, alias]) => [csharpIdentifier(name), alias])) : undefined
+    this.skipDecls = new Set([...(options.skipDecls ?? [])].map(csharpIdentifier))
+    this.entryName = csharpIdentifier(options.entryName ?? 'Csay入口')
     this.sourcePath = options.sourcePath && !/["\r\n]/.test(options.sourcePath) ? options.sourcePath : undefined
     for (const s of unit.stmts) {
       if (s.kind !== 'localFunc') continue
@@ -521,9 +584,6 @@ export class CSharpGen {
             list.push(m.params.map((p) => p.def))
             this.ctorDefaults.set(d.name, list)
           }
-        }
-        this.methodParams.set(d.name, methods)
-        for (const m of d.members) {
           if (m.kind === 'field') this.memberTypes.set(m.name, m.type)
           else if (m.kind === 'method' || m.kind === 'ifaceMethod') this.memberTypes.set(m.name, m.ret)
           else if (m.kind === 'prop' || m.kind === 'ifaceProp') this.memberTypes.set(m.name, m.type)
@@ -531,6 +591,7 @@ export class CSharpGen {
             this.constFields.set(m.name, m.init)
           }
         }
+        this.methodParams.set(d.name, methods)
       }
     }
     // 限定名只保留最后一段；Csay 的声明在语义层已经保证同名不冲突。
@@ -571,8 +632,20 @@ export class CSharpGen {
     this.push('using System.Diagnostics;')
     if (this.unity) this.push('#endif')
     this.push('using System.Runtime.InteropServices;')
-    if (this.unity) this.push('using UnityEngine;')
-    if (this.unity && this.emitEntryCode) this.push('using static Csay全局;')
+    if (this.unity) {
+      this.push('using UnityEngine;')
+      this.push('#if UNITY_6000_0_OR_NEWER || UNITY_7000_0_OR_NEWER')
+      this.push('using CsayPhysicsMaterial = UnityEngine.PhysicsMaterial;')
+      this.push('using CsayPhysicsMaterialCombine = UnityEngine.PhysicsMaterialCombine;')
+      this.push('#else')
+      this.push('using CsayPhysicsMaterial = UnityEngine.PhysicMaterial;')
+      this.push('using CsayPhysicsMaterialCombine = UnityEngine.PhysicMaterialCombine;')
+      this.push('#endif')
+    }
+    if (this.unity && this.emitEntryCode) {
+      this.push(`using static ${this.unityGlobals};`)
+      for (const imported of this.unityImports) this.push(`using static ${imported};`)
+    }
     this.push('')
   }
 
@@ -642,7 +715,7 @@ export class CSharpGen {
 
   private isDelegateType(t: string | null): boolean {
     const name = (t ?? '').replace(/^委托:/, '')
-    return this.typeKind.get(name) === 'delegate'
+    return this.typeKind.get(name) === 'delegate' || /^global::System\.(?:Action|Func)(?:<|$)/.test(name)
   }
 
   private isInterfaceType(t: string | null): boolean {
@@ -661,8 +734,18 @@ export class CSharpGen {
       return `${base}?`
     }
     const name = this.typeName.get(t.name) ?? t.name.split('.').pop() ?? t.name
+    const signature = builtinCallable(t, this.typeKind.has(name))
+    if (signature) {
+      const invalid = callableTypeError(signature)
+      if (invalid) throw new CSharpUnsupported(invalid)
+      const args = signature.params.map((p) => this.resolveType(p))
+      if (signature.kind === 'Func') args.push(this.resolveType(signature.ret))
+      return `global::System.${signature.kind}${args.length ? '<' + args.join(', ') + '>' : ''}`
+    }
     if (this.unity && UNITY_TYPES[name] !== undefined) return UNITY_TYPES[name]
     if (this.unity && UNITY_ENUM_MEMBERS[name] !== undefined) return UNITY_ENUM_MEMBERS[name][0]
+    const unityAlias = this.unityAliases?.get(name)
+    if (unityAlias) return `global::${unityAlias.nativeType}`
     if (PRIM[name] !== undefined) return PRIM[name]
     if (this.genericTypes.has(t.name) && t.typeArgs.length === 0) {
       throw new CSharpUnsupported(`暂不支持省略泛型类型实参「${t.name}」`)
@@ -674,7 +757,7 @@ export class CSharpGen {
       return `${container}<${t.typeArgs.map((x) => this.resolveType(x)).join(', ')}>`
     }
     if (t.name === '任意') return 'object'
-    if (t.name === '函数' || t.name === '条目') {
+    if (t.name === '条目') {
       throw new CSharpUnsupported(`C# 后端暂不支持类型「${t.name}」`)
     }
     const args = t.typeArgs.length === 0
@@ -730,21 +813,28 @@ export class CSharpGen {
 
   private params(params: Param[]): string {
     return params.map((p) => {
-      this.localTypes.set(p.name, p.type)
+      this.setLocalType(p.name, p.type)
       const mode = p.mode === 'ref' ? 'ref ' : p.mode === 'out' ? 'out ' : ''
       const def = p.def === null ? '' : ` = ${this.expr(p.def)}`
       return `${mode}${this.resolveType(p.type)} ${p.name}${def}`
     }).join(', ')
   }
 
-  private arg(a: Expr, expected?: string): string {
+  private setLocalType(name: string, type: TypeRef): void {
+    if (this.localTypes.get(name) === type) return
+    this.localTypes.set(name, type)
+    this.expressionTypes = undefined
+  }
+
+  private arg(a: Expr, expected?: string, rendered?: string): string {
     if (a.kind === 'named') return `${a.name}: ${this.expr(a.value, expected)}`
     if (a.kind === 'byref') return `${a.mode === 'ref' ? 'ref' : 'out'} ${this.expr(a.expr)}`
-    const value = this.expr(a, expected)
+    const value = rendered === undefined || a.kind === 'int' || a.kind === 'float' || a.kind === 'array'
+      ? this.expr(a, expected) : rendered
     if (expected === 'Csay十进制') {
       const type = this.exprType(a)
       if (type === 'Csay十进制') return value
-      if (a.kind === 'float' || a.kind === 'int') return this.expr(a, 'Csay十进制')
+      if (a.kind === 'float' || a.kind === 'int') return value
       if (type === 'double' || type === 'float') return `Csay十进制.从双精度(${value})`
       return `Csay十进制.从长((long)(${value}))`
     }
@@ -1937,7 +2027,8 @@ export class CSharpGen {
       this.push('')
     }
     if (this.unity) {
-      this.open('public static class Unity运行时')
+      this.open('public static partial class Unity运行时')
+      this.emitUnityPhysicsMembers()
       this.open('public static int 随机整数(int 最小, int 最大)')
       this.push('return UnityEngine.Random.Range(Math.Min(最小, 最大), Math.Max(最小, 最大) + 1);')
       this.close()
@@ -2036,71 +2127,7 @@ export class CSharpGen {
       this.open('public static List<Collider2D> 重叠圆2D(Vector2 中心, double 半径)')
       this.push('return new List<Collider2D>(Physics2D.OverlapCircleAll(中心, (float)半径));')
       this.close()
-      this.open('public static UnityEngine.Color 取选择颜色(UnityEngine.UI.Selectable 控件, int 状态)')
-      this.push('var 颜色块 = 控件.colors;')
-      this.push('if (状态 == 0) return 颜色块.normalColor;')
-      this.push('if (状态 == 1) return 颜色块.highlightedColor;')
-      this.push('if (状态 == 2) return 颜色块.pressedColor;')
-      this.push('if (状态 == 3) return 颜色块.selectedColor;')
-      this.push('return 颜色块.disabledColor;')
-      this.close()
-      this.open('public static void 设选择颜色(UnityEngine.UI.Selectable 控件, int 状态, UnityEngine.Color 颜色)')
-      this.push('var 颜色块 = 控件.colors;')
-      this.push('if (状态 == 0) 颜色块.normalColor = 颜色;')
-      this.push('else if (状态 == 1) 颜色块.highlightedColor = 颜色;')
-      this.push('else if (状态 == 2) 颜色块.pressedColor = 颜色;')
-      this.push('else if (状态 == 3) 颜色块.selectedColor = 颜色;')
-      this.push('else 颜色块.disabledColor = 颜色;')
-      this.push('控件.colors = 颜色块;')
-      this.close()
-      this.open('public static double 取颜色倍数(UnityEngine.UI.Selectable 控件)')
-      this.push('return 控件.colors.colorMultiplier;')
-      this.close()
-      this.open('public static void 设颜色倍数(UnityEngine.UI.Selectable 控件, double 倍数)')
-      this.push('var 颜色块 = 控件.colors;')
-      this.push('颜色块.colorMultiplier = (float)倍数;')
-      this.push('控件.colors = 颜色块;')
-      this.close()
-      this.open('public static UnityEngine.Sprite 取按钮精灵状态(UnityEngine.UI.Button 按钮, int 状态)')
-      this.push('var 精灵块 = 按钮.spriteState;')
-      this.push('if (状态 == 0) return 精灵块.highlightedSprite;')
-      this.push('if (状态 == 1) return 精灵块.pressedSprite;')
-      this.push('if (状态 == 2) return 精灵块.selectedSprite;')
-      this.push('return 精灵块.disabledSprite;')
-      this.close()
-      this.open('public static void 设按钮精灵状态(UnityEngine.UI.Button 按钮, int 状态, UnityEngine.Sprite 精灵)')
-      this.push('var 精灵块 = 按钮.spriteState;')
-      this.push('if (状态 == 0) 精灵块.highlightedSprite = 精灵;')
-      this.push('else if (状态 == 1) 精灵块.pressedSprite = 精灵;')
-      this.push('else if (状态 == 2) 精灵块.selectedSprite = 精灵;')
-      this.push('else 精灵块.disabledSprite = 精灵;')
-      this.push('按钮.spriteState = 精灵块;')
-      this.close()
-      this.open('public static string 取按钮动画触发器(UnityEngine.UI.Button 按钮, int 状态)')
-      this.push('var 触发块 = 按钮.animationTriggers;')
-      this.push('if (状态 == 0) return 触发块.normalTrigger;')
-      this.push('if (状态 == 1) return 触发块.highlightedTrigger;')
-      this.push('if (状态 == 2) return 触发块.pressedTrigger;')
-      this.push('if (状态 == 3) return 触发块.selectedTrigger;')
-      this.push('return 触发块.disabledTrigger;')
-      this.close()
-      this.open('public static void 设按钮动画触发器(UnityEngine.UI.Button 按钮, int 状态, string 值)')
-      this.push('var 触发块 = 按钮.animationTriggers;')
-      this.push('if (状态 == 0) 触发块.normalTrigger = 值;')
-      this.push('else if (状态 == 1) 触发块.highlightedTrigger = 值;')
-      this.push('else if (状态 == 2) 触发块.pressedTrigger = 值;')
-      this.push('else if (状态 == 3) 触发块.selectedTrigger = 值;')
-      this.push('else 触发块.disabledTrigger = 值;')
-      this.push('按钮.animationTriggers = 触发块;')
-      this.close()
-      this.open('public static UnityEngine.UI.Navigation.Mode 取导航模式(UnityEngine.UI.Selectable 控件)')
-      this.push('return 控件.navigation.mode;')
-      this.close()
-      this.open('public static void 设导航模式(UnityEngine.UI.Selectable 控件, UnityEngine.UI.Navigation.Mode 模式)')
-      this.push('var 导航 = 控件.navigation;')
-      this.push('导航.mode = 模式;')
-      this.push('控件.navigation = 导航;')
-      this.close()
+      if (this.unityUi) this.emitUnityUiMethods()
       this.open('public static void 设材质槽(UnityEngine.Renderer 渲染器, int 索引, UnityEngine.Material 材质)')
       this.push('var 数组 = 渲染器.sharedMaterials;')
       this.push('数组[索引] = 材质;')
@@ -2689,6 +2716,108 @@ export class CSharpGen {
     }
   }
 
+  private emitUnityPhysicsMembers(): void {
+    const bodyProperties = (velocity: string, drag: string, angularDrag: string) => {
+      for (const [body, vector] of [['Rigidbody', 'Vector3'], ['Rigidbody2D', 'Vector2']]) {
+        this.push(`public static ${vector} 取速度(${body} 对象) => 对象.${velocity};`)
+        this.push(`public static void 设速度(${body} 对象, ${vector} 值) => 对象.${velocity} = 值;`)
+        damping(body, drag, angularDrag)
+      }
+    }
+    const damping = (body: string, drag: string, angularDrag: string) => {
+      this.push(`public static float 取阻力(${body} 对象) => 对象.${drag};`)
+      this.push(`public static void 设阻力(${body} 对象, float 值) => 对象.${drag} = 值;`)
+      this.push(`public static float 取角阻力(${body} 对象) => 对象.${angularDrag};`)
+      this.push(`public static void 设角阻力(${body} 对象, float 值) => 对象.${angularDrag} = 值;`)
+    }
+    this.push('#if UNITY_6000_0_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    bodyProperties('linearVelocity', 'linearDamping', 'angularDamping')
+    this.push('#else')
+    bodyProperties('velocity', 'drag', 'angularDrag')
+    this.push('#endif')
+    damping('AreaEffector2D', 'drag', 'angularDrag')
+    damping('PointEffector2D', 'drag', 'angularDrag')
+    this.push('public static Vector3 取速度(CharacterController 对象) => 对象.velocity;')
+    this.push('public static Vector3 取速度(UnityEngine.AI.NavMeshAgent 对象) => 对象.velocity;')
+  }
+
+  private emitUnityUiMethods(): void {
+    this.open('public static UnityEngine.Color 取选择颜色(UnityEngine.UI.Selectable 控件, int 状态)')
+    this.push('var 颜色块 = 控件.colors;')
+    this.push('if (状态 == 0) return 颜色块.normalColor;')
+    this.push('if (状态 == 1) return 颜色块.highlightedColor;')
+    this.push('if (状态 == 2) return 颜色块.pressedColor;')
+    this.push('if (状态 == 3) return 颜色块.selectedColor;')
+    this.push('return 颜色块.disabledColor;')
+    this.close()
+    this.open('public static void 设选择颜色(UnityEngine.UI.Selectable 控件, int 状态, UnityEngine.Color 颜色)')
+    this.push('var 颜色块 = 控件.colors;')
+    this.push('if (状态 == 0) 颜色块.normalColor = 颜色;')
+    this.push('else if (状态 == 1) 颜色块.highlightedColor = 颜色;')
+    this.push('else if (状态 == 2) 颜色块.pressedColor = 颜色;')
+    this.push('else if (状态 == 3) 颜色块.selectedColor = 颜色;')
+    this.push('else 颜色块.disabledColor = 颜色;')
+    this.push('控件.colors = 颜色块;')
+    this.close()
+    this.open('public static double 取颜色倍数(UnityEngine.UI.Selectable 控件)')
+    this.push('return 控件.colors.colorMultiplier;')
+    this.close()
+    this.open('public static void 设颜色倍数(UnityEngine.UI.Selectable 控件, double 倍数)')
+    this.push('var 颜色块 = 控件.colors;')
+    this.push('颜色块.colorMultiplier = (float)倍数;')
+    this.push('控件.colors = 颜色块;')
+    this.close()
+    this.open('public static UnityEngine.Sprite 取按钮精灵状态(UnityEngine.UI.Button 按钮, int 状态)')
+    this.push('var 精灵块 = 按钮.spriteState;')
+    this.push('if (状态 == 0) return 精灵块.highlightedSprite;')
+    this.push('if (状态 == 1) return 精灵块.pressedSprite;')
+    this.push('if (状态 == 2) return 精灵块.selectedSprite;')
+    this.push('return 精灵块.disabledSprite;')
+    this.close()
+    this.open('public static void 设按钮精灵状态(UnityEngine.UI.Button 按钮, int 状态, UnityEngine.Sprite 精灵)')
+    this.push('var 精灵块 = 按钮.spriteState;')
+    this.push('if (状态 == 0) 精灵块.highlightedSprite = 精灵;')
+    this.push('else if (状态 == 1) 精灵块.pressedSprite = 精灵;')
+    this.push('else if (状态 == 2) 精灵块.selectedSprite = 精灵;')
+    this.push('else 精灵块.disabledSprite = 精灵;')
+    this.push('按钮.spriteState = 精灵块;')
+    this.close()
+    this.open('public static string 取按钮动画触发器(UnityEngine.UI.Button 按钮, int 状态)')
+    this.push('var 触发块 = 按钮.animationTriggers;')
+    this.push('if (状态 == 0) return 触发块.normalTrigger;')
+    this.push('if (状态 == 1) return 触发块.highlightedTrigger;')
+    this.push('if (状态 == 2) return 触发块.pressedTrigger;')
+    this.push('if (状态 == 3) return 触发块.selectedTrigger;')
+    this.push('return 触发块.disabledTrigger;')
+    this.close()
+    this.open('public static void 设按钮动画触发器(UnityEngine.UI.Button 按钮, int 状态, string 值)')
+    this.push('var 触发块 = 按钮.animationTriggers;')
+    this.push('if (状态 == 0) 触发块.normalTrigger = 值;')
+    this.push('else if (状态 == 1) 触发块.highlightedTrigger = 值;')
+    this.push('else if (状态 == 2) 触发块.pressedTrigger = 值;')
+    this.push('else if (状态 == 3) 触发块.selectedTrigger = 值;')
+    this.push('else 触发块.disabledTrigger = 值;')
+    this.push('按钮.animationTriggers = 触发块;')
+    this.close()
+    this.open('public static UnityEngine.UI.Navigation.Mode 取导航模式(UnityEngine.UI.Selectable 控件)')
+    this.push('return 控件.navigation.mode;')
+    this.close()
+    this.open('public static void 设导航模式(UnityEngine.UI.Selectable 控件, UnityEngine.UI.Navigation.Mode 模式)')
+    this.push('var 导航 = 控件.navigation;')
+    this.push('导航.mode = 模式;')
+    this.push('控件.navigation = 导航;')
+    this.close()
+  }
+
+  generateUnityUiFile(): string {
+    this.out = []
+    this.emitImports()
+    this.open('public static partial class Unity运行时')
+    this.emitUnityUiMethods()
+    this.close()
+    return this.out.join('\n') + '\n'
+  }
+
   private emitJointMotorGetter(关节: string): void {
     this.push('switch (项)')
     this.push('{')
@@ -2714,7 +2843,7 @@ export class CSharpGen {
   }
 
   private emitUnityGlobals(): void {
-    this.open('public static partial class Csay全局')
+    this.open(`public static partial class ${this.unityGlobals}`)
     for (const s of this.unit.stmts) {
       if (s.kind === 'localFunc' && !UNITY_PRELUDE_FUNCS.has(s.name)) this.emitLocalFunc(s, true, true)
     }
@@ -2754,7 +2883,7 @@ export class CSharpGen {
 
   private emitTopLevelVars(global = false): void {
     const vars = this.unit.stmts.filter((s): s is Stmt & { kind: 'var' } => s.kind === 'var')
-    for (const s of vars) this.localTypes.set(s.name, s.type)
+    for (const s of vars) this.setLocalType(s.name, s.type)
     for (const s of vars) {
       this.sourceLine(s.line)
       const type = this.resolveType(s.type)
@@ -2785,13 +2914,13 @@ export class CSharpGen {
           this.push(`${s.name} = ${this.expr(s.init)};`)
           this.suppressCapture = false
           this.captureAliases = saved
-          this.localTypes.set(s.name, s.type)
+          this.setLocalType(s.name, s.type)
           return
         }
       }
       const init = this.initText(s.init, type)
       this.push(`${s.name} = ${init};`)
-      this.localTypes.set(s.name, s.type)
+      this.setLocalType(s.name, s.type)
       return
     }
     this.emitStmt(s)
@@ -2853,7 +2982,7 @@ export class CSharpGen {
         const type = this.resolveType(s.type)
         const init = s.init !== null ? ` = ${this.initText(s.init, type)}` : type.endsWith('?') ? ' = null' : ''
         this.push(`${type} ${s.name}${init};`)
-        this.localTypes.set(s.name, s.type)
+        this.setLocalType(s.name, s.type)
         return
       }
       case 'expr':
@@ -3036,7 +3165,8 @@ export class CSharpGen {
             '整数': 'int', '长小数': 'double', '浮点数': 'float',
             '真假': 'bool', '文本': 'string', '字符': 'char', '空': 'null',
           }
-          const type = types[e.right.name]
+          const alias = this.unityAliases?.get(e.right.name)
+          const type = alias ? `global::${alias.nativeType}` : types[e.right.name]
           if (type === undefined) throw new CSharpUnsupported(`「是」不支持类型「${e.right.name}」`)
           return type === 'null' ? `(${this.expr(e.left)} is null)` : `(${this.expr(e.left)} is ${type})`
         }
@@ -3094,6 +3224,7 @@ export class CSharpGen {
       case 'byref':
         throw new CSharpUnsupported('引用/输出实参只能出现在调用实参里')
       case 'member': {
+        if (e.unityAlias) return this.unityMember(e, e.unityAlias)
         const constant = this.constFields.get(e.name)
         if (constant !== undefined) return this.expr(constant)
         if (this.unity && e.target.kind === 'name') {
@@ -3206,6 +3337,7 @@ export class CSharpGen {
       case 'paren':
         return `(${this.expr(e.expr)})`
       case 'lambda': {
+        this.emittedLambdas++
         const ps = e.params.map((p) => `${this.resolveType(p.type)} ${p.name}`).join(', ')
         const captures = this.suppressCapture ? [] : this.lambdaCaptures(e)
         const saved = this.captureAliases
@@ -3221,6 +3353,7 @@ export class CSharpGen {
             const body = this.capture(() => this.emitStmt(e.body as Stmt))
             return `((${ps}) => { ${decls.join(' ')} ${body} })`
           }
+          if (e.retType === '无') return `((${ps}) => { ${decls.join(' ')} ${this.exprStmt(e.body as Expr)}; })`
           const body = this.expr(e.body as Expr)
           return `((${ps}) => { ${decls.join(' ')} return ${body}; })`
         } finally {
@@ -3346,7 +3479,29 @@ export class CSharpGen {
   }
 
   private call(e: Expr & { kind: 'call' }): string {
-    let args = e.args.map((a) => this.arg(a))
+    if (e.callee.kind === 'member' && e.callee.unityAlias) {
+      const alias = e.callee.unityAlias
+      const args = e.args.map((arg, index) => {
+        if (arg.kind === 'named') {
+          const i = alias.params?.findIndex(param => param.name === arg.name) ?? -1
+          const param = alias.params?.[i]
+          return `${alias.nativeParams?.[i]}: ${this.arg(arg.value, param ? this.resolveType(param.type) : undefined)}`
+        }
+        const param = alias.params?.[index]
+        return this.arg(arg, param ? this.resolveType(param.type) : undefined)
+      })
+      return this.unityMember(e.callee, alias, `(${args.join(', ')})`)
+    }
+    const fresh = this.fresh
+    const emittedLambdas = this.emittedLambdas
+    const rendered = e.args.map((a) => this.arg(a))
+    let args = rendered
+    const canReuse = () => fresh === this.fresh && emittedLambdas === this.emittedLambdas
+    const typedArgs = (types: TypeRef[]): string[] => {
+      // 带临时变量或 Lambda 的表达式在第二遍生成时可能依赖新的状态。
+      const reuse = canReuse()
+      return e.args.map((a, i) => this.arg(a, this.resolveType(types[i]), reuse ? args[i] : undefined))
+    }
     if (e.callee.kind === 'name') {
       const name = e.callee.name
       if (this.unity && STDLIB.json.some((fn) => fn === name)) {
@@ -3356,9 +3511,9 @@ export class CSharpGen {
       const signatures = this.funcParams.get(e.callee.name)
       if (signatures !== undefined && signatures.length === 1 && signatures[0].length === e.args.length &&
           !e.args.some((a) => a.kind === 'named' || a.kind === 'byref')) {
-        args = e.args.map((a, i) => this.arg(a, this.resolveType(signatures[0][i])))
+        args = typedArgs(signatures[0])
       }
-      const builtin = this.builtin(e.callee.name, args, e.args)
+      const builtin = this.builtin(e.callee.name, args, e.args, canReuse() ? rendered : undefined)
       if (builtin !== null) return builtin
       return `${this.unityFunctionNames.get(e.callee.name) ?? e.callee.name}(${args.join(', ')})`
     }
@@ -4113,8 +4268,8 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设自定义光标颜色') return `${target}.customCaretColor = ${args[0]}`
       if (this.unity && e.callee.name === '取选择颜色') return `${target}.selectionColor`
       if (this.unity && e.callee.name === '设选择颜色') return `${target}.selectionColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取速度') return `${target}.velocity`
-      if (this.unity && e.callee.name === '设速度') return `${target}.velocity = ${args[0]}`
+      if (this.unity && e.callee.name === '取速度') return `Unity运行时.取速度(${target})`
+      if (this.unity && e.callee.name === '设速度') return `Unity运行时.设速度(${target}, ${args[0]})`
       if (this.unity && e.callee.name === '添加力') return `${target}.AddForce(${args[0]})`
       if (this.unity && e.callee.name === '添加力模式') return `${target}.AddForce(${args[0]}, ${args[1]})`
       if (this.unity && e.callee.name === '添加位置力') return `${target}.AddForceAtPosition(${args[0]}, ${args[1]})`
@@ -4136,10 +4291,10 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设重力') return `${target}.useGravity = ${args[0]}`
       if (this.unity && e.callee.name === '取运动学') return `${target}.isKinematic`
       if (this.unity && e.callee.name === '设运动学') return `${target}.isKinematic = ${args[0]}`
-      if (this.unity && e.callee.name === '取阻力') return `${target}.drag`
-      if (this.unity && e.callee.name === '设阻力') return `${target}.drag = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取角阻力') return `${target}.angularDrag`
-      if (this.unity && e.callee.name === '设角阻力') return `${target}.angularDrag = (float)(${args[0]})`
+      if (this.unity && e.callee.name === '取阻力') return `Unity运行时.取阻力(${target})`
+      if (this.unity && e.callee.name === '设阻力') return `Unity运行时.设阻力(${target}, (float)(${args[0]}))`
+      if (this.unity && e.callee.name === '取角阻力') return `Unity运行时.取角阻力(${target})`
+      if (this.unity && e.callee.name === '设角阻力') return `Unity运行时.设角阻力(${target}, (float)(${args[0]}))`
       if (this.unity && e.callee.name === '取角速度') return `${target}.angularVelocity`
       if (this.unity && e.callee.name === '设角速度') return `${target}.angularVelocity = ${args[0]}`
       if (this.unity && e.callee.name === '取最大角速度') return `${target}.maxAngularVelocity`
@@ -5308,7 +5463,7 @@ export class CSharpGen {
       if (owner !== undefined) {
         const signatures = this.methodParams.get(owner)?.get(e.callee.name)
         const signature = signatures?.find((x) => x.length === e.args.length)
-        if (signature !== undefined) args = e.args.map((a, i) => this.arg(a, this.resolveType(signature[i])))
+        if (signature !== undefined) args = typedArgs(signature)
       }
       const name = this.memberName(e.callee.name)
       const raw = `${target}${e.callee.nullSafe === true ? '?.' : '.'}${name}(${args.join(', ')})`
@@ -5317,7 +5472,7 @@ export class CSharpGen {
     return `${this.expr(e.callee)}(${args.join(', ')})`
   }
 
-  private builtin(name: string, args: string[], argExprs?: Expr[]): string | null {
+  private builtin(name: string, args: string[], argExprs?: Expr[], rendered?: string[]): string | null {
     if (ERRORS[name] !== undefined) return `new ${ERRORS[name]}(${args.join(', ')})`
     switch (name) {
       case '打印':
@@ -5397,16 +5552,16 @@ export class CSharpGen {
         if (this.exprType(argExprs?.[0]) === 'Csay十进制') return `Csay十进制.截断(${args[0]})`
         return `Math.Truncate(${args[0]})`
       case '符号':
-        if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.符号(${this.arg(argExprs[0], 'Csay十进制')})`
+        if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.符号(${this.arg(argExprs[0], 'Csay十进制', rendered?.[0])})`
         return `Math.Sign(${args[0]})`
       case '最大':
         if (argExprs && (this.exprType(argExprs[0]) === 'Csay十进制' || this.exprType(argExprs[1]) === 'Csay十进制')) {
-          return `Csay十进制.最大(${this.arg(argExprs[0], 'Csay十进制')}, ${this.arg(argExprs[1], 'Csay十进制')})`
+          return `Csay十进制.最大(${this.arg(argExprs[0], 'Csay十进制', rendered?.[0])}, ${this.arg(argExprs[1], 'Csay十进制', rendered?.[1])})`
         }
         return `Math.Max(${args[0]}, ${args[1]})`
       case '最小':
         if (argExprs && (this.exprType(argExprs[0]) === 'Csay十进制' || this.exprType(argExprs[1]) === 'Csay十进制')) {
-          return `Csay十进制.最小(${this.arg(argExprs[0], 'Csay十进制')}, ${this.arg(argExprs[1], 'Csay十进制')})`
+          return `Csay十进制.最小(${this.arg(argExprs[0], 'Csay十进制', rendered?.[0])}, ${this.arg(argExprs[1], 'Csay十进制', rendered?.[1])})`
         }
         return `Math.Min(${args[0]}, ${args[1]})`
       case '圆周率':
@@ -6390,8 +6545,7 @@ export class CSharpGen {
   }
 
   /** Csay 的 ?. 返回结果类型的默认值，而 C# 返回 null，需要补默认值。 */
-  private nullSafe(raw: string, member: string): string {
-    const t = this.memberTypes.get(member)
+  private nullSafe(raw: string, member: string, t = this.memberTypes.get(member)): string {
     if (t === undefined) return raw
     const type = this.resolveType(t)
     if (type === 'void') return raw
@@ -6409,6 +6563,12 @@ export class CSharpGen {
       return `(${raw} ?? default(${type}))`
     }
     return raw
+  }
+
+  private unityMember(e: Extract<Expr, { kind: 'member' }>, alias: UnityAliasMember, call = ''): string {
+    const owner = alias.static ? `global::${alias.nativeOwner}` : this.expr(e.target)
+    const value = `${owner}${e.nullSafe ? '?.' : '.'}${alias.nativeName}${call}`
+    return e.nullSafe ? this.nullSafe(value, e.name, alias.type) : value
   }
 
   private isString(target: Expr): boolean {
@@ -6455,11 +6615,24 @@ export class CSharpGen {
   }
 
   private exprType(target: Expr): string | undefined {
+    switch (target.kind) {
+      case 'binary': case 'call': case 'index': case 'paren': case 'unary': case 'postfix': break
+      default: return this.inferExprType(target)
+    }
+    const types = this.expressionTypes ??= new WeakMap()
+    const cached = types.get(target)
+    if (cached !== undefined) return cached ?? undefined
+    const inferred = this.inferExprType(target)
+    types.set(target, inferred ?? null)
+    return inferred
+  }
+
+  private inferExprType(target: Expr): string | undefined {
     if (target.kind === 'int') return 'long'
     if (target.kind === 'float') return 'double'
     let type: TypeRef | undefined
     if (target.kind === 'name') type = this.localTypes.get(target.name) ?? this.memberTypes.get(target.name)
-    else if (target.kind === 'member') type = this.memberTypes.get(target.name)
+    else if (target.kind === 'member') type = target.unityAlias?.type ?? this.memberTypes.get(target.name)
     else if (target.kind === 'call') {
       if (target.callee.kind === 'member') {
         if (target.textQuery) return target.callee.name === '截取' ? 'string' : 'bool'
@@ -6477,9 +6650,14 @@ export class CSharpGen {
           }
           return 'bool'
         }
-        type = this.memberTypes.get(target.callee.name)
+        type = target.callee.unityAlias?.type ?? this.memberTypes.get(target.callee.name)
       }
       else if (target.callee.kind === 'name') {
+        const callable = this.localTypes.get(target.callee.name) ?? this.memberTypes.get(target.callee.name)
+        if (callable?.kind === 'named') {
+          const signature = builtinCallable(callable, this.typeKind.has(callable.name))
+          if (signature) return this.resolveType(signature.ret)
+        }
         const generic = this.genericFunctionReturns.get(target.callee.name)
         if (generic !== undefined) return this.resolveType(generic)
         if (target.callee.name === '取可空值' && target.args[0] !== undefined) {

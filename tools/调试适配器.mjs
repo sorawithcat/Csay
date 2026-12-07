@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CLI = join(ROOT, 'src', 'cli.ts')
-const marker = /^##CSAYDBG\|(.*)\|(\d+)\|([^|]*)\|(.*)$/
+const probeMarker = /^##CSAYDBG\|P\|(\d+)\|(\d+)\|(.*)$/
+const snapshotMarker = /^##CSAYDBG\|S\|([^|]*)\|(.*)$/
 const varMarker = /^##CSAYDBG\|V\|([^|]*)\|(.*)$/
 
 let seq = 0
@@ -26,7 +27,9 @@ let stepTarget = 0
 let pauseRequested = false
 let stopOnEntry = false
 let current = { file: '', line: 0, func: '', frames: [], vars: [] }
-let pendingVars = []
+let pendingSnapshot = null
+let probeFile = ''
+let probePath = ''
 let stderrBuffer = ''
 
 function send(message) {
@@ -292,18 +295,34 @@ function hitSatisfied(record) {
   return true
 }
 
-function handleMarker(file, line, func, stack) {
-  const frames = stack === '' ? [] : stack.split('>')
-  current = { file, line: Number(line), func, frames, vars: pendingVars }
-  pendingVars = []
-  const hits = breakpoints.get(normalize(file))
-  const record = hits?.get(Number(line))
+function handleProbe(file, line, depth) {
+  if (file !== '') {
+    probeFile = file
+    probePath = normalize(file)
+  }
+  const hits = breakpoints.get(probePath)
+  const record = hits?.get(line)
   if (record !== undefined) record.hits++
-  const bp = record !== undefined && hitSatisfied(record) && conditionSatisfied(record, current.vars)
+  const breakpoint = record !== undefined && hitSatisfied(record) ? record : undefined
   const stepStop = stepMode === 'stepIn'
-    || (stepMode === 'next' && frames.length <= stepTarget)
-    || (stepMode === 'stepOut' && frames.length < stepTarget)
+    || (stepMode === 'next' && depth <= stepTarget)
+    || (stepMode === 'stepOut' && depth < stepTarget)
+  if (breakpoint || stepStop || pauseRequested || stopOnEntry) {
+    pendingSnapshot = { file: probeFile, line, breakpoint, stepStop, vars: [] }
+    control('v\n')
+  } else {
+    control('c\n')
+  }
+}
+
+function handleSnapshot(func, stack) {
+  const snapshot = pendingSnapshot
+  pendingSnapshot = null
+  if (snapshot === null) return
+  const { file, line, breakpoint, stepStop, vars } = snapshot
+  const bp = breakpoint !== undefined && conditionSatisfied(breakpoint, vars)
   if (bp || stepStop || pauseRequested || stopOnEntry) {
+    current = { file, line, func, frames: stack === '' ? [] : stack.split('>'), vars }
     const reason = bp ? 'breakpoint' : (stopOnEntry ? 'entry' : (pauseRequested ? 'pause' : 'step'))
     stopOnEntry = false
     pauseRequested = false
@@ -329,12 +348,19 @@ function handleStderr(text) {
     }
     const v = varMarker.exec(line)
     if (v !== null) {
-      const value = v[2].replace(/\\([rn\\])/g, (_, escape) => escape === 'r' ? '\r' : escape === 'n' ? '\n' : '\\')
-      pendingVars.push({ name: v[1], value, variablesReference: 0 })
+      if (pendingSnapshot !== null) {
+        const value = v[2].replace(/\\([rn\\])/g, (_, escape) => escape === 'r' ? '\r' : escape === 'n' ? '\n' : '\\')
+        pendingSnapshot.vars.push({ name: v[1], value, variablesReference: 0 })
+      }
       continue
     }
-    const m = marker.exec(line)
-    if (m !== null) handleMarker(m[1], m[2], m[3], m[4])
+    const probe = probeMarker.exec(line)
+    if (probe !== null) {
+      handleProbe(probe[3], Number(probe[1]), Number(probe[2]))
+      continue
+    }
+    const snapshot = snapshotMarker.exec(line)
+    if (snapshot !== null) handleSnapshot(snapshot[1], snapshot[2])
     else event('output', { category: 'stderr', output: line + '\n' })
   }
 }
@@ -349,6 +375,7 @@ function finish(exitCode, error) {
   child = null
   waiting = false
   pendingInput = null
+  pendingSnapshot = null
   if (stderrBuffer) event('output', { category: 'stderr', output: stderrBuffer })
   stderrBuffer = ''
   try { cleanBuildDirectory() }
@@ -370,7 +397,9 @@ function launch(request) {
   pauseRequested = false
   pendingInput = null
   stopOnEntry = request.arguments.stopOnEntry === true
-  pendingVars = []
+  pendingSnapshot = null
+  probeFile = ''
+  probePath = ''
   current = { file: '', line: 0, func: '', frames: [], vars: [] }
   compiling = true
   const build = spawn(process.execPath, [CLI, program, '--build', '--debugger', '--fast', '--rebuild'], {

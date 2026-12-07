@@ -1,5 +1,13 @@
 import { existsSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const unityExamples = fileURLToPath(new URL('../examples/Unity/', import.meta.url))
+
+function isWithin(directory, path) {
+  const fromDirectory = relative(directory, path)
+  return fromDirectory !== '..' && !fromDirectory.startsWith('..' + sep) && !isAbsolute(fromDirectory)
+}
 
 function unityProjectAt(root) {
   if (!existsSync(join(root, 'ProjectSettings', 'ProjectVersion.txt'))) return null
@@ -23,7 +31,9 @@ export function findUnityProject(directory) {
 export function findUnityAssetProject(path) {
   const asset = resolve(path)
   const project = findUnityProject(dirname(asset))
-  if (!project) return null
-  const withinAssets = relative(project.assets, asset)
-  return withinAssets === '..' || withinAssets.startsWith('..' + sep) || isAbsolute(withinAssets) ? null : project
+  return project && isWithin(project.assets, asset) ? project : null
+}
+
+export function usesUnitySource(file, project = findUnityAssetProject(file)) {
+  return !!project || isWithin(unityExamples, file)
 }

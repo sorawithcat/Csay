@@ -28,7 +28,7 @@ function printStatements(stmts: readonly Stmt[], depth: number): string {
   return joinCodeLines(stmts, (item) => stmt(item, depth), (item) => item.kind === 'localFunc')
 }
 
-function typeRef(t: TypeRef): string {
+export function typeRef(t: TypeRef): string {
   if (t.kind === 'array') return typeRef(t.elem) + '[]'
   if (t.typeArgs.length > 0) return `${t.name}<${t.typeArgs.map(typeRef).join(', ')}>`
   return t.name
@@ -148,7 +148,7 @@ function stmtInline(s: Stmt): string {
     case 'expr': return `${expr(s.expr)};`
     case 'var': return `${typeRef(s.type)} ${s.name}${s.init === null ? '' : ' = ' + expr(s.init)};`
     case 'empty': return ';'
-    case 'localFunc': return `${s.modifiers?.length ? modifiers(s.modifiers) : ''}${typeRef(s.ret)} ${s.name}(${params(s.params)}) ${blockInline(s.body)}`
+    case 'localFunc': return `${s.modifiers?.length ? modifiers(s.modifiers) : ''}${s.implicitVoid ? '' : typeRef(s.ret) + ' '}${s.name}(${params(s.params)}) ${blockInline(s.body)}`
     default: return stmt(s, 0).replace(/\n\s*/g, ' ')
   }
 }
@@ -175,7 +175,7 @@ export function stmt(s: Stmt, depth: number): string {
     case 'empty':
       return `${p};`
     case 'localFunc':
-      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${typeRef(s.ret)} ${s.name}${typeParameters(s)}(${params(s.params)})${blockBody(s.body, depth)}`
+      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${s.implicitVoid ? '' : typeRef(s.ret) + ' '}${s.name}${typeParameters(s)}(${params(s.params)})${blockBody(s.body, depth, s.implicitVoid && s.params.length === 0 && !s.modifiers?.length)}`
     case 'if': {
       let out = `${p}若 (${expr(s.cond)})${blockBody(s.then, depth)}`
       let els = s.els
@@ -240,8 +240,8 @@ function clause(c: CaseClause, depth: number, labels: Expr[]): string[] {
 }
 
 /** 控制语句的体：块直接跟在关键字后，单语句也补成块，保证打印结果可再解析 */
-function blockBody(s: Stmt, depth: number): string {
-  const sep = braceStyle === 'next' ? '\n' + ind(depth) : ' '
+function blockBody(s: Stmt, depth: number, sameLine = false): string {
+  const sep = braceStyle === 'next' && !sameLine ? '\n' + ind(depth) : ' '
   if (s.kind === 'block') return sep + stmt(s, depth).replace(/^\s+/, '')
   return sep + '{\n' + stmt(s, depth + 1) + '\n' + ind(depth) + '}'
 }
@@ -254,7 +254,7 @@ function member(m: Member, depth: number): string {
     case 'method': {
       const body = m.body === null ? ';' : m.exprBody != null ? ` => ${expr(m.exprBody)};` : blockBody(m.body, depth)
       const tps = typeParameters(m)
-      return `${p}${modifiers(m.modifiers)}${typeRef(m.ret)} ${m.name}${tps}(${params(m.params)})${body}`
+      return `${p}${modifiers(m.modifiers)}${m.implicitVoid ? '' : typeRef(m.ret) + ' '}${m.name}${tps}(${params(m.params)})${body}`
     }
     case 'ctor': {
       const base = m.baseArgs === null ? '' : ` : 基(${m.baseArgs.map(expr).join(', ')})`
@@ -264,7 +264,7 @@ function member(m: Member, depth: number): string {
     case 'prop':
       return `${p}${modifiers(m.modifiers)}${typeRef(m.type)} ${m.name} ${m.exprBody != null ? `=> ${expr(m.exprBody)};` : `{ ${accessors(m.accessors)} }`}`
     case 'ifaceMethod':
-      return `${p}${typeRef(m.ret)} ${m.name}(${params(m.params)});`
+      return `${p}${m.implicitVoid ? '' : typeRef(m.ret) + ' '}${m.name}(${params(m.params)});`
     case 'ifaceProp': {
       const parts: string[] = []
       if (m.hasGet) parts.push('取;')
@@ -295,7 +295,7 @@ export function decl(d: Decl, depth: number): string {
       return `${p}${modifiers(d.modifiers)}枚举 ${d.name} { ${items.join(', ')} }`
     }
     case 'delegate':
-      return `${p}${modifiers(d.modifiers)}委托 ${d.name}(${params(d.params)}): ${typeRef(d.ret)};`
+      return `${p}${modifiers(d.modifiers)}委托 ${d.name}(${d.params.map((p) => typeRef(p.type)).join(', ')})${d.implicitVoid ? '' : ': ' + typeRef(d.ret)};`
     case 'namespace': {
       const body = d.decls.map((x) => decl(x, depth + 1)).join(blankLines === false ? '\n' : '\n\n')
       return `${p}命名空间 ${d.name} {\n${body}\n${p}}`

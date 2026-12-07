@@ -4,17 +4,19 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSy
 import { resolve, dirname, basename, join } from 'node:path'
 import { parse, parseEditorImports } from '../src/parser.ts'
 import { tokenize } from '../src/lexer.ts'
+import { utf16Offset } from '../src/text-position.ts'
+import lexical from '../src/lexical-rules.cjs'
 import { serialize, deserialize } from 'node:v8'
 
-const IDENT = /[\p{L}\p{N}_]/u
+const IDENT = new RegExp(lexical.identifier, 'gu')
 const MEMBER_KINDS = new Set(['field', 'method', 'property'])
 const SKIP_DIRS = new Set(['.git', 'build', 'release', 'node_modules', 'codemirror', 'tcc', '.workbuddy'])
 
-// 按文件内容缓存解析结果和词法结果；文件改动后只重新处理改动的文件。
-// 语言服务启动时用 setIndexCache() 指定磁盘缓存，恢复上次的解析结果。
 const unitCache = new Map()
-const tokenCache = new Map()
-const CACHE_VERSION = 3
+const sourceCache = new Map()
+const sourceCacheLimit = 16 * 1024 * 1024
+let sourceCacheSize = 0
+const CACHE_VERSION = 5
 let diskPath = ''
 let disk = { version: CACHE_VERSION, files: {} }
 let diskDirty = false
@@ -22,37 +24,20 @@ let diskDirty = false
 export function setIndexCache(path) {
   diskPath = path
   disk = { version: CACHE_VERSION, files: {} }
+  diskDirty = false
   if (!path || !existsSync(path)) return
   try {
     const data = deserialize(readFileSync(path))
     if (data && data.version === CACHE_VERSION) disk = data
+    else diskDirty = true
   } catch {
-    disk = { version: CACHE_VERSION, files: {} }
+    diskDirty = true
   }
 }
 
 function fileState(file) {
-  try {
-    const st = statSync(file)
-    return { mtimeMs: st.mtimeMs, size: st.size }
-  } catch {
-    return null
-  }
-}
-
-function diskHit(file) {
-  const entry = disk.files[file]
-  if (!entry) return null
-  const state = fileState(file)
-  if (!state || state.mtimeMs !== entry.mtimeMs || state.size !== entry.size) return null
-  return entry
-}
-
-function diskStore(file, patch) {
-  const state = fileState(file)
-  if (!state) return
-  disk.files[file] = { ...(disk.files[file] || {}), ...state, ...patch }
-  diskDirty = true
+  const st = statSync(file, { bigint: true, throwIfNoEntry: false })
+  return st?.isFile() ? [st.dev, st.ino, st.mtimeNs, st.ctimeNs, st.size].join(':') : null
 }
 
 function flushIndex() {
@@ -62,45 +47,51 @@ function flushIndex() {
   diskDirty = false
 }
 
-function cachedUnit(file, text, readDiskCache) {
+function cachedUnit(file, text, stamp, recover = false, parseRecovery) {
+  if (recover) {
+    const hit = unitCache.get(file)
+    if (hit?.text === text && hit.recovered) return hit.recovered
+    const unit = parseRecovery ? parseRecovery() : parse(text, false, true).unit
+    unitCache.set(file, { ...(hit?.text === text ? hit : {}), text, recovered: unit })
+    return unit
+  }
   const hit = unitCache.get(file)
-  if (hit !== undefined && hit.text === text) return hit.unit
-  const stored = readDiskCache ? diskHit(file) : null
-  if (stored?.unit) {
-    unitCache.set(file, { text, unit: stored.unit })
+  if (hit?.text === text && hit.unit) return hit.unit
+  const matching = hit?.text === text ? hit : undefined
+  const stored = diskPath && stamp ? disk.files[file] : null
+  if (stored?.stamp === stamp && stored?.unit) {
+    unitCache.set(file, { ...matching, text, unit: stored.unit })
     return stored.unit
   }
   const { unit } = parse(text)
-  unitCache.set(file, { text, unit })
-  if (readDiskCache) diskStore(file, { unit })
+  unitCache.set(file, { ...matching, text, unit })
+  if (diskPath && stamp) {
+    disk.files[file] = { stamp, unit }
+    diskDirty = true
+  }
   return unit
 }
 
-function cachedTokens(file, text) {
-  const hit = tokenCache.get(file)
-  if (hit !== undefined && hit.text === text) return hit.tokens
-  const stored = diskHit(file)
-  if (stored?.tokens) {
-    tokenCache.set(file, { text, tokens: stored.tokens })
-    return stored.tokens
+function rememberSource(file, entry, extraSize = 0) {
+  const size = (file.length + entry.text.length) * 2 + 256 + extraSize
+  if (size > sourceCacheLimit) return
+  sourceCacheSize -= sourceCache.get(file)?.size ?? 0
+  sourceCache.delete(file)
+  while (sourceCacheSize + size > sourceCacheLimit) {
+    const [oldest, value] = sourceCache.entries().next().value
+    sourceCacheSize -= value.size
+    sourceCache.delete(oldest)
   }
-  const tokens = tokenize(text).tokens
-  tokenCache.set(file, { text, tokens })
-  diskStore(file, { tokens })
-  return tokens
-}
-
-function isIdent(ch) {
-  return !!ch && IDENT.test(ch)
+  sourceCache.set(file, { ...entry, size })
+  sourceCacheSize += size
 }
 
 function lineText(source, line) {
   return String(source).split(/\r?\n/)[line - 1] ?? ''
 }
 
-function locate(source, line, name, fromCol = 1) {
-  const text = lineText(source, line)
-  let at = text.indexOf(name, Math.max(0, fromCol - 1))
+function locate(text, name, fromCol = 1) {
+  let at = text.indexOf(name, utf16Offset(text, fromCol - 1))
   if (at < 0) at = text.indexOf(name)
   return at < 0 ? 1 : at + 1
 }
@@ -111,20 +102,32 @@ function resolveImport(from, name) {
 }
 
 export function wordAt(source, line, col) {
-  const text = lineText(source, line)
-  let i = Math.max(0, Math.min(col - 1, text.length))
-  if (!isIdent(text[i]) && i > 0 && isIdent(text[i - 1])) i--
-  if (!isIdent(text[i])) return null
-  let start = i
-  let end = i + 1
-  while (start > 0 && isIdent(text[start - 1])) start--
-  while (end < text.length && isIdent(text[end])) end++
-  return { name: text.slice(start, end), start: start + 1, end: end + 1 }
+  return wordOnLine(lineText(source, line), col)
+}
+
+function wordOnLine(text, col) {
+  const i = Math.max(0, Math.min(col - 1, text.length))
+  IDENT.lastIndex = 0
+  let match
+  while ((match = IDENT.exec(text)) && match.index <= i) {
+    if (i <= IDENT.lastIndex) return { name: match[0], start: match.index + 1, end: IDENT.lastIndex + 1 }
+  }
+  return null
 }
 
 function readLayer(path) {
   try {
-    return readFileSync(path, 'utf8')
+    const stamp = fileState(path)
+    if (stamp === null) return null
+    const cached = sourceCache.get(path)
+    if (cached?.stamp === stamp) {
+      sourceCache.delete(path)
+      sourceCache.set(path, cached)
+      return cached
+    }
+    const result = { stamp, text: readFileSync(path, 'utf8') }
+    rememberSource(path, result)
+    return result
   } catch {
     return null
   }
@@ -153,51 +156,41 @@ export function loadProgramSources(entry, source, sourceOverride) {
   })
 }
 
-function loadLayers(entry, entrySource, sourceOverride, keepPartialImports = false) {
+function loadLayers(entry, entrySource, sourceOverride, keepPartialImports = false, recover = false, parseEntry) {
   const layers = []
   const seen = new Set()
-  function visit(path, source) {
+  function visit(path, source, parseRecovery) {
     const abs = resolve(path)
     if (seen.has(abs)) return
     seen.add(abs)
     const buffer = source ?? sourceOverride?.(abs)
-    const src = buffer ?? readLayer(abs)
-    if (src === null) return
-    const unit = cachedUnit(abs, src, buffer === undefined)
-    layers.push({ path: abs, source: src, unit })
-    const imports = keepPartialImports && !unit.usings.length ? parseEditorImports(src) : unit.usings
+    const diskSource = buffer == null ? readLayer(abs) : null
+    const src = buffer ?? diskSource?.text
+    if (src === undefined) return
+    const unit = cachedUnit(abs, src, diskSource?.stamp, recover, parseRecovery)
+    let partialImports = []
+    if (keepPartialImports && !unit.usings.length && src.includes('引')) {
+      const cached = unitCache.get(abs)
+      partialImports = cached.partialImports ??= parseEditorImports(src)
+    }
+    layers.push({ path: abs, source: src, unit, hasPartialImports: partialImports.length > 0 })
+    const imports = partialImports.length ? partialImports : unit.usings
     for (const directive of imports) {
-      const dep = resolveImport(abs, directive.path)
-      if (existsSync(dep)) visit(dep)
+      visit(resolveImport(abs, directive.path))
     }
   }
-  visit(entry, entrySource)
+  visit(entry, entrySource, parseEntry)
   flushIndex()
   return layers
 }
 
 function addCandidate(out, layer, node, name, kind, container) {
-  if (!name) return
-  out.push({
-    file: layer.path,
-    line: node.line,
-    col: locate(layer.source, node.line, name, node.col),
-    name,
-    kind,
-    container: container ?? '',
-  })
+  if (name) out(layer, node, name, kind, container)
 }
 
 function addParams(out, layer, params, owner, container) {
   for (const p of params) {
-    out.push({
-      file: layer.path,
-      line: owner.line,
-      col: locate(layer.source, owner.line, p.name, owner.col),
-      name: p.name,
-      kind: 'parameter',
-      container: container ?? '',
-    })
+    addCandidate(out, layer, owner, p.name, 'parameter', container)
   }
 }
 
@@ -248,10 +241,7 @@ function walkStmt(out, layer, stmt, container) {
       walkStmt(out, layer, stmt.body, container)
       break
     case 'foreach':
-      out.push({
-        file: layer.path, line: stmt.line, col: locate(layer.source, stmt.line, stmt.name, stmt.col),
-        name: stmt.name, kind: 'variable', container,
-      })
+      addCandidate(out, layer, stmt, stmt.name, 'variable', container)
       walkExpr(out, layer, stmt.iter, container)
       walkStmt(out, layer, stmt.body, container)
       break
@@ -264,10 +254,7 @@ function walkStmt(out, layer, stmt, container) {
     case 'try':
       walkStmt(out, layer, stmt.body, container)
       for (const c of stmt.catches) {
-        if (c.name) out.push({
-          file: layer.path, line: stmt.line, col: locate(layer.source, stmt.line, c.name, stmt.col),
-          name: c.name, kind: 'variable', container,
-        })
+        addCandidate(out, layer, stmt, c.name, 'variable', container)
         walkStmt(out, layer, c.body, container)
       }
       if (stmt.fin) walkStmt(out, layer, stmt.fin, container)
@@ -328,48 +315,61 @@ function walkDecls(out, layer, decls) {
   }
 }
 
-function collectCandidates(layers) {
-  const out = []
+function chooseDefinition(layers, entry, line, name, memberOnly) {
+  let first = null, own = null, earlier = null
   for (const layer of layers) {
-    walkDecls(out, layer, layer.unit.decls)
-    for (const s of layer.unit.stmts) walkStmt(out, layer, s, '')
+    let rows
+    const add = (layer, node, candidateName, kind, container) => {
+      if (name !== candidateName || (memberOnly && !MEMBER_KINDS.has(kind))) return
+      rows ??= layer.source.split(/\r?\n/)
+      const col = locate(rows[node.line - 1] ?? '', name, node.col)
+      const candidate = { file: layer.path, line: node.line, col, name, kind, container: container ?? '' }
+      first ??= candidate
+      if (layer.path !== entry) return
+      own ??= candidate
+      if (node.line <= line && (!earlier || node.line > earlier.line || (node.line === earlier.line && col > earlier.col))) {
+        earlier = candidate
+      }
+    }
+    walkDecls(add, layer, layer.unit.decls)
+    for (const s of layer.unit.stmts) walkStmt(add, layer, s, '')
+    if (own || first) break
   }
-  return out
+  return earlier ?? own ?? first
 }
 
-function memberOnlyAt(source, line, col) {
-  const text = lineText(source, line)
+function memberOnlyAt(text, col) {
   let i = Math.max(0, col - 2)
   while (i >= 0 && /\s/.test(text[i] ?? '')) i--
   return text[i] === '.'
 }
 
-function chooseDefinition(cands, entry, line, name, memberOnly) {
-  const usable = cands.filter((c) => c.name === name && (!memberOnly || MEMBER_KINDS.has(c.kind)))
-  const own = usable.filter((c) => c.file === entry)
-  const earlier = own.filter((c) => c.line <= line).sort((a, b) => b.line - a.line || b.col - a.col)
-  if (earlier.length) return earlier[0]
-  if (own.length) return own[0]
-  return usable[0] ?? null
-}
-
-function importTarget(entry, source, line, word) {
-  const before = lineText(source, line).slice(0, Math.max(0, word.start - 1))
+function importTarget(entry, text, word) {
+  const before = text.slice(0, Math.max(0, word.start - 1))
   if (!/^\s*引\s+$/.test(before)) return null
   const target = resolveImport(entry, word.name)
   if (!existsSync(target)) return null
   return { file: target, line: 1, col: 1, name: word.name, kind: 'file', container: '' }
 }
 
-export function findDefinition(entry, source, line, col) {
-  const word = wordAt(source, line, col)
+function findDefinitionInLayers(entry, source, line, col, sourceOverride) {
+  const text = lineText(source, line)
+  const word = wordOnLine(text, col)
   if (!word) return { found: false, name: '', definition: null }
-  const imported = importTarget(entry, source, line, word)
+  const imported = importTarget(entry, text, word)
   if (imported) return { found: true, name: word.name, word, definition: imported }
-  const layers = loadLayers(entry, source)
-  const cands = collectCandidates(layers)
-  const definition = chooseDefinition(cands, resolve(entry), line, word.name, memberOnlyAt(source, line, word.start))
-  return { found: definition !== null, name: word.name, word, definition }
+  const layers = loadLayers(entry, source, sourceOverride, true)
+  const definition = chooseDefinition(layers, resolve(entry), line, word.name, memberOnlyAt(text, word.start))
+  return { found: definition !== null, name: word.name, word, definition, layers }
+}
+
+export function findDefinition(entry, source, line, col, sourceOverride) {
+  const { layers, ...result } = findDefinitionInLayers(entry, source, line, col, sourceOverride)
+  return result
+}
+
+export function loadSymbolLayers(entry, source, sourceOverride, parseEntry) {
+  return loadLayers(entry, source, sourceOverride, true, true, parseEntry)
 }
 
 function collectFiles(dir, out) {
@@ -389,42 +389,75 @@ function collectFiles(dir, out) {
   }
 }
 
-function tokenRefs(tokens, name, out, file, source) {
-  for (const t of tokens) {
-    if (t.kind === 'ident' && t.text === name) {
-      out.push({ file, line: t.line, col: t.col, text: lineText(source, t.line).trim() })
-    } else if (t.kind === 'string' && t.segments) {
-      for (const seg of t.segments) {
-        if (seg.kind === 'expr') tokenRefs(seg.tokens, name, out, file, source)
+function indexReferences(source) {
+  const locations = new Map()
+  let size = 0
+  function visit(tokens) {
+    for (const t of tokens) {
+      if (t.kind === 'ident') {
+        let positions = locations.get(t.text)
+        if (!positions) {
+          positions = []
+          locations.set(t.text, positions)
+          size += t.text.length * 2 + 96
+        }
+        positions.push(t.line, t.col)
+        size += 16
+      } else if (t.kind === 'string' && t.segments) {
+        for (const seg of t.segments) if (seg.kind === 'expr') visit(seg.tokens)
       }
     }
+  }
+  visit(tokenize(source).tokens)
+  return { locations, size }
+}
+
+function tokenRefs(name, out, file, source) {
+  // 标识符词法保留原文。没有原始字串的文件无需分词。
+  if (!source.includes(name)) return
+  const cached = sourceCache.get(file)
+  const matching = cached?.text === source ? cached : null
+  let indexed = matching?.indexed
+  if (!indexed) {
+    indexed = indexReferences(source)
+    rememberSource(file, { text: source, stamp: matching?.stamp, indexed }, indexed.size)
+  }
+  const positions = indexed.locations.get(name)
+  if (!positions) return
+  const rows = source.split(/\r?\n/)
+  for (let i = 0; i < positions.length; i += 2) {
+    const line = positions[i]
+    const text = rows[line - 1] ?? ''
+    const col = utf16Offset(text, positions[i + 1] - 1) + 1
+    out.push({ file, line, col, text: text.trim() })
   }
 }
 
 export function findReferences(entry, source, line, col, workspace) {
-  const def = findDefinition(entry, source, line, col)
+  const { layers, ...def } = findDefinitionInLayers(entry, source, line, col)
   if (!def.definition) return { ...def, refs: [], truncated: false }
-  const sources = new Map()
-  for (const layer of loadLayers(entry, source)) sources.set(layer.path, layer.source)
+  const imported = layers && !layers.some(layer => layer.hasPartialImports) ? layers : loadLayers(entry, source)
+  const visited = new Set()
+  const refs = []
+  function add(file, text) {
+    visited.add(file)
+    try {
+      tokenRefs(def.name, refs, file, text)
+    } catch {}
+  }
+  for (const layer of imported) add(layer.path, layer.source)
   if (workspace) {
     const found = []
-    try {
-      if (existsSync(workspace) && statSync(workspace).isDirectory()) collectFiles(workspace, found)
-    } catch {}
+    collectFiles(workspace, found)
     for (const file of found) {
       const abs = resolve(file)
-      if (sources.has(abs)) continue
-      const text = readLayer(abs)
-      if (text !== null && text.length <= 1_000_000) sources.set(abs, text)
+      if (visited.has(abs)) continue
+      const content = readLayer(abs)
+      if (content && content.text.length <= 1_000_000) add(abs, content.text)
     }
   }
-  const refs = []
-  for (const [file, text] of sources) {
-    try {
-      tokenRefs(cachedTokens(file, text), def.name, refs, file, text)
-    } catch {}
-  }
-  refs.sort((a, b) => (a.file === resolve(entry) ? -1 : b.file === resolve(entry) ? 1 : 0) || a.line - b.line || a.col - b.col)
+  const absoluteEntry = resolve(entry)
+  refs.sort((a, b) => (a.file === absoluteEntry ? -1 : b.file === absoluteEntry ? 1 : 0) || a.line - b.line || a.col - b.col)
   const seen = new Set()
   const unique = []
   for (const r of refs) {

@@ -52,6 +52,7 @@ function captureEditorSession() {
 }
 
 function saveSession() {
+  if (restoringFiles) return;
   try { localStorage.setItem(SESSION_KEY, JSON.stringify(captureEditorSession())); } catch (e) {}
 }
 
@@ -63,9 +64,8 @@ function readSession() {
   } catch (e) { return null; }
 }
 
-function restoreSession() {
-  var session;
-  if (resumeAfterUpdate) {
+function restoreSession(session) {
+  if (!session && resumeAfterUpdate) {
     try {
       var snapshot = sessionStorage.getItem(UPDATE_SESSION_KEY);
       sessionStorage.removeItem(UPDATE_SESSION_KEY);
@@ -75,25 +75,63 @@ function restoreSession() {
   session ||= readSession();
   if (!session || (!session.root && session.files.length === 0)) return false;
   restoringFiles = true;
-  var chain = Promise.resolve();
-  if (session.root) chain = chain.then(function () { return loadTree(session.root); });
-  session.files.forEach(function (f) {
-    if (!f || typeof f.path !== 'string') return;
-    chain = chain.then(function () {
-      return openPath(f.path, f.cursor && f.cursor.line + 1, f.cursor && f.cursor.ch + 1, f);
-    });
-  });
-  chain.then(function () {
+  restoreSessionFiles(session).then(function () {
     restoringFiles = false;
-    if (session.active) {
-      for (var i = 0; i < TABS.length; i++) {
-        if (TABS[i].path === session.active) { activate(i); break; }
-      }
-    }
-    if (current() && session.cursor) cm.setCursor(session.cursor);
     saveSession();
   }).catch(function (e) { restoringFiles = false; setStatus('恢复上次打开失败：' + e, 'err'); });
   return true;
+}
+
+async function restoreSessionFiles(session) {
+  var files = session.files.filter(function (f) { return f && typeof f.path === 'string' && f.path; });
+  var savedOrder = new Map(files.map(function (f, index) { return [editorPathKey(f.path), index]; }));
+  var preferred = files.find(function (f) { return f.path === session.active; }) || files[files.length - 1];
+  var treeReady = session.root ? loadTree(session.root) : null;
+  var failures = [];
+  async function read(f) {
+    try { return await readEditorFile(f.path); }
+    catch (e) { failures.push(baseName(f.path) + '：' + e.message); return null; }
+  }
+  function restore(data, f, cursor) {
+    if (!data) return null;
+    if (!treeReady && !TREE_ROOT) treeReady = loadTree(data.unityProject ? data.unityProject.assets : data.dir);
+    var existing = TABS.find(function (t) { return editorPathKey(t.path) === editorPathKey(data.file); });
+    if (existing) return existing;
+    var t = addTab(data, f, true);
+    if (cursor) t.doc.setCursor(cursor);
+    return t;
+  }
+  var activeBefore = current();
+  var remaining = files.filter(function (f) { return f !== preferred; });
+  var preferredRead = preferred && read(preferred);
+  var firstBatch = Promise.all(remaining.slice(0, 5).map(read));
+  var first = preferred && restore(await preferredRead, preferred, session.cursor || preferred.cursor);
+  if (first && current() === activeBefore) activate(TABS.indexOf(first), document.activeElement === document.body);
+  for (var start = 0; start < remaining.length; start += 5) {
+    var batch = remaining.slice(start, start + 5);
+    var loaded = start === 0 ? await firstBatch : await Promise.all(batch.map(read));
+    batch.forEach(function (f, index) { restore(loaded[index], f, f.cursor); });
+  }
+  await treeReady;
+
+  var selected = current();
+  TABS.sort(function (a, b) {
+    return (savedOrder.get(editorPathKey(a.path)) ?? files.length) - (savedOrder.get(editorPathKey(b.path)) ?? files.length);
+  });
+  ACTIVE = TABS.indexOf(selected);
+  if (ACTIVE < 0 && TABS.length) activate(TABS.length - 1, false);
+  var panelFile = TABS.findLast(function (t) { return t.dock === 'panel' && !t.floating; });
+  if (panelFile && !panelEditor) {
+    ensurePanelEditor();
+    showDockedFile(panelEditor, panelFile);
+    activeToolTab = null;
+  }
+  renderTabs();
+  if (selected) {
+    var tabList = selected.dock === 'panel' ? panelTabsEl : tabsEl;
+    revealTab(tabList, tabList.querySelector('.tab.active'));
+  }
+  if (failures.length) setStatus('部分文件未能恢复：' + failures.join('；'), 'err');
 }
 
 function showDockedFile(editor, t) {
@@ -185,6 +223,12 @@ function renderTabs() {
   updateWelcome();
   renderDiskChanges();
 }
+function ensurePanelEditor() {
+  if (panelEditor) return;
+  panelEditor = createDockEditor(panelCmhost);
+  bindDockEditor(panelEditor);
+  applyEditorSettings(panelEditor);
+}
 function activate(idx, focus) {
   if (idx < 0 || idx >= TABS.length) return;
   if (TABS[idx].floating) { if (focus !== false && TABS[idx].floatEditor) focusEditorView(TABS[idx].floatEditor); return; }
@@ -194,11 +238,7 @@ function activate(idx, focus) {
   if (!restoringFiles) rememberQuickFile(t.path);
   FILE = t.path;
   if (t.dock === 'panel') {
-    if (!panelEditor) {
-      panelEditor = createDockEditor(panelCmhost);
-      bindDockEditor(panelEditor);
-      applyEditorSettings(panelEditor);
-    }
+    ensurePanelEditor();
     activeToolTab = null;
     cm = panelEditor;
   } else {
@@ -215,6 +255,7 @@ function activate(idx, focus) {
   if (focus !== false) focusEditorView(cm);
   if (previousDoc !== t.doc || !t.problems) scheduleCheck(t);
   updateCursor();
+  if (!t.preview) loadUnityHints();
   refreshWorkspaceSources();
   saveSession();
 }
@@ -224,13 +265,16 @@ function tabDisplayText(data) {
 function tabFileReadOnly(data) {
   return !!(data.truncated || data.preview === 'image' || data.preview === 'unsupported');
 }
-function addTab(data, placement) {
+function addTab(data, placement, background) {
   var existing = -1;
   for (var i = 0; i < TABS.length; i++) if (editorPathKey(TABS[i].path) === editorPathKey(data.file)) existing = i;
-  if (existing >= 0) { activate(existing); return; }
+  if (existing >= 0) {
+    if (!background) activate(existing);
+    return TABS[existing];
+  }
   var t = {
     path: data.file, name: data.name, doc: new CodeMirror.Doc(tabDisplayText(data), data.preview ? 'text/plain' : 'csay'),
-    savedContent: data.content, unityProject: data.unityProject, dirty: false,
+    savedContent: data.content, unityProject: data.unityProject, unitySource: data.unitySource, dirty: false,
     diskStamp: data.diskStamp, imageStamp: data.diskStamp,
     preview: data.preview, truncated: data.truncated, textFormat: data.textFormat,
     readOnly: tabFileReadOnly(data),
@@ -249,7 +293,8 @@ function addTab(data, placement) {
       t.timelineDiffTimer = setTimeout(function () { refreshTimelineComparison(t); }, 120);
     }
   });
-  activate(TABS.length - 1);
+  if (!background) activate(TABS.length - 1);
+  return t;
 }
 function syncTabDirty(t) {
   var wasDirty = t.dirty;
@@ -360,20 +405,6 @@ async function closeOtherTabs(keep) {
   var tabs = TABS.filter(function (t) { return t !== keep && !t.pinned; });
   if (await closeTabsInOrder(tabs, '关闭其他文件') === 'closed' && TABS.includes(keep)) activate(TABS.indexOf(keep));
 }
-function selectTreePath(path) {
-  if (!path) return;
-  var target = String(path).split('\\').join('/');
-  var rows = treeEl.querySelectorAll('[data-path]');
-  for (var i = 0; i < rows.length; i++) {
-    if (String(rows[i].dataset.path).split('\\').join('/') !== target) continue;
-    var box = rows[i].closest('details');
-    while (box) { box.open = true; box = box.parentElement ? box.parentElement.closest('details') : null; }
-    SELECTED = { path: rows[i].dataset.path, dir: false, name: baseName(rows[i].dataset.path) };
-    selectNode(SELECTED);
-    rows[i].scrollIntoView({ block: 'nearest' });
-    return;
-  }
-}
 function openPath(path, line, col, placement) {
   if (!path) return Promise.resolve(false);
   if (/\.csayproj$/i.test(path)) { selectTreePath(path); editProject(); return Promise.resolve(true); }
@@ -419,6 +450,7 @@ async function reloadEditorTab(t, allowDirty) {
   if (t.dirty) clearEditorDraft(t);
   t.dirty = false;
   t.savedContent = d.content;
+  t.unitySource = d.unitySource;
   t.diskStamp = t.imageStamp = d.diskStamp;
   t.diskChange = null;
   t.preview = d.preview;
@@ -452,7 +484,8 @@ function requestFormat(text) {
       text: text,
       indent: ' '.repeat(Number(SETTINGS.tabSize) || 4),
       braceStyle: SETTINGS.formatBrace,
-      blankLines: SETTINGS.formatBlankLines
+      blankLines: SETTINGS.formatBlankLines,
+      preservePunctuation: SETTINGS.formatPreservePunctuation
     })
   }).then(function (r) { return r.json(); });
 }
@@ -496,6 +529,7 @@ function saveTab(t, options) {
           if (savedText !== text && t.doc.getValue() === text) replaceTabText(t, savedText);
           syncTabDirty(t);
           refreshWorkspaceSources();
+          refreshUnityAliasTabs(path);
           t.timelineError = d.timelineError;
           if (d.timelineError) setStatus(d.timelineError, 'err');
           if (d.timelineVersion || d.timelineError) refreshSavedTimeline(t);
@@ -525,34 +559,106 @@ function saveAll() {
   }
   return chain;
 }
+var editorRun = null;
+var runForm = document.getElementById('runInputForm');
+var runInput = document.getElementById('runInput');
+
+function postEditorRun(url, body) {
+  return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    signal: editorRun.controller.signal })
+    .then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data.error || '运行请求失败。');
+        return data;
+      });
+    });
+}
+
+function cancelEditorRun() {
+  if (!editorRun) return;
+  editorRun.controller.abort();
+  if (editorRun.session) {
+    navigator.sendBeacon('/api/run/command', new Blob([JSON.stringify({ session: editorRun.session, action: 'stop' })],
+      { type: 'application/json' }));
+  }
+  finishEditorRun();
+}
+
+function finishEditorRun() {
+  editorRun = null;
+  runForm.hidden = true;
+}
+
+function renderEditorRun(data, stopped) {
+  var html = esc(data.output || '');
+  if (data.error) html += (html && !html.endsWith('\n') ? '\n' : '') + '<span class="errline">' + esc(data.error) + '</span>';
+  showOutput(html, data.ok);
+  if (data.input) {
+    editorRun.session = data.session;
+    editorRun.input = data.input;
+    runForm.hidden = false;
+    runInput.value = '';
+    runForm.querySelectorAll('button').forEach(function (button) { button.disabled = false; });
+    runInput.focus();
+    setStatus('程序等待输入');
+    return;
+  }
+  finishEditorRun();
+  setStatus(stopped ? '已停止运行' : (data.ok ? '运行完成' : '运行失败'), data.ok ? 'ok' : 'err');
+}
+
+function failEditorRun(error) {
+  cancelEditorRun();
+  setStatus('运行失败：' + error.message, 'err');
+}
+
 function doRun() {
+  if (editorRun) { tab('o'); return; }
   var t = current();
   if (!t) { setStatus('没有打开的文件', 'err'); return; }
   if (t.preview) { setStatus('请选择要运行的 Csay 源文件。'); return; }
-  if (t.unityProject) { setStatus('请在 Unity 中进入 Play 模式运行此脚本'); return; }
+  if (t.unitySource) { setStatus('请在 Unity 中进入 Play 模式运行此脚本'); return; }
+  var run = editorRun = { controller: new AbortController() };
   setStatus('编译运行中…');
   tab('o');
   saveTab(t).then(function (ok) {
-    if (!ok) return;
-    if (t.dirty) { setStatus('文件仍有未保存的修改，请再次运行'); return; }
+    if (editorRun !== run) return;
+    if (!ok) { finishEditorRun(); return; }
+    if (t.dirty) { finishEditorRun(); setStatus('文件仍有未保存的修改，请再次运行'); return; }
     var revision = t.checkRevision;
-    return fetch('/api/run', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ file: t.path, content: t.doc.getValue() }) })
-      .then(function (r) { return r.json(); })
+    return postEditorRun('/api/run', { file: t.path, content: t.doc.getValue() })
       .then(function (d) {
+        if (editorRun !== run) return;
         if (revision === t.checkRevision && TABS.includes(t) && d.diags?.length && !t.problems?.diagnostics?.length) {
           publishProblems(t, d.diags);
         }
-        var html = '';
-        if (d.output) html += esc(d.output);
-        if (d.error) html += '<span class="errline">' + esc(d.error) + '</span>';
-        showOutput(html, d.ok);
-        setStatus(d.ok ? '运行完成' : '运行失败', d.ok ? 'ok' : 'err');
+        renderEditorRun(d);
       });
-  }).catch(function (e) { setStatus('运行失败：' + e, 'err'); });
+  }).catch(function (error) { if (editorRun === run) failEditorRun(error); });
 }
+
+function runCommand(action) {
+  if (!editorRun?.input) return;
+  var run = editorRun;
+  var request = { session: editorRun.session, action: action, input: editorRun.input, text: runInput.value };
+  editorRun.input = null;
+  runForm.querySelectorAll('button').forEach(function (button) { button.disabled = true; });
+  postEditorRun('/api/run/command', request)
+    .then(function (data) { if (editorRun === run) renderEditorRun(data, action === 'stop'); })
+    .catch(function (error) { if (editorRun === run) failEditorRun(error); });
+}
+
+runForm.addEventListener('submit', function (event) {
+  event.preventDefault();
+  runCommand('input');
+});
+document.getElementById('endRunInput').addEventListener('click', function () { runCommand('eof'); });
+document.getElementById('stopRun').addEventListener('click', function () { runCommand('stop'); });
+window.addEventListener('pagehide', cancelEditorRun);
+
 function showOutput(html, ok) {
   var box = document.getElementById('output');
-  box.innerHTML = html || '(无输出)';
+  document.getElementById('runOutput').innerHTML = html || '(无输出)';
   box.classList.toggle('ok', !!ok);
   tab('o');
 }

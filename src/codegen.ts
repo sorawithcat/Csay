@@ -13,6 +13,7 @@ import type { CompilationUnit, Stmt, Expr, TypeRef, Param, Accessor, Decl, CaseC
 import { arrangeArguments } from './arguments.ts'
 import { RUNTIME_C } from './runtime.ts'
 import { expandGenerics } from './generics.ts'
+import { builtinCallable, callableSignatureKey, callableTypeError } from './callable-types.ts'
 
 export class Unsupported extends Error {}
 
@@ -60,7 +61,7 @@ type Visibility = '公开' | '私有' | '保护' | '内部'
 
 interface FieldInfo { name: string; cn: string; type: CType; vis: Visibility; isPrivate: boolean; isReadonly: boolean; isConst: boolean; isStatic: boolean; init: Expr | null; constC: string | null }
 interface MethodInfo {
-  name: string; cn: string; ret: CType; params: CType[]; defaults: (Expr | null)[]; modes: ('ref' | 'out' | null)[]; minArgs: number; isStatic: boolean; vis: Visibility; isPrivate: boolean; raw: any
+  name: string; cn: string; ret: CType; params: CType[]; paramNames: string[]; defaults: (Expr | null)[]; modes: ('ref' | 'out' | null)[]; minArgs: number; isStatic: boolean; vis: Visibility; isPrivate: boolean; raw: any
 }
 interface PropInfo {
   name: string; type: CType; getCn: string | null; setCn: string | null; vis: Visibility; isPrivate: boolean; isStatic: boolean; raw: any
@@ -68,7 +69,11 @@ interface PropInfo {
 interface CtorInfo { cn: string; initCn: string; params: CType[]; defaults: (Expr | null)[]; modes: ('ref' | 'out' | null)[]; minArgs: number; vis: Visibility; raw: any }
 interface IfaceMethod { name: string; cn: string; ret: CType; params: CType[]; modes: ('ref' | 'out' | null)[]; defaults: (Expr | null)[]; minArgs: number; paramNames: string[] }
 interface IfaceProp { name: string; type: CType; hasGet: boolean; hasSet: boolean }
-interface DelegateInfo { name: string; cn: string; params: CType[]; ret: CType; raw: any; paramNames: string[] }
+interface DelegateInfo { name: string; cn: string; params: CType[]; ret: CType; paramNames: string[] }
+interface OwnedMethod { owner: string; method: MethodInfo }
+const noMethods: readonly OwnedMethod[] = []
+interface IfaceMethodSlot { method: IfaceMethod; index: number }
+interface AbstractMethods { owner: TypeInfo; methods: MethodInfo[]; inherited?: AbstractMethods }
 interface TypeInfo {
   kind: 'class' | 'struct' | 'interface' | 'enum'
   name: string
@@ -80,14 +85,23 @@ interface TypeInfo {
   isSealed: boolean
   /** 实现的接口名，按声明顺序 */
   impls: string[]
+  interfaces: readonly string[]
+  tagPath: string
+  abstractMethods?: AbstractMethods
   fields: FieldInfo[]
+  fieldsByName?: Map<string, FieldInfo>
+  staticFieldsByName?: Map<string, FieldInfo>
   methods: MethodInfo[]
+  methodsByName?: Map<string, OwnedMethod[]>
   props: PropInfo[]
+  propsByName?: Map<string, PropInfo>
+  staticPropsByName?: Map<string, PropInfo>
   ctors: CtorInfo[]
   tag: number
   enumItems: { name: string; cn: string }[]
   /** 仅接口：按声明顺序，索引即虚表槽位 */
   ifaceMethods: IfaceMethod[]
+  ifaceMethodsByName?: Map<string, IfaceMethodSlot[]>
   ifaceProps: IfaceProp[]
 }
 
@@ -117,12 +131,24 @@ function collectNameRefs(node: unknown, out: Set<string>): void {
 }
 
 /** 命名空间只做声明分组，编译时展开为同一作用域的声明。 */
-function flattenDecls(decls: Decl[]): Decl[] {  const out: Decl[] = []
+function flattenDecls(decls: Decl[], out: Decl[] = []): Decl[] {
   for (const d of decls) {
-    if (d.kind === 'namespace') out.push(...flattenDecls(d.decls))
+    if (d.kind === 'namespace') flattenDecls(d.decls, out)
     else out.push(d)
   }
   return out
+}
+
+function insertLines(out: string[], index: number, ...sections: string[][]): void {
+  let count = 0
+  for (const section of sections) count += section.length
+  if (count === 0) return
+  const end = out.length
+  out.length += count
+  out.copyWithin(index + count, index, end)
+  for (const section of sections) {
+    for (const line of section) out[index++] = line
+  }
 }
 
 interface FuncInfo { cn: string; ret: CType; params: CType[]; defaults: (Expr | null)[]; minArgs: number; paramNames: string[]; modes: ('ref' | 'out' | null)[] }
@@ -135,6 +161,10 @@ export class CodeGen {
   private funcs = new Map<string, FuncInfo[]>()
   private refNames = new Map<string, string>()
   private types = new Map<string, TypeInfo>()
+  private inheritanceRoots?: TypeInfo[]
+  private derivedTypes = new Map<TypeInfo, TypeInfo[]>()
+  private inheritedMethods = new WeakMap<TypeInfo, Map<string, readonly OwnedMethod[]>>()
+  private interfaceMethods = new WeakMap<IfaceMethod, Map<TypeInfo, OwnedMethod | null>>()
   /** 命名空间限定的类型名（A.B.C）→ 实际类型名。 */
   private typeAliases = new Map<string, string>()
   private delegates = new Map<string, DelegateInfo>()
@@ -163,11 +193,10 @@ export class CodeGen {
   /** 文本 选择 用 if 链生成，跳出 需要跳到链尾而不是跳出外层循环。 */
   private switchBreakStack: { label: string; loopDepth: number }[] = []
   /** 当前正在生成的方法所属的类，方法表供裸调用同类方法使用 */
-  private classMethods: Map<string, { name: string; ret: CType; params: CType[]; defaults: (Expr | null)[]; modes: ('ref' | 'out' | null)[]; minArgs: number; cn: string; paramNames: string[] }[]> | null = null
+  private classMethods: Map<string, OwnedMethod[]> | null = null
   /** 顶层变量提升成 C 全局变量，函数里可以读写 */
   private globalNames = new Set<string>()
   private debuggerMode = false
-  private readsInput = false
   private debuggerName: string | null = null
 
   constructor(file: string, debug = false, debuggerMode = false) {
@@ -179,6 +208,10 @@ export class CodeGen {
   // ---------------- 基础设施 ----------------
 
   private debuggerAt(line: number, source: string): void {
+    const file = source.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    this.push(`#line ${line} "${file}"`)
+    this.push('if (csay_dbg_probe(__FILE__, __LINE__)) {')
+    this.indent++
     const seen = new Set<string>()
     for (const scope of this.scopes) {
       for (const [cn, t] of scope) {
@@ -189,9 +222,11 @@ export class CodeGen {
         if (value !== null) this.push(`csay_dbg_var_str(${JSON.stringify(cn)}, ${value});`)
       }
     }
-    const file = source.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
-    this.push(`#line ${line} "${file}"`)
-    this.push('csay_dbg_line(__FILE__, __LINE__, __func__);')
+    this.push('csay_dbg_snapshot(__func__);')
+    this.indent--
+    this.push('}')
+    // 调试取值本身展开成多行，执行语句仍映射到它的源代码行。
+    if (!this.debug) this.push(`#line ${line} "${file}"`)
   }
 
   private debugValue(cn: string, t: CType): string | null {
@@ -249,6 +284,25 @@ export class CodeGen {
     }
     const alias = this.typeAliases.get(t.name)
     if (alias !== undefined && t.typeArgs.length === 0) return alias
+    const signature = builtinCallable(t, alias !== undefined)
+    if (signature) {
+      const invalid = callableTypeError(signature)
+      if (invalid) throw new Unsupported(invalid)
+      const params = signature.params.map((p) => this.resolveType(p))
+      const ret = this.resolveType(signature.ret)
+      const key = callableSignatureKey(params, ret)
+      if (!this.delegates.has(key)) {
+        let name: string
+        do { name = `builtin_delegate_${this.counter++}` }
+        while (this.types.has(name) || this.delegates.has(name))
+        const info: DelegateInfo = {
+          name: t.name, cn: `Csay_${name}`, params, ret, paramNames: params.map((_, i) => `p${i}`),
+        }
+        this.delegates.set(key, info)
+        this.delegateOrder.push(info)
+      }
+      return `委托:${key}`
+    }
     if (t.name === '列表' || t.name === '集合' || t.name === '队列' || t.name === '栈') {
       if (t.typeArgs.length !== 1) throw new Unsupported(`${t.name} 需要 1 个类型参数`)
       return `列表:${this.resolveType(t.typeArgs[0])}`
@@ -346,13 +400,13 @@ export class CodeGen {
    * 目前只有一种转换——类对象 → 接口引用（带上虚表指针）。
    */
   private delegateThunk(d: DelegateInfo, fn: string): string {
-    if (d.params.some((p) => p.endsWith('[]'))) throw new Unsupported('委托的数组参数暂不能直接绑定普通函数')
     const cn = `Csay_delegate_${this.counter++}`
-    const params = ['void* env', ...d.params.map((p, i) => `${this.cType(p)} a${i}`)]
+    const params = ['void* env', ...d.params.flatMap((p, i) =>
+      this.isArray(p) ? [`${this.cType(p)} a${i}`, `CsayInt a${i}_len`] : [`${this.cType(p)} a${i}`])]
     this.lambdaProtos.push(`static ${this.cType(d.ret)} ${cn}(${params.join(', ')});`)
     this.lambdaBodies.push(`static ${this.cType(d.ret)} ${cn}(${params.join(', ')}) {`)
     this.lambdaBodies.push('    (void)env;')
-    const call = `${fn}(${d.params.map((_, i) => `a${i}`).join(', ')})`
+    const call = `${fn}(${d.params.flatMap((p, i) => this.isArray(p) ? [`a${i}`, `a${i}_len`] : [`a${i}`]).join(', ')})`
     this.lambdaBodies.push(d.ret === '无' ? `    ${call};` : `    return ${call};`)
     this.lambdaBodies.push('}')
     this.lambdaBodies.push('')
@@ -476,18 +530,6 @@ export class CodeGen {
     return '公开'
   }
 
-  private classTagPath(info: TypeInfo): string {
-    let path = '_tag'
-    let cur = info.base
-    while (cur !== null) {
-      path = 'base.' + path
-      const base = this.types.get(cur)
-      if (base === undefined) break
-      cur = base.base
-    }
-    return path
-  }
-
   private isSubclassOf(cur: string, owner: string): boolean {
     let c: string | null = cur
     while (c !== null) {
@@ -517,26 +559,13 @@ export class CodeGen {
     return info
   }
 
-  /** 类（含父类链）声明的全部接口，去重后按发现顺序 */
-  private allImpls(className: string): string[] {
-    const out: string[] = []
-    let cur: string | null = className
-    while (cur !== null) {
-      const info = this.types.get(cur)
-      if (info === undefined) break
-      for (const i of info.impls) if (!out.includes(i)) out.push(i)
-      cur = info.base
-    }
-    return out
-  }
-
   /** 找属性并返回它定义在哪个类，用于虚表跳板转型 */
   private findPropWithOwner(owner: string, name: string): { owner: string; prop: PropInfo } | null {
     let cur: string | null = owner
     while (cur !== null) {
       const info = this.types.get(cur)
       if (info === undefined) return null
-      const p = info.props.find((x) => x.name === name)
+      const p = info.propsByName?.get(name)
       if (p !== undefined) return { owner: cur, prop: p }
       if (info.base === null) return null
       cur = info.base
@@ -550,7 +579,7 @@ export class CodeGen {
     while (cur !== null) {
       const info = this.types.get(cur)
       if (info === undefined) return null
-      const f = info.fields.find((x) => x.name === name && !x.isStatic)
+      const f = info.fieldsByName?.get(name)
       if (f !== undefined) return { path: [...path, f.cn], type: f.type, name: f.name, vis: f.vis, isReadonly: f.isReadonly, isConst: f.isConst, constC: f.constC, owner: cur }
       if (info.base === null) return null
       const baseInfo = this.types.get(info.base)
@@ -566,7 +595,7 @@ export class CodeGen {
     while (cur !== null) {
       const info = this.types.get(cur)
       if (info === undefined) return null
-      const f = info.fields.find((x) => x.name === name && x.isStatic)
+      const f = info.staticFieldsByName?.get(name)
       if (f !== undefined) return { ...f, owner: cur }
       if (info.base === null) return null
       const baseInfo = this.types.get(info.base)
@@ -581,7 +610,7 @@ export class CodeGen {
     while (cur !== null) {
       const info = this.types.get(cur)
       if (info === undefined) return null
-      const p = info.props.find((x) => x.name === name && x.isStatic)
+      const p = info.staticPropsByName?.get(name)
       if (p !== undefined) return { ...p, owner: cur }
       if (info.base === null) return null
       const baseInfo = this.types.get(info.base)
@@ -596,15 +625,15 @@ export class CodeGen {
   }
 
   /** 静态字段声明处的初始化表达式，按类型和字段顺序生成一个初始化函数。 */
-  private staticInitBodies(): string[] {
-    const out: string[] = []
+  private emitStaticInitializers(out: string[]): void {
     for (const info of this.types.values()) {
       if (info.kind === 'interface' || info.kind === 'enum') continue
       const inits = info.fields.filter((f) => f.isStatic && f.init !== null)
       if (inits.length === 0) continue
       const savedOut = this.out
       const savedSelf = this.selfType
-      this.out = []
+      out.push(`static void ${info.cn}_static_init(void) {`)
+      this.out = out
       this.selfType = info.kind === 'class' ? `类:${info.name}` : `结构:${info.name}`
       this.enter()
       for (const f of inits) {
@@ -612,24 +641,34 @@ export class CodeGen {
         this.out.push(`    ${this.staticFieldCName(info.name, f)} = ${this.coerce(v, f.type)};`)
       }
       this.leave()
-      out.push(`static void ${info.cn}_static_init(void) {`, ...this.out, '}')
+      out.push('}')
       this.out = savedOut
       this.selfType = savedSelf
     }
-    return out
   }
 
-  private findMethodsWithOwner(owner: string, name: string): { owner: string; method: MethodInfo }[] {
-    let cur: string | null = owner
-    while (cur !== null) {
-      const info = this.types.get(cur)
-      if (info === undefined) return []
-      const list = info.methods.filter((x) => x.name === name).map((method) => ({ owner: cur as string, method }))
-      if (list.length > 0) return list
-      if (info.base === null) return []
-      cur = info.base
+  private findMethodsWithOwner(owner: string, name: string): readonly OwnedMethod[] {
+    let path: TypeInfo[] | undefined
+    let result = noMethods
+    for (let info = this.types.get(owner); info !== undefined; ) {
+      const list = info.methodsByName?.get(name) ?? this.inheritedMethods.get(info)?.get(name)
+      if (list !== undefined) {
+        result = list
+        break
+      }
+      if (info.base === null) break
+      // 常字段的初值可能在成员收集完成前查询方法。
+      if (this.inheritanceRoots) (path ??= []).push(info)
+      info = this.types.get(info.base)
     }
-    return []
+    if (path) {
+      for (const info of path) {
+        let methods = this.inheritedMethods.get(info)
+        if (!methods) this.inheritedMethods.set(info, methods = new Map())
+        methods.set(name, result)
+      }
+    }
+    return result
   }
   private findMethodWithOwner(owner: string, name: string): { owner: string; method: MethodInfo } | null {
     return this.findMethodsWithOwner(owner, name)[0] ?? null
@@ -638,6 +677,69 @@ export class CodeGen {
     return this.findMethodsWithOwner(owner, name).find((x) =>
       x.method.params.length === params.length && x.method.params.every((p, i) => p === params[i])) ?? null
   }
+
+  private collectVirtualTargets(signatures: ReadonlyMap<string, MethodInfo>): Map<string, { tag: number; target: OwnedMethod }[]> {
+    const methods = new Map<string, { key: string; params: CType[] }[]>()
+    for (const [key, sig] of signatures) {
+      const overloads = methods.get(sig.name) ?? []
+      overloads.push({ key, params: sig.params })
+      methods.set(sig.name, overloads)
+    }
+    const targets = new Map<string, { tag: number; target: OwnedMethod }[]>()
+    if (methods.size === 0) return targets
+    type Group = { key: string; target: OwnedMethod }[]
+    const active = new Map<string, Group>()
+    const enter = (info: TypeInfo) => {
+      const changed: [string, Group | undefined][] = []
+      for (const [name, overloads] of info.methodsByName ?? []) {
+        const virtuals = methods.get(name)
+        if (!virtuals) continue
+        const group: Group = []
+        for (const { key, params } of virtuals) {
+          const target = overloads.find(({ method }) =>
+            method.params.length === params.length && method.params.every((p, i) => p === params[i]))
+          if (!target || target.method.raw.body === null) continue
+          const mods = target.method.raw.modifiers as string[]
+          if (mods.includes('虚拟') || mods.includes('覆盖') || mods.includes('抽象')) group.push({ key, target })
+        }
+        // 同名方法会遮蔽父类的整个重载组，包括只定义非虚方法的情况。
+        const previous = active.get(name)
+        if (previous || group.length > 0) changed.push([name, previous])
+        if (group.length > 0) active.set(name, group)
+        else active.delete(name)
+      }
+      if (info.kind === 'class' && info.tag !== 0) {
+        for (const group of active.values()) {
+          for (const { key, target } of group) {
+            let cases = targets.get(key)
+            if (!cases) targets.set(key, cases = [])
+            cases.push({ tag: info.tag, target })
+          }
+        }
+      }
+      return { children: this.derivedTypes.get(info), index: 0, changed }
+    }
+    for (const root of this.inheritanceRoots ?? []) {
+      const stack = [enter(root)]
+      while (stack.length > 0) {
+        const current = stack[stack.length - 1]
+        const child = current.children?.[current.index++]
+        if (child) {
+          stack.push(enter(child))
+          continue
+        }
+        for (const [name, previous] of current.changed) {
+          if (previous) active.set(name, previous)
+          else active.delete(name)
+        }
+        stack.pop()
+      }
+    }
+    // 继承遍历与源码声明的顺序可以不同，按原来的类型标签输出分支。
+    for (const cases of targets.values()) cases.sort((a, b) => a.tag - b.tag)
+    return targets
+  }
+
   private dispatchName(name: string, params: CType[]): string {
     if (params.length === 0) return name
     const encode = (p: string): string => [...p]
@@ -654,7 +756,7 @@ export class CodeGen {
     while (cur !== null) {
       const info = this.types.get(cur)
       if (info === undefined) return null
-      const p = info.props.find((x) => x.name === name)
+      const p = info.propsByName?.get(name)
       if (p !== undefined) return p
       if (info.base === null) return null
       cur = info.base
@@ -664,11 +766,39 @@ export class CodeGen {
 
   // ---------------- 收集 ----------------
 
+  private indexInheritance(): void {
+    const roots: TypeInfo[] = []
+    for (const info of this.types.values()) {
+      const parent = info.base === null ? undefined : this.types.get(info.base)
+      if (!parent) roots.push(info)
+      else {
+        let children = this.derivedTypes.get(parent)
+        if (!children) this.derivedTypes.set(parent, children = [])
+        children.push(info)
+      }
+    }
+    const ordered = roots.slice()
+    for (let index = 0; index < ordered.length; index++) {
+      const info = ordered[index]
+      const parent = info.base === null ? undefined : this.types.get(info.base)
+      if (parent) info.tagPath = 'base.' + parent.tagPath
+      const inherited = parent?.interfaces ?? []
+      info.interfaces = info.impls.length === 0 ? inherited : [...new Set([...info.impls, ...inherited])]
+      const abstracts = info.methods.filter(method => method.raw.modifiers.includes('抽象'))
+      info.abstractMethods = abstracts.length === 0
+        ? parent?.abstractMethods
+        : { owner: info, methods: abstracts, inherited: parent?.abstractMethods }
+      for (const child of this.derivedTypes.get(info) ?? []) ordered.push(child)
+    }
+    if (ordered.length !== this.types.size) throw new Unsupported('继承关系存在循环')
+    this.inheritanceRoots = roots
+  }
+
   private collect(unit: CompilationUnit): void {
     const decls = flattenDecls(unit.decls)
     for (const d of decls) {
       if (d.kind !== 'delegate') continue
-      const info: DelegateInfo = { name: d.name, cn: `Csay_${d.name}`, params: [], ret: '无', raw: d, paramNames: d.params.map((p) => p.name) }
+      const info: DelegateInfo = { name: d.name, cn: `Csay_${d.name}`, params: [], ret: '无', paramNames: d.params.map((p) => p.name) }
       this.delegates.set(d.name, info)
       this.delegateOrder.push(info)
     }
@@ -679,7 +809,7 @@ export class CodeGen {
         name: d.name, cn: `Csay_${d.name}`, base: null as string | null,
         isAbstract: ('modifiers' in d ? d.modifiers : []).includes('抽象'),
         isSealed: ('modifiers' in d ? d.modifiers : []).includes('密封'),
-        impls: [] as string[], fields: [], methods: [], props: [], ctors: [], tag: 0,
+        impls: [] as string[], interfaces: [], tagPath: '_tag', fields: [], methods: [], props: [], ctors: [], tag: 0,
         enumItems: [], ifaceMethods: [], ifaceProps: [],
       }
       if (d.kind === 'enum') {
@@ -711,8 +841,9 @@ export class CodeGen {
     }
     addAliases(unit.decls, [])
 
-    for (const info of this.delegateOrder) {
-      const d = info.raw as Extract<Decl, { kind: 'delegate' }>
+    for (const d of decls) {
+      if (d.kind !== 'delegate') continue
+      const info = this.delegates.get(d.name)!
       info.params = d.params.map((p) => this.resolveType(p.type))
       info.ret = this.resolveType(d.ret)
     }
@@ -744,15 +875,21 @@ export class CodeGen {
           const type = this.resolveType(m.type)
           const isConst = m.modifiers.includes('常')
           const constC = isConst && m.init !== null ? this.coerce(this.expr(m.init), type) : null
-          info.fields.push({ name: m.name, cn: `m${fi++}`, type, vis, isPrivate: vis === '私有', isReadonly: m.modifiers.includes('只读') || isConst, isConst, isStatic, init: m.init, constC })
+          const field: FieldInfo = { name: m.name, cn: `m${fi++}`, type, vis, isPrivate: vis === '私有', isReadonly: m.modifiers.includes('只读') || isConst, isConst, isStatic, init: m.init, constC }
+          info.fields.push(field)
+          const index = isStatic ? (info.staticFieldsByName ??= new Map()) : (info.fieldsByName ??= new Map())
+          if (!index.has(m.name)) index.set(m.name, field)
         } else if (m.kind === 'method') {
           const vis = this.visOf(m.modifiers)
-          const overloadNo = info.methods.filter((x) => x.name === m.name).length
-          info.methods.push({
+          const index = info.methodsByName ??= new Map()
+          const overloads = index.get(m.name) ?? []
+          const overloadNo = overloads.length
+          const method: MethodInfo = {
             name: m.name,
             cn: overloadNo === 0 ? `${info.cn}_${m.name}` : `${info.cn}_${m.name}__${overloadNo + 1}`,
             ret: this.resolveType(m.ret),
             params: m.params.map((p) => this.resolveType(p.type)),
+            paramNames: m.params.map((p) => p.name),
             defaults: m.params.map((p) => p.def),
             modes: m.params.map((p) => p.mode ?? null),
             minArgs: minArgsOf(m.params),
@@ -760,7 +897,10 @@ export class CodeGen {
             vis,
             isPrivate: vis === '私有',
             raw: m,
-          })
+          }
+          info.methods.push(method)
+          overloads.push({ owner: info.name, method })
+          if (overloadNo === 0) index.set(m.name, overloads)
         } else if (m.kind === 'ctor') {
           info.ctors.push({
             cn: `${info.cn}_new`,
@@ -776,7 +916,7 @@ export class CodeGen {
           const getA = m.accessors.find((a) => a.kind === 'get')
           const setA = m.accessors.find((a) => a.kind === 'set')
           const vis = this.visOf(m.modifiers)
-          info.props.push({
+          const prop: PropInfo = {
             name: m.name,
             type: this.resolveType(m.type),
             getCn: getA === undefined ? null : `${info.cn}_get_${m.name}`,
@@ -785,10 +925,19 @@ export class CodeGen {
             isPrivate: vis === '私有',
             isStatic: m.modifiers.includes('静态'),
             raw: m,
-          })
+          }
+          info.props.push(prop)
+          const index = info.propsByName ??= new Map()
+          if (!index.has(m.name)) index.set(m.name, prop)
+          if (prop.isStatic) {
+            const staticIndex = info.staticPropsByName ??= new Map()
+            if (!staticIndex.has(m.name)) staticIndex.set(m.name, prop)
+          }
         }
       }
     }
+
+    this.indexInheritance()
 
     // 覆盖方法必须有可覆盖的父类方法
     for (const info of this.types.values()) {
@@ -807,24 +956,21 @@ export class CodeGen {
     // 抽象方法只能出现在抽象类里，且非抽象类必须实现继承来的抽象方法
     for (const info of this.types.values()) {
       if (info.kind !== 'class') continue
-      for (const m of info.methods) {
-        if (!m.raw.modifiers.includes('抽象')) continue
-        if (!info.isAbstract) throw new Unsupported(`方法「${m.name}」是抽象方法，类「${info.name}」必须也是抽象类`)
-        if (m.isStatic) throw new Unsupported(`抽象方法「${m.name}」不能是静态方法`)
+      const abstracts = info.abstractMethods
+      if (abstracts?.owner === info) {
+        for (const m of abstracts.methods) {
+          if (!info.isAbstract) throw new Unsupported(`方法「${m.name}」是抽象方法，类「${info.name}」必须也是抽象类`)
+          if (m.isStatic) throw new Unsupported(`抽象方法「${m.name}」不能是静态方法`)
+        }
       }
       if (info.isAbstract) continue
-      let base = info.base
-      while (base !== null) {
-        const bi = this.types.get(base)
-        if (bi === undefined) break
-        for (const bm of bi.methods) {
-          if (!bm.raw.modifiers.includes('抽象')) continue
+      for (let group = abstracts; group; group = group.inherited) {
+        for (const bm of group.methods) {
           const found = this.findMethodBySignature(info.name, bm.name, bm.params)
           if (found === null || found.method.raw.modifiers.includes('抽象')) {
             throw new Unsupported(`类「${info.name}」没有实现抽象方法「${bm.name}」`)
           }
         }
-        base = bi.base
       }
     }
 
@@ -834,7 +980,7 @@ export class CodeGen {
       const info = this.types.get(d.name)!
       for (const m of d.members) {
         if (m.kind === 'ifaceMethod') {
-          info.ifaceMethods.push({
+          const method: IfaceMethod = {
             name: m.name,
             cn: `${info.cn}_${m.name}`,
             ret: this.resolveType(m.ret),
@@ -843,7 +989,12 @@ export class CodeGen {
             defaults: m.params.map((p) => p.def),
             minArgs: minArgsOf(m.params),
             paramNames: m.params.map((p) => p.name),
-          })
+          }
+          const byName = info.ifaceMethodsByName ??= new Map()
+          const slots = byName.get(m.name) ?? []
+          slots.push({ method, index: info.ifaceMethods.length })
+          if (slots.length === 1) byName.set(m.name, slots)
+          info.ifaceMethods.push(method)
         } else if (m.kind === 'ifaceProp') {
           info.ifaceProps.push({
             name: m.name,
@@ -863,6 +1014,7 @@ export class CodeGen {
 
   /** 类（含父类链）是否实现了某个接口 */
   private implementsIface(className: string, iface: string): boolean {
+    if (this.inheritanceRoots) return this.types.get(className)?.interfaces.includes(iface) ?? false
     let cur: string | null = className
     while (cur !== null) {
       const info = this.types.get(cur)
@@ -875,18 +1027,29 @@ export class CodeGen {
 
   /** 找到实现该接口方法的具体方法（沿父类链） */
   private resolveIfaceMethod(className: string, m: IfaceMethod): { owner: string; method: MethodInfo } | null {
-    let cur: string | null = className
-    while (cur !== null) {
-      const info = this.types.get(cur)
-      if (info === undefined) return null
-      const md = info.methods.find((x) =>
-        x.name === m.name && x.params.length === m.params.length &&
-        x.params.every((p, i) => p === m.params[i]) &&
-        x.modes.every((mode, i) => mode === m.modes[i]))
-      if (md !== undefined) return { owner: cur, method: md }
-      cur = info.base
+    let memo = this.interfaceMethods.get(m)
+    if (!memo) this.interfaceMethods.set(m, memo = new Map())
+    const path: TypeInfo[] = []
+    let result: OwnedMethod | null = null
+    for (let info = this.types.get(className); info !== undefined; ) {
+      const cached = memo.get(info)
+      if (cached !== undefined) {
+        result = cached
+        break
+      }
+      path.push(info)
+      const md = info.methodsByName?.get(m.name)?.find(({ method }) =>
+        method.params.length === m.params.length &&
+        method.params.every((p, i) => p === m.params[i]) &&
+        method.modes.every((mode, i) => mode === m.modes[i]))
+      if (md !== undefined) {
+        result = md
+        break
+      }
+      info = info.base === null ? undefined : this.types.get(info.base)
     }
-    return null
+    for (const info of path) memo.set(info, result)
+    return result
   }
 
   // ---------------- 表达式 ----------------
@@ -1086,9 +1249,14 @@ export class CodeGen {
       for (const st of e.body.stmts) this.stmt(st)
       ret = this.lambdaBlockRet ?? '无'
     } else {
-      const v = this.expr(e.body)
-      ret = v.t
-      this.push(`return ${v.c};`)
+      if (e.retType === '无') {
+        ret = '无'
+        this.stmt({ kind: 'expr', expr: e.body, line: e.body.line, col: e.body.col })
+      } else {
+        const v = this.expr(e.body)
+        ret = v.t
+        this.push(ret === '无' ? `${v.c};` : `return ${v.c};`)
+      }
     }
     this.leave()
     const body = this.out
@@ -1106,7 +1274,7 @@ export class CodeGen {
     this.classMethods = savedMethods
     this.lambdaBlockRet = savedBlockRet
 
-    const decls = e.params.map((p, i) => `${this.cType(params[i])} ${this.cname(p.name)}`)
+    const decls = this.paramDecls(e.params, params)
     const ps = ['void* env', ...decls].join(', ')
     const bindings: string[] = []
     let env: string | undefined
@@ -1138,8 +1306,8 @@ export class CodeGen {
     }
     this.lambdaProtos.push(`static ${this.cType(ret)} ${cn}(${ps});`)
     this.lambdaBodies.push(`static ${this.cType(ret)} ${cn}(${ps}) {`)
-    this.lambdaBodies.push(...bindings)
-    this.lambdaBodies.push(...body)
+    for (const line of bindings) this.lambdaBodies.push(line)
+    for (const line of body) this.lambdaBodies.push(line)
     this.lambdaBodies.push('}')
     this.lambdaBodies.push('')
     return { c: cn, t: `函数:${params.join(',')}->${ret}`, env }
@@ -2054,7 +2222,7 @@ export class CodeGen {
     if (d === undefined) throw new Unsupported(`委托 ${t}`)
     args = this.orderedArgs(args, d.paramNames, [], `委托「${d.name}」`)
     if (args.length !== d.params.length) throw new Unsupported(`委托「${d.name}」需要 ${d.params.length} 个参数`)
-    const vals = args.map((a, i) => this.coerce(this.expr(a), d.params[i]))
+    const vals = this.callArgs(args, d.params)
     const tmp = this.fresh('dg')
     const fn = `${tmp}.fn(${[`${tmp}.env`, ...vals].join(', ')})`
     return {
@@ -2133,10 +2301,8 @@ export class CodeGen {
     if (tgt.t.startsWith('接口:')) {
       const iface = this.types.get(tgt.t.slice(3))
       if (iface === undefined) throw new Unsupported(`接口 ${tgt.t}`)
-      const candidates = iface.ifaceMethods
-        .map((method, index) => ({ method, index }))
-        .filter((x) => x.method.name === member.name)
-      const picked = candidates.length > 1 ? candidates[e.overload ?? 0] : candidates[0]
+      const candidates = iface.ifaceMethodsByName?.get(member.name)
+      const picked = candidates?.[candidates.length > 1 ? e.overload ?? 0 : 0]
       if (picked === undefined) throw new Unsupported(`方法「${member.name}」`)
       const slot = picked.index
       const m = picked.method
@@ -2263,10 +2429,8 @@ export class CodeGen {
       if (recv.t.startsWith('接口:')) {
         const iface = this.types.get(recv.t.slice(3))
         if (iface === undefined) throw new Unsupported(`接口 ${recv.t}`)
-        const candidates = iface.ifaceMethods
-          .map((method, index) => ({ method, index }))
-          .filter((x) => x.method.name === name)
-        const picked = candidates.length > 1 ? candidates[e.overload ?? 0] : candidates[0]
+        const candidates = iface.ifaceMethodsByName?.get(name)
+        const picked = candidates?.[candidates.length > 1 ? e.overload ?? 0 : 0]
         if (picked === undefined) throw new Unsupported(`接口「${iface.name}」没有方法「${name}」`)
         const idx = picked.index
         const m = picked.method
@@ -2827,7 +2991,6 @@ export class CodeGen {
       throw new Unsupported(`移出区域() 暂不支持「${a.t}」`)
     }
     if (name === '输入' || name === '询问') {
-      this.readsInput = true
       return name === '输入'
         ? { c: 'csay_read_line()', t: '文本' }
         : { c: 'csay_ask(' + this.expr(e.args[0]).c + ')', t: '文本' }
@@ -2863,7 +3026,7 @@ export class CodeGen {
     if (list === undefined) {
       if (this.selfType !== null && this.classMethods !== null) {
         const overloads = this.classMethods.get(name)
-        const m = overloads === undefined ? undefined : overloads.length > 1 ? overloads[e.overload ?? 0] : overloads[0]
+        const m = overloads?.[overloads.length > 1 ? e.overload ?? 0 : 0]?.method
         if (m !== undefined) {
           const args = this.callArgsWithDefaults(this.orderedArgs(e.args, m.paramNames, m.defaults, `方法「${m.name}」`), m.params, m.defaults, m.modes)
           const call = `${m.cn}(self${args.length > 0 ? ', ' + args.join(', ') : ''})`
@@ -3317,8 +3480,7 @@ export class CodeGen {
       const snap = this.fresh('snap')
       this.push('{')
       this.indent++
-      this.push(`CsayList* ${snap} = csay_list_new(${v.c}->elem);`)
-      this.push(`for (CsayInt ${snap}_i = 0; ${snap}_i < ${v.c}->len; ${snap}_i++) csay_list_add(${snap}, csay_list_at(${v.c}, ${snap}_i));`)
+      this.push(`CsayList* ${snap} = csay_list_snapshot(${v.c});`)
       this.push(`for (CsayInt ${idx} = 0; ${idx} < ${snap}->len; ${idx}++)`)
       this.push('{')
       this.indent++
@@ -3511,7 +3673,7 @@ export class CodeGen {
 
   // ---------------- 顶层 ----------------
 
-  generate(unit: CompilationUnit): { code: string; readsInput: boolean } {
+  generate(unit: CompilationUnit): { code: string } {
     try {
       unit = expandGenerics(unit)
     } catch (e) {
@@ -3519,9 +3681,9 @@ export class CodeGen {
     }
     this.collect(unit)
 
-    const localFuncs = unit.stmts.filter((s): s is Extract<Stmt, { kind: 'localFunc' }> => s.kind === 'localFunc')
     const localInfos: { f: Extract<Stmt, { kind: 'localFunc' }>; sig: FuncInfo }[] = []
-    for (const f of localFuncs) {
+    for (const f of unit.stmts) {
+      if (f.kind !== 'localFunc') continue
       const list = this.funcs.get(f.name) ?? []
       const index = list.length
       const sig: FuncInfo = {
@@ -3538,7 +3700,7 @@ export class CodeGen {
       localInfos.push({ f, sig })
     }
 
-    const head: string[] = []
+    const head = this.debuggerMode ? ['#define CSAY_DEBUGGER 1', RUNTIME_C] : [RUNTIME_C]
 
     // 顶层变量提升为文件级全局变量：函数体里也能访问。
     const globalDecls: string[] = []
@@ -3549,10 +3711,11 @@ export class CodeGen {
       const t = this.resolveType(s.type)
       if (this.isArray(t)) continue
       const cn = this.cname(s.name)
+      const cType = this.cType(t)
       this.globalNames.add(s.name)
       this.declareVar(s.name, t)
-      globalDecls.push(`static ${this.cType(t)} ${cn}; /* ${s.name} */`)
-      globalRoots.push({ cn, t: this.cType(t) })
+      globalDecls.push(`static ${cType} ${cn}; /* ${s.name} */`)
+      globalRoots.push({ cn, t: cType })
     }
 
     for (const info of this.types.values()) {
@@ -3562,43 +3725,34 @@ export class CodeGen {
       head.push('')
     }
 
-    for (const d of this.delegateOrder) {
-      const ps = ['void*', ...d.params.map((p) => this.cType(p))].join(', ')
-      head.push(`typedef struct ${d.cn} ${d.cn};`)
-      head.push(`struct ${d.cn} {`)
-      head.push('    void* env;')
-      head.push(`    ${this.cType(d.ret)} (*fn)(${ps});`)
-      head.push('};')
-      head.push('')
-    }
-
-    if ([...this.types.values()].some((info) => info.kind === 'class')) {
+    for (const info of this.types.values()) {
+      if (info.kind !== 'class') continue
       head.push('typedef struct { CsayInt tag; } CsayClassHeader;')
       head.push('')
+      break
     }
 
     for (const info of this.types.values()) {
-      if (info.kind === 'interface' || info.kind === 'enum') continue
-      head.push(`typedef struct ${info.cn} ${info.cn};`)
+      if (info.kind === 'interface') head.push(`typedef struct ${info.cn}_Ref ${info.cn}_Ref;`)
+      else if (info.kind !== 'enum') head.push(`typedef struct ${info.cn} ${info.cn};`)
     }
+    const delegatePosition = head.length
 
     for (const info of this.types.values()) {
       if (info.kind === 'interface' || info.kind === 'enum') continue
-      const lines = [`struct ${info.cn} {`]
+      head.push(`struct ${info.cn} {`)
       if (info.base !== null) {
         const b = this.types.get(info.base)
-        if (b === undefined || b.kind === 'interface') lines.push('    char _iface;')
-        else lines.push(`    ${b.cn} base;`)
+        if (b === undefined || b.kind === 'interface') head.push('    char _iface;')
+        else head.push(`    ${b.cn} base;`)
       } else if (info.kind === 'class') {
-        lines.push('    CsayInt _tag;')
+        head.push('    CsayInt _tag;')
       }
       for (const f of info.fields) {
-        if (!f.isStatic) lines.push(`    ${this.cType(f.type)} ${f.cn}; /* ${f.name} */`)
+        if (!f.isStatic) head.push(`    ${this.cType(f.type)} ${f.cn}; /* ${f.name} */`)
       }
-      if (info.fields.every((f) => f.isStatic) && info.base === null && info.kind === 'struct') lines.push('    char _empty;')
-      lines.push('};')
-      head.push(...lines)
-      head.push('')
+      if (info.fields.every((f) => f.isStatic) && info.base === null && info.kind === 'struct') head.push('    char _empty;')
+      head.push('};', '')
     }
 
     for (const info of this.types.values()) {
@@ -3611,60 +3765,59 @@ export class CodeGen {
       for (const f of info.fields) {
         if (f.isStatic) {
           const cn = this.staticFieldCName(info.name, f)
-          head.push(`static ${this.cType(f.type)} ${cn};`)
-          staticRoots.push({ cn, t: this.cType(f.type) })
+          const cType = this.cType(f.type)
+          head.push(`static ${cType} ${cn};`)
+          staticRoots.push({ cn, t: cType })
         }
       }
     }
-    if ([...this.types.values()].some((info) => info.kind !== 'interface' && info.kind !== 'enum' && info.fields.some((f) => f.isStatic))) head.push('')
+    if (staticRoots.length > 0) head.push('')
 
     // 接口：一份虚表结构 + 一份「对象指针 + 虚表指针」的引用结构
     for (const info of this.types.values()) {
       if (info.kind !== 'interface') continue
-      const slots: string[] = []
+      head.push(`typedef struct ${info.cn}_VT {`)
+      const firstSlot = head.length
       info.ifaceMethods.forEach((m, i) => {
         const ps = ['void*', ...this.ifaceParamTypes(m)].join(', ')
-        slots.push(`    ${this.cType(m.ret)} (*m${i})(${ps});`)
+        head.push(`    ${this.cType(m.ret)} (*m${i})(${ps});`)
       })
       let slot = info.ifaceMethods.length
       for (const p of info.ifaceProps) {
-        if (p.hasGet) slots.push(`    ${this.cType(p.type)} (*m${slot++})(void*);`)
-        if (p.hasSet) slots.push(`    void (*m${slot++})(void*, ${this.cType(p.type)});`)
+        if (p.hasGet) head.push(`    ${this.cType(p.type)} (*m${slot++})(void*);`)
+        if (p.hasSet) head.push(`    void (*m${slot++})(void*, ${this.cType(p.type)});`)
       }
-      if (slots.length === 0) slots.push('    char _empty;')
-      head.push(`typedef struct ${info.cn}_VT {`)
-      head.push(...slots)
+      if (head.length === firstSlot) head.push('    char _empty;')
       head.push(`} ${info.cn}_VT;`)
-      head.push(`typedef struct ${info.cn}_Ref { void* obj; ${info.cn}_VT* vt; } ${info.cn}_Ref;`)
+      head.push(`struct ${info.cn}_Ref { void* obj; ${info.cn}_VT* vt; };`)
       head.push('')
     }
 
-    const protos: string[] = []
     for (const { sig } of localInfos) {
       const ps = sig.params.flatMap((p, i) => this.paramTypes(p, sig.modes[i]))
-      protos.push(`static ${this.cType(sig.ret)} ${sig.cn}(${ps.length > 0 ? ps.join(', ') : 'void'});`)
+      head.push(`static ${this.cType(sig.ret)} ${sig.cn}(${ps.length > 0 ? ps.join(', ') : 'void'});`)
     }
     for (const info of this.types.values()) {
       if (info.kind === 'interface' || info.kind === 'enum') continue
       for (const c of info.ctors) {
         const ps = this.ctorParamTypes(c)
-        protos.push(`static void ${c.initCn}(${[`${info.cn}* self`, ...ps].join(', ')});`)
+        head.push(`static void ${c.initCn}(${[`${info.cn}* self`, ...ps].join(', ')});`)
         if (info.kind === 'class') {
-          protos.push(`static ${info.cn}* ${c.cn}(${ps.length > 0 ? ps.join(', ') : 'void'});`)
+          head.push(`static ${info.cn}* ${c.cn}(${ps.length > 0 ? ps.join(', ') : 'void'});`)
         } else {
-          protos.push(`static ${info.cn} ${c.cn}(${ps.length > 0 ? ps.join(', ') : 'void'});`)
+          head.push(`static ${info.cn} ${c.cn}(${ps.length > 0 ? ps.join(', ') : 'void'});`)
         }
       }
       for (const m of info.methods) {
         if (m.raw.body === null) continue
         const ps = m.params.flatMap((p, i) => this.paramTypes(p, m.modes[i]))
         const self = m.isStatic ? [] : [`${info.cn}* self`]
-        protos.push(`static ${this.cType(m.ret)} ${m.cn}(${[...self, ...ps].join(', ')});`)
+        head.push(`static ${this.cType(m.ret)} ${m.cn}(${[...self, ...ps].join(', ')});`)
       }
       for (const p of info.props) {
         const self = p.isStatic ? [] : [`${info.cn}* self`]
-        if (p.getCn !== null) protos.push(`static ${this.cType(p.type)} ${p.getCn}(${self.join(', ')});`)
-        if (p.setCn !== null) protos.push(`static void ${p.setCn}(${[...self, `${this.cType(p.type)} _value`].join(', ')});`)
+        if (p.getCn !== null) head.push(`static ${this.cType(p.type)} ${p.getCn}(${self.join(', ')});`)
+        if (p.setCn !== null) head.push(`static void ${p.setCn}(${[...self, `${this.cType(p.type)} _value`].join(', ')});`)
       }
     }
 
@@ -3687,14 +3840,13 @@ export class CodeGen {
     }
     for (const [key, m] of virtualMethods) {
       const ps = ['void* self', ...this.methodParamTypes(m).map((p, i) => `${p} a${i}`)]
-      protos.push(`static ${this.cType(m.ret)} Csay_dispatch_${key}(${ps.join(', ')});`)
+      head.push(`static ${this.cType(m.ret)} Csay_dispatch_${key}(${ps.join(', ')});`)
     }
 
-    head.push(...protos)
     head.push('')
 
     if (globalDecls.length > 0) {
-      head.push(...globalDecls)
+      for (const line of globalDecls) head.push(line)
       head.push('')
     }
 
@@ -3703,7 +3855,7 @@ export class CodeGen {
     // 「类对象 → 接口引用」转换时被写进引用结构。
     for (const info of this.types.values()) {
       if (info.kind !== 'class' && info.kind !== 'struct') continue
-      for (const ifaceName of this.allImpls(info.name)) {
+      for (const ifaceName of info.interfaces) {
         const iface = this.types.get(ifaceName)
         if (iface === undefined) continue
         const entries: string[] = []
@@ -3757,12 +3909,14 @@ export class CodeGen {
     }
     head.push('')
 
-    const bodies: string[] = []
+    const firstBodyLine = head.length
+    // 函数体接着写入同一份输出，最后只拼接一次源码。
+    const bodies = head
 
     for (const { f, sig } of localInfos) {
       const ps = this.paramDecls(f.params, sig.params)
       bodies.push(`static ${this.cType(sig.ret)} ${sig.cn}(${ps.length > 0 ? ps.join(', ') : 'void'}) {`)
-      bodies.push(...this.bodyOf(f.params, sig.params, (f.body as Extract<Stmt, { kind: 'block' }>).stmts, null, sig.ret, sig.cn))
+      this.emitBody(bodies, f.params, sig.params, (f.body as Extract<Stmt, { kind: 'block' }>).stmts, null, sig.ret, sig.cn)
       bodies.push('}')
       bodies.push('')
     }
@@ -3780,7 +3934,7 @@ export class CodeGen {
         })
         bodies.push(`static void ${c.initCn}(${[`${info.cn}* self`, ...ps].join(', ')}) {`)
         const saved = this.out
-        this.out = []
+        this.out = bodies
         this.indent = 1
         this.selfType = selfT
         this.inCtor = true
@@ -3825,12 +3979,11 @@ export class CodeGen {
           }
         }
         for (const st of (node.body as Extract<Stmt, { kind: 'block' }>).stmts) this.stmt(st)
-        if (info.kind === 'class') this.push(`self->${this.classTagPath(info)} = ${info.tag}LL;`)
+        if (info.kind === 'class') this.push(`self->${info.tagPath} = ${info.tag}LL;`)
         this.leave()
         this.refNames = savedRefs
         this.inCtor = false
         this.selfType = null
-        bodies.push(...this.out)
         bodies.push('}')
         bodies.push('')
         this.out = saved
@@ -3861,15 +4014,8 @@ export class CodeGen {
         }
       }
 
-            const cmap = new Map<string, { name: string; ret: CType; params: CType[]; defaults: (Expr | null)[]; modes: ('ref' | 'out' | null)[]; minArgs: number; cn: string; paramNames: string[] }[]>()
-            for (const mm of info.methods) {
-              const sig = { name: mm.name, ret: mm.ret, params: mm.params, defaults: mm.defaults, modes: mm.modes, minArgs: mm.minArgs, cn: mm.cn, paramNames: mm.raw.params.map((p: Param) => p.name) }
-              const prev = cmap.get(mm.name)
-              if (prev === undefined) cmap.set(mm.name, [sig])
-              else prev.push(sig)
-            }
-            this.classMethods = cmap
-for (const m of info.methods) {
+      this.classMethods = info.methodsByName ?? null
+      for (const m of info.methods) {
         if (m.raw.body === null) continue
         const node = m.raw
         const params = node.params as Param[]
@@ -3884,7 +4030,7 @@ for (const m of info.methods) {
         const savedUsingStack = this.usingStack
         const savedDbgName = this.debuggerName
         this.debuggerName = m.cn
-        this.out = []
+        this.out = bodies
         this.indent = 1
         this.selfType = selfT
         this.currentRet = m.ret
@@ -3912,7 +4058,6 @@ for (const m of info.methods) {
         this.usingDepth = savedUsing
         this.usingStack = savedUsingStack
         this.debuggerName = savedDbgName
-        bodies.push(...this.out)
         bodies.push('}')
         bodies.push('')
         this.out = saved
@@ -3926,13 +4071,13 @@ for (const m of info.methods) {
         for (const a of node.accessors as Accessor[]) {
           if (a.kind === 'get' && p.getCn !== null) {
             bodies.push(`static ${this.cType(p.type)} ${p.getCn}(${selfParam.join(', ')}) {`)
-            bodies.push(...this.bodyOf([], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, null, p.type, p.getCn))
+            this.emitBody(bodies, [], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, null, p.type, p.getCn)
             bodies.push('}')
             bodies.push('')
           }
           if (a.kind === 'set' && p.setCn !== null) {
             bodies.push(`static void ${p.setCn}(${[...selfParam, `${this.cType(p.type)} _value`].join(', ')}) {`)
-            bodies.push(...this.bodyOf([], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, p.type, '无', p.setCn))
+            this.emitBody(bodies, [], [], (a.body as Extract<Stmt, { kind: 'block' }>).stmts, p.type, '无', p.setCn)
             bodies.push('}')
             bodies.push('')
           }
@@ -3941,26 +4086,19 @@ for (const m of info.methods) {
       }
     }
 
+    const virtualTargets = this.collectVirtualTargets(virtualMethods)
     for (const [key, sig] of virtualMethods) {
       const ps = ['void* self', ...this.methodParamTypes(sig).map((p, i) => `${p} a${i}`)]
       bodies.push(`static ${this.cType(sig.ret)} Csay_dispatch_${key}(${ps.join(', ')}) {`)
       bodies.push('    switch (((CsayClassHeader*)self)->tag) {')
-      let cases = 0
-      for (const info of this.types.values()) {
-        if (info.kind !== 'class' || info.tag === 0) continue
-        const found = this.findMethodBySignature(info.name, sig.name, sig.params)
-        if (found === null) continue
-        const mods = found.method.raw.modifiers as string[]
-        if (!mods.includes('虚拟') && !mods.includes('覆盖') && !mods.includes('抽象')) continue
-        if (found.method.raw.body === null) continue
-        const args = [`((${this.types.get(found.owner)!.cn}*)self)`, ...sig.params.map((_p, i) => `a${i}`)]
-        const call = `${found.method.cn}(${args.join(', ')})`
-        bodies.push(`        case ${info.tag}LL:`)
+      for (const { tag, target } of virtualTargets.get(key) ?? []) {
+        const args = [`((${this.types.get(target.owner)!.cn}*)self)`, ...sig.params.map((_p, i) => `a${i}`)]
+        const call = `${target.method.cn}(${args.join(', ')})`
+        bodies.push(`        case ${tag}LL:`)
         if (sig.ret === '无') {
           bodies.push(`            ${call};`)
           bodies.push('            return;')
         } else bodies.push(`            return ${call};`)
-        cases++
       }
       bodies.push('        default:')
       if (sig.ret === '无') bodies.push('            return;')
@@ -3975,7 +4113,7 @@ for (const m of info.methods) {
 
     const staticInitTypes = [...this.types.values()].filter((info) =>
       info.kind !== 'interface' && info.kind !== 'enum' && info.fields.some((f) => f.isStatic && f.init !== null))
-    bodies.push(...this.staticInitBodies())
+    this.emitStaticInitializers(bodies)
     bodies.push('int main(int argc, char** argv) {')
     bodies.push('    csay_gc_init(&argc);')
     for (const r of [...globalRoots, ...staticRoots]) {
@@ -3987,7 +4125,7 @@ for (const m of info.methods) {
     bodies.push('    g_csay_argc = argc; g_csay_argv = argv;')
     for (const info of staticInitTypes) bodies.push(`    ${info.cn}_static_init();`)
     const saved = this.out
-    this.out = []
+    this.out = bodies
     this.indent = 1
     this.selfType = null
     this.classMethods = null
@@ -4002,17 +4140,17 @@ for (const m of info.methods) {
       this.stmt(s)
     }
     this.leave()
-    bodies.push(...this.out)
     if (!hasReturn) bodies.push('    return 0;')
     bodies.push('}')
     this.out = saved
     this.indent = 0
 
+    const mapEntries: string[] = []
     for (const { cn, key, value } of this.mapEntryTypes.values()) {
-      head.push(
+      mapEntries.push(
         `typedef struct { ${this.cType(key)} key; ${this.cType(value)} val; } ${cn};`,
         `static CsayList* ${cn}_list(CsayMap* map) {`,
-        `    CsayList* list = csay_list_new(sizeof(${cn}));`,
+        `    CsayList* list = csay_list_new_with_capacity(sizeof(${cn}), map->len);`,
         '    for (int64_t i = 0; i < map->cap; i++) {',
         '        if (!map->used[i]) continue;',
         `        ${cn} entry = {0};`,
@@ -4024,15 +4162,23 @@ for (const m of info.methods) {
         '}',
       )
     }
-    const code = [...(this.debuggerMode ? ['#define CSAY_DEBUGGER 1'] : []), RUNTIME_C, ...head, ...this.lambdaProtos, ...this.lambdaBodies, ...bodies, ''].join('\n')
-    return { code, readsInput: this.readsInput }
+    const delegates = this.delegateOrder.map((d) => `typedef struct ${d.cn} ${d.cn};`)
+    for (const d of this.delegateOrder) {
+      const ps = ['void*', ...d.params.flatMap((p) => this.paramTypes(p))].join(', ')
+      delegates.push(`struct ${d.cn} {`, '    void* env;', `    ${this.cType(d.ret)} (*fn)(${ps});`, '};', '')
+    }
+    // 这些声明在生成表达式时才收集，最后补到使用它们的代码之前。
+    insertLines(bodies, firstBodyLine, mapEntries, this.lambdaProtos, this.lambdaBodies)
+    insertLines(bodies, delegatePosition, delegates)
+    bodies.push('')
+    return { code: bodies.join('\n') }
   }
 
-  /** 生成函数体：参数入作用域、值上下文可选，返回缩进后的行数组 */
-  private bodyOf(
-    params: Param[], paramTypes: CType[], stmts: Stmt[],
+  /** 直接写出函数体，保持参数作用域和可选的属性值上下文。 */
+  private emitBody(
+    out: string[], params: Param[], paramTypes: CType[], stmts: Stmt[],
     valueType: CType | null, retType: CType | null = null, dbgName: string | null = null,
-  ): string[] {
+  ): void {
     const savedDbgName = this.debuggerName
     this.debuggerName = dbgName
     const saved = this.out
@@ -4042,7 +4188,7 @@ for (const m of info.methods) {
     const savedLoop = this.loopDepth
     const savedUsing = this.usingDepth
     const savedUsingStack = this.usingStack
-    this.out = []
+    this.out = out
     this.indent = 1
     this.currentRet = retType
     this.regionStack = []
@@ -4062,7 +4208,6 @@ for (const m of info.methods) {
     if (this.debuggerMode && dbgName !== null) this.push('csay_dbg_leave();')
     this.leave()
     this.refNames = savedRefs
-    const result = this.out
     this.out = saved
     this.indent = savedIndent
     this.currentRet = savedRet
@@ -4071,10 +4216,9 @@ for (const m of info.methods) {
     this.usingDepth = savedUsing
     this.usingStack = savedUsingStack
     this.debuggerName = savedDbgName
-    return result
   }
 }
 
-export function generate(unit: CompilationUnit, file: string, debug = false, debuggerMode = false): { code: string; readsInput: boolean } {
+export function generate(unit: CompilationUnit, file: string, debug = false, debuggerMode = false): { code: string } {
   return new CodeGen(file, debug, debuggerMode).generate(unit)
 }

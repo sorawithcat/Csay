@@ -95,6 +95,7 @@ async function checkSourceTab(t, revision) {
   try {
     var data = await requestSourceCheck(t, text, buffers, request.signal);
     if (!isCurrent()) return;
+    t.unitySource = data.unitySource;
     t.checkFiles = new Set((data.files || []).map(editorPathKey));
     var changedDependency = TABS.some(function (tab) {
       if (tab === t || tab.preview || !t.checkFiles.has(editorPathKey(tab.path))) return false;
@@ -170,6 +171,7 @@ function problemFixLabel(fix) {
   if (fix.kind === 'import') return '选择引用文件';
   if (fix.kind === 'remove') return '删除多余的 ' + fix.symbol;
   if (fix.kind === 'replace' && fix.text === ' ') return '改为半角空格';
+  if (fix.kind === 'insert' && fix.text === ' ') return '插入空格';
   if (fix.kind === 'replace') return '替换为 ' + fix.text;
   return '补上 ' + fix.text;
 }

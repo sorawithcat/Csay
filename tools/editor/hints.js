@@ -1,8 +1,9 @@
 // Csay 编辑器：补全菜单
-var editorNameMatcher;
+var createEditorNameMatcher;
 var editorDottedNameAt;
-import('/editor/name-match.js').then(function (module) {
-  editorNameMatcher = module.matchName;
+var editorHintAssets = document.currentScript?.dataset;
+import(editorHintAssets?.nameMatch || '/editor/name-match.js').then(function (module) {
+  createEditorNameMatcher = module.createNameMatcher;
   editorDottedNameAt = module.dottedNameAt;
 }).catch(function () {});
 
@@ -220,67 +221,63 @@ window.addEventListener('resize', hideHintTip);
 // 轻量类型感知：扫源文件里的 类/结构/接口 声明和局部变量声明。
 // 只求给编辑器一个有用的候选集，不替代编译器的语义检查。
 
-function maskSource(text) {
-  return editorAnalysisText(text, true);
-}
-
-function addFunctionParams(out, text, cursor) {
-  var decls = scanFunctionDecls(text);
+function addFunctionParams(out, decls, cursor) {
   for (var i = 0; i < decls.length; i++) {
     var d = decls[i];
     if (!(cursor > d.bodyOpen && cursor <= d.bodyClose)) continue;
     var pieces = splitParamsText(d.paramsText);
     for (var j = 0; j < pieces.length; j++) {
-      var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)(?:\s*=[\s\S]*)?$/.exec(pieces[j].trim());
+      var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)(?:\s*=[\s\S]*)?$/u.exec(pieces[j].trim());
       if (!pm || HINT_WORDS.indexOf(pm[3]) >= 0) continue;
       out[pm[3]] = pm[2].trim();
     }
   }
 }
 
-function scanVariables(text, cursor) {
-  var out = {};
-  var masked = maskSource(text);
+function scanVariableScopes(text) {
+  var cache = sourceScans(text);
+  if (cache.variableScopes) return cache.variableScopes;
+  var masked = editorAnalysisText(text, true);
   var decls = scanFunctionDecls(masked);
-  var stack = [];
-  var ranges = [];
-  var scopeAt = new Array(masked.length);
-  for (var i = 0; i < masked.length; i++) {
-    scopeAt[i] = stack.length > 0 ? stack[stack.length - 1] : -1;
-    if (masked.charAt(i) === '{') {
-      ranges.push({ start: i, end: masked.length });
-      stack.push(i);
-    } else if (masked.charAt(i) === '}' && stack.length > 0) {
-      var open = stack.pop();
-      for (var r = ranges.length - 1; r >= 0; r--) {
-        if (ranges[r].start === open) { ranges[r].end = i; break; }
-      }
-    }
-  }
-  var visible = {};
-  visible[-1] = true;
-  for (var v = 0; v < ranges.length; v++) {
-    if (cursor > ranges[v].start && cursor <= ranges[v].end) visible[ranges[v].start] = true;
-  }
-  var re = /([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*(?:<[^;=(){}]+>)?)\s+([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*(?=[=;,)\n])/g;
+  var variables = [];
+  var scopes = [];
+  var braces = /[{}]/g;
+  var brace = braces.exec(masked);
+  var re = /([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*(?:<[^;=(){}]+>)?(?:\[\])*\??)[ \t]+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)[ \t]*(?=[=;,)\n]|$)/gu;
+  var parameterIndex = 0;
   var m;
-  while ((m = re.exec(masked))) {
+  while (true) {
+    m = re.exec(masked);
+    // 每个候选只需关联最内层作用域。继续扫描结尾可补齐各作用域的闭合位置。
+    while (brace && (!m || brace.index < m.index)) {
+      if (brace[0] === '{') {
+        scopes.push({ end: masked.length });
+      } else if (scopes.length > 0) {
+        scopes.pop().end = brace.index;
+      }
+      brace = braces.exec(masked);
+    }
+    if (!m) break;
     var type = m[1], name = m[2];
-    if (m.index >= cursor) continue;
-    if (!visible[scopeAt[m.index]]) continue;
     if (/^(若|否则|选择|情况|循环|遍历|只要|返回|打印|新|使用|捕获|区域|命名空间)$/.test(type)) continue;
     if (HINT_WORDS.indexOf(name) >= 0) continue;
-    var inParams = false;
-    for (var pi = 0; pi < decls.length; pi++) {
-      if (m.index > decls[pi].openParen && m.index < decls[pi].closeParen) {
-        inParams = true;
-        break;
-      }
-    }
-    if (inParams) continue;
-    out[name] = type;
+    while (parameterIndex < decls.length && decls[parameterIndex].closeParen <= m.index) parameterIndex++;
+    var parameter = decls[parameterIndex];
+    if (parameter && parameter.openParen < m.index) continue;
+    variables.push({ name: name, type: type, start: m.index, scope: scopes[scopes.length - 1] });
   }
-  addFunctionParams(out, masked, cursor);
+  return cache.variableScopes = { variables: variables, declarations: decls };
+}
+
+function scanVariables(text, cursor) {
+  var out = {};
+  var { variables, declarations } = scanVariableScopes(text);
+  for (var i = 0; i < variables.length; i++) {
+    var variable = variables[i];
+    if (variable.start >= cursor) break;
+    if (!variable.scope || cursor <= variable.scope.end) out[variable.name] = variable.type;
+  }
+  addFunctionParams(out, declarations, cursor);
   return out;
 }
 
@@ -331,7 +328,7 @@ function csayHint(editor, position) {
       var root = split.parts[0];
       var knownRoot = Object.hasOwn(vars, root) || Object.hasOwn(funcs, root) || Object.hasOwn(types, root) ||
         Object.hasOwn(enums, root) || ownerMembers?.includes(root) || sourceContext?.globals.includes(root) ||
-        HINT_WORDS.includes(root) || receiverInfo(text, root, editor.indexFromPos(cur));
+        HINT_WORDS.includes(root) || receiverInfo(text, root, editor.indexFromPos(cur), vars);
       if (!knownRoot) {
         joined = true;
         word = split.parts.join('');
@@ -347,9 +344,7 @@ function csayHint(editor, position) {
 
   if (dot) {
     var recvEnd = optional ? start - 2 : start - 1;
-    var recvStart = recvEnd;
-    while (recvStart > 0 && /[\w\u4e00-\u9fa5"“”＂]/.test(line.charAt(recvStart - 1))) recvStart--;
-    var receiver = line.slice(recvStart, recvEnd);
+    var receiver = csayReceiverBefore(line.slice(0, recvEnd));
     if (enums[receiver]) {
       for (var ei = 0; ei < enums[receiver].length; ei++) addHint(pool, seen, enums[receiver][ei], 'field', '', receiver);
     }
@@ -358,7 +353,7 @@ function csayHint(editor, position) {
         addHint(pool, seen, UNITY_ENUM_MEMBERS[receiver][ui], 'field', '', receiver);
       }
     }
-    var info = receiverInfo(text, receiver, editor.indexFromPos(cur));
+    var info = receiverInfo(text, receiver, editor.indexFromPos(cur), vars);
     if (!info && !receiver && /[)）]/.test(line.charAt(recvEnd - 1))) {
       var absEnd = editor.indexFromPos(cur) - (cur.ch - recvEnd);
       var resultType = callResultTypeAt(text, absEnd);
@@ -477,6 +472,7 @@ function csayHint(editor, position) {
   if (callHead && !joined && pool.some(function (item) { return item.name === currentName; })) return null;
   var hasExact = pool.some(function (item) { return item.name === currentName && (!hasCall || item.call || afterNew); });
   if (!joined && hasExact && word && word.length < currentName.length) return null;
+  var matchCandidate = createEditorNameMatcher?.(word);
   for (var i = 0; i < pool.length; i++) {
     var item = pool[i];
     if (callHead && !item.call) continue;
@@ -489,12 +485,13 @@ function csayHint(editor, position) {
       continue;
     }
     if (item.name === currentName && (!item.call || hasCall)) continue;
-    var match = editorNameMatcher ? editorNameMatcher(word, item.name)
+    var match = matchCandidate ? matchCandidate(item.name)
       : item.name.startsWith(word) ? { kind: 'prefix', score: 0 } : null;
-    if (!match || (hasExact && match.kind === 'typo')) continue;
+    if (!match || (hasExact && match.kind !== 'prefix')) continue;
     item.matchScore = match.score + (hasCall && !afterNew && !item.call ? 5 : 0);
     item.matchKind = match.kind;
     if (match.kind === 'typo') item.detail = item.detail ? '拼写建议 · ' + item.detail : '拼写建议';
+    if (match.kind === 'homophone') item.detail = item.detail ? '同音建议 · ' + item.detail : '同音建议';
     list.push(item);
   }
   var rank = { type: 0, function: 1, method: 2, field: 3, variable: 4, word: 5 };
@@ -514,7 +511,7 @@ function csayHint(editor, position) {
 CodeMirror.registerHelper('hint', 'csay', csayHint);
 
 function showCsayHint(editor, initialHints) {
-  if (editor.getOption('readOnly') || editor.getMode().name !== 'csay' || !modal.classList.contains('hidden')) return;
+  if (editor.state.csayComposition || editor.getOption('readOnly') || editor.getMode().name !== 'csay' || !modal.classList.contains('hidden')) return;
   var hints = initialHints || csayHint(editor);
   if (!hints) { editor.closeHint(); return; }
   var previous = editor.state.completionActive;
@@ -568,6 +565,7 @@ function showCsayHint(editor, initialHints) {
 }
 
 function completeEditorTab(editor) {
+  if (editor.state.csayComposition) return CodeMirror.Pass;
   if (!SETTINGS.tabCompletion || editor.getOption('readOnly') || editor.getMode().name !== 'csay' ||
       editor.somethingSelected() || editor.listSelections().length > 1) return insertEditorIndent(editor);
   var position = completionPosition(editor);
@@ -576,7 +574,7 @@ function completeEditorTab(editor) {
   if (!hints) return insertEditorIndent(editor);
   cancelCsayHintRefresh(editor);
   var first = hints.list[0];
-  var uniquePrefix = first.matchKind === 'prefix' && hints.list.slice(1).every(function (item) { return item.matchKind === 'typo'; });
+  var uniquePrefix = first.matchKind === 'prefix' && hints.list.slice(1).every(function (item) { return item.matchKind !== 'prefix'; });
   if (hints.list.length === 1 || first.name === position.word || uniquePrefix) completeCall(editor, hints, first);
   else showCsayHint(editor, hints);
 }
@@ -598,7 +596,7 @@ function cancelCsayHintRefresh(editor) {
 }
 
 function queueCsayHint(editor) {
-  if (editor.getMode().name !== 'csay' || editor.getOption('readOnly') ||
+  if (editor.state.csayComposition || editor.getMode().name !== 'csay' || editor.getOption('readOnly') ||
       (!SETTINGS.autoSuggest && !editor.state.completionActive?.widget)) return;
   editor.state.csayHintInput = csayHintLocation(editor);
   if (editor.state.csayHintFrame) return;
@@ -612,6 +610,17 @@ function queueCsayHint(editor) {
     if (hints) showCsayHint(editor, hints);
     else editor.closeHint();
   });
+}
+
+var unityHintsScript;
+function loadUnityHints() {
+  if (unityHintsScript) return;
+  var script = document.createElement('script');
+  script.src = editorHintAssets?.unityHints || '/editor/unity-hints.js';
+  script.onload = function () { refreshCsayHintSources(cm); };
+  script.onerror = function () { script.remove(); unityHintsScript = null; };
+  unityHintsScript = script;
+  document.head.appendChild(script);
 }
 
 function refreshCsayHintSources(editor) {

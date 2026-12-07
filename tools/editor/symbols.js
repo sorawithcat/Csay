@@ -41,14 +41,7 @@ function symbolRequest(kind, pos) {
 function cursorWord() {
   var c = cm.getCursor();
   var line = cm.getLine(c.line) || '';
-  function isWord(ch) { return /[A-Za-z0-9_\u4e00-\u9fa5]/.test(ch || ''); }
-  var start = c.ch;
-  if (start > 0 && !isWord(line.charAt(start))) start--;
-  if (!isWord(line.charAt(start))) return '';
-  while (start > 0 && isWord(line.charAt(start - 1))) start--;
-  var end = start;
-  while (end < line.length && isWord(line.charAt(end))) end++;
-  return line.slice(start, end);
+  return csayIdentifierAt(line, c.ch)?.word || '';
 }
 function escapeRegExp(text) { return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function renameSymbol() {
@@ -63,7 +56,7 @@ function renameSymbol() {
   var pos = cm.getCursor();
   askText('重命名符号', '把「' + word + '」改为：', word).then(function (next) {
     if (!next || next === word) return;
-    if (!/^[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*$/.test(next)) {
+    if (!new RegExp('^' + CsayLexical.identifier + '$', 'u').test(next)) {
       setStatus('名字只能由字母、数字、下划线或汉字组成，且不能以数字开头', 'err');
       return;
     }
@@ -142,6 +135,9 @@ function editorMenu(pos) {
   if (csaySource) {
     var problems = problemContextItems(current(), pos);
     if (problems.length) items.push(...problems, menuSep());
+    if (!cm.somethingSelected() && canInsertInterpolation(cm, cm.getCursor())) {
+      items.push(menuItem('插入表达式', function () { insertInterpolation(cm); }, false, 'Ctrl+Alt+I'));
+    }
     if (cursorWord()) {
       items.push(menuItem('转到定义', function () { symbolRequest('definition', pos); }, false, 'F12'));
       items.push(menuItem('查找引用', function () { symbolRequest('references', pos); }, false, 'Shift+F12'));

@@ -1,57 +1,28 @@
 (function () {
   'use strict';
 
-  var KW_T = ['整数', '浮点数', '长小数', '文本', '真假', '无', '列表', '表', '条目', '异常'];
-  var KW_D = ['类', '结构', '接口', '枚举', '委托', '命名空间'];
-  var KW_M = ['公开', '私有', '保护', '内部', '静态', '只读', '抽象', '虚拟', '覆盖', '常', '密封'];
-  var KW_C = ['若', '否则若', '否则', '选择', '情况', '默认', '循环', '遍历', '只要', '做', '在', '返回', '跳出', '跳过', '区域', '使用', '试', '捕获', '最终', '抛出', '引'];
-  var KW_X = ['新', '空', '真', '假', '自', '基', '取', '写', '值', '字节', '任意'];
-
-  function escHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  }
-
-  function kwClass(w) {
-    if (KW_T.indexOf(w) >= 0) return 'kw-t';
-    if (KW_D.indexOf(w) >= 0) return 'kw-d';
-    if (KW_M.indexOf(w) >= 0) return 'kw-m';
-    if (KW_C.indexOf(w) >= 0) return 'kw-c';
-    if (KW_X.indexOf(w) >= 0) return 'kw-x';
-    return null;
-  }
-
-  // 轻量分词，只给编辑框背后那层上色，不当作真正的词法器。
-  function highlight(code) {
-    var out = '';
-    var re = /([/／]{2}[^\n]*|[/／][*＊][\s\S]*?[*＊][/／])|("""[\s\S]*?"""|[$＄]?(?:"(?:\\.|[^"\\\n])*"|“(?:\\.|[^”\\\n])*”|＂(?:\\.|[^＂\\\n])*＂)|'(?:\\.|[^'\\\n])*'|‘(?:\\.|[^’\\\n])*’|＇(?:\\.|[^＇\\\n])*＇)|(\d+(?:[.．]\d+)?)|([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)|([\s\S])/g;
-    var m;
-    var lastEnd = 0;
-    var pieces = [];
-    while ((m = re.exec(code)) !== null) {
-      if (m.index > lastEnd) pieces.push({ t: code.slice(lastEnd, m.index), c: null });
-      var text = m[0];
-      var cls = null;
-      if (m[1]) cls = 'com';
-      else if (m[2]) cls = 'str';
-      else if (m[3]) cls = 'num';
-      else if (m[4]) {
-        var k = kwClass(text);
-        if (k) cls = k;
-        else {
-          var rest = code.slice(m.index + text.length);
-          cls = /^\s*[(（]/.test(rest) ? 'fn' : 'id';
-        }
-      }
-      pieces.push({ t: text, c: cls });
-      lastEnd = m.index + text.length;
+  document.addEventListener('click', async function (event) {
+    var button = event.target.closest('[data-copy-prompt]');
+    if (!button) return;
+    var code = button.parentElement.querySelector('code');
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent = '已复制';
+    } catch {
+      var range = document.createRange();
+      range.selectNodeContents(code);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      button.textContent = '已选中，请复制';
     }
-    if (lastEnd < code.length) pieces.push({ t: code.slice(lastEnd), c: null });
-    for (var i = 0; i < pieces.length; i++) {
-      var p = pieces[i];
-      out += p.c ? '<span class="' + p.c + '">' + escHtml(p.t) + '</span>' : escHtml(p.t);
-    }
-    return out;
+  });
+
+  var runningDemos = new Set();
+  function cancelRunningDemos() {
+    runningDemos.forEach(function (cancel) { cancel(); });
   }
+  window.addEventListener('pagehide', cancelRunningDemos);
 
   function lineNumbers(n) {
     var s = '';
@@ -77,6 +48,9 @@
     var state = demo.querySelector('.runstate');
     var output = demo.querySelector('.output');
     var outputBody = demo.querySelector('.output-body');
+    var inputForm = demo.querySelector('.output-input');
+    var programInput = inputForm.querySelector('input');
+    var activeRun = null;
     var original = ta.value;
 
     function sync() {
@@ -85,7 +59,7 @@
     }
 
     function paint() {
-      hl.innerHTML = highlight(ta.value);
+      hl.innerHTML = CsayHighlight.highlightCsay(ta.value);
       gutter.textContent = lineNumbers(ta.value.split('\n').length);
       autoGrow(ta);
       sync();
@@ -99,36 +73,94 @@
       outputBody.textContent = text;
     }
 
-    function runDemo() {
-      run.disabled = true;
-      setState('编译运行中…');
-      showOutput('正在编译并运行这段代码…', false);
-      fetch('/api/run-snippet', {
+    function postRun(url, body) {
+      return fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: ta.value })
-      })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          var lines = [];
-          if (d.diags && d.diags.length) {
-            for (var k = 0; k < d.diags.length; k++) {
-              var g = d.diags[k];
-              lines.push((g.severity === 'error' ? '错误' : '提示') + '：第 ' + g.line + ' 行，第 ' + g.col + ' 列 — ' + g.message);
-            }
-          }
-          if (d.output) lines.push(String(d.output).replace(/\s+$/, ''));
-          if (d.error) lines.push(String(d.error));
-          showOutput(lines.length ? lines.join('\n') : '（程序没有输出）', !d.ok);
-          setState(d.ok ? '完成' : '失败');
-          run.disabled = false;
-        })
-        .catch(function (e) {
-          showOutput('请求失败：' + e, true);
-          setState('失败');
-          run.disabled = false;
+        body: JSON.stringify(body),
+        signal: activeRun.controller.signal
+      }).then(function (response) {
+        return response.json().then(function (data) {
+          if (!response.ok) throw new Error(data.error || '运行请求失败。');
+          return data;
         });
+      });
     }
+
+    function cancelRun() {
+      if (!activeRun) return;
+      activeRun.controller.abort();
+      if (activeRun.session) {
+        navigator.sendBeacon('/api/run/command', new Blob([JSON.stringify({ session: activeRun.session, action: 'stop' })],
+          { type: 'application/json' }));
+      }
+      finishRun();
+    }
+
+    function finishRun() {
+      activeRun = null;
+      runningDemos.delete(cancelRun);
+      inputForm.hidden = true;
+      run.disabled = reset.disabled = false;
+    }
+
+    function renderRun(data, stopped) {
+      var lines = [];
+      for (var diagnostic of data.diags || []) {
+        lines.push((diagnostic.severity === 'error' ? '错误' : '提示') + '：第 ' + diagnostic.line + ' 行，第 ' +
+          diagnostic.col + ' 列 — ' + diagnostic.message);
+      }
+      if (data.output) lines.push(data.output);
+      if (data.error) lines.push(data.error);
+      showOutput(lines.length ? lines.join('\n') : (data.input ? '' : '（程序没有输出）'), !data.ok);
+      if (data.input) {
+        activeRun.session = data.session;
+        activeRun.input = data.input;
+        inputForm.hidden = false;
+        programInput.value = '';
+        programInput.focus();
+        setState('程序等待输入');
+        return;
+      }
+      finishRun();
+      setState(stopped ? '已停止' : (data.ok ? '完成' : '失败'));
+    }
+
+    function failRun(error) {
+      cancelRun();
+      showOutput('运行失败：' + error.message, true);
+      setState('失败');
+    }
+
+    function runDemo() {
+      if (run.disabled) return;
+      var session = activeRun = { controller: new AbortController() };
+      runningDemos.add(cancelRun);
+      run.disabled = reset.disabled = true;
+      setState('编译运行中…');
+      showOutput('正在编译并运行这段代码…', false);
+      postRun('/api/run-snippet', { code: ta.value })
+        .then(function (data) { if (activeRun === session) renderRun(data); })
+        .catch(function (error) { if (activeRun === session) failRun(error); });
+    }
+
+    function runCommand(action) {
+      if (!activeRun || inputForm.hidden) return;
+      var session = activeRun;
+      inputForm.hidden = true;
+      postRun('/api/run/command', {
+        session: activeRun.session, action: action, input: activeRun.input, text: programInput.value
+      })
+        .then(function (data) { if (activeRun === session) renderRun(data, action === 'stop'); })
+        .catch(function (error) { if (activeRun === session) failRun(error); });
+    }
+
+    inputForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      runCommand('input');
+    });
+    inputForm.querySelector('.eof').addEventListener('click', function () { runCommand('eof'); });
+    inputForm.querySelector('.stop').addEventListener('click', function () { runCommand('stop'); });
 
     function copyDemo() {
       var done = function () {
@@ -275,14 +307,43 @@
   }
 
   // 章节链接不整页刷新：只替换正文和目录
+  var docsNavigation = 0;
+  var shownDocsPath = location.pathname;
+  var docsNavigationRequest;
   function isDocsUrl(url) {
     return url.origin === location.origin && (url.pathname === '/docs' || url.pathname.indexOf('/docs/') === 0);
+  }
+
+  function updateChapterSidebar(nextSidebar) {
+    var nextActive = nextSidebar.querySelector('.side-link.on');
+    var previousActive = sidebar.querySelector('.side-link.on');
+    if (nextActive && previousActive && sidebar.dataset.docsRevision === nextSidebar.dataset.docsRevision) {
+      var activeHref = nextActive.getAttribute('href');
+      var active = Array.from(sidebar.querySelectorAll('.side-link')).find(function (link) {
+        return link.getAttribute('href') === activeHref;
+      });
+      if (active) {
+        var previousSections = previousActive.nextElementSibling;
+        if (previousSections?.classList.contains('side-sections')) previousSections.remove();
+        previousActive.classList.remove('on');
+        active.classList.add('on');
+        var nextSections = nextActive.nextElementSibling;
+        if (nextSections?.classList.contains('side-sections')) active.after(nextSections);
+        return;
+      }
+    }
+    var query = sidebar.querySelector('#doc-search')?.value || '';
+    sidebar.replaceChildren(...nextSidebar.childNodes);
+    sidebar.dataset.docsRevision = nextSidebar.dataset.docsRevision;
+    sidebar.querySelector('#doc-search').value = query;
   }
 
   function navigateDocs(url, push) {
     var target = new URL(url, location.href);
     if (!isDocsUrl(target)) { location.href = target.href; return; }
-    if (target.pathname === location.pathname && target.hash) {
+    var navigation = ++docsNavigation;
+    docsNavigationRequest?.abort();
+    if (target.pathname === shownDocsPath && target.hash) {
       var id = decodeURIComponent(target.hash.slice(1));
       var same = document.getElementById(id);
       if (same) {
@@ -295,7 +356,7 @@
       }
       return;
     }
-    if (target.pathname === location.pathname && !target.hash) {
+    if (target.pathname === shownDocsPath && !target.hash) {
       window.scrollTo(0, 0);
       requestAnimationFrame(function () {
         updateSectionSpy();
@@ -304,23 +365,24 @@
       return;
     }
 
-    fetch(target.pathname + target.search, { credentials: 'same-origin' })
+    var request = docsNavigationRequest = new AbortController();
+    fetch(target.pathname + target.search, { credentials: 'same-origin', signal: request.signal })
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.text();
       })
       .then(function (html) {
+        if (navigation !== docsNavigation) return;
         var parsed = new DOMParser().parseFromString(html, 'text/html');
         var nextMain = parsed.querySelector('.doc-main');
         var currentMain = document.querySelector('.doc-main');
         if (!nextMain || !currentMain) throw new Error('页面结构不完整');
-        currentMain.innerHTML = nextMain.innerHTML;
+        cancelRunningDemos();
+        currentMain.replaceChildren(...nextMain.childNodes);
+        shownDocsPath = target.pathname;
 
         var nextSidebar = parsed.querySelector('#sidebar');
-        var currentSidebar = document.getElementById('sidebar');
-        if (nextSidebar && currentSidebar) {
-          currentSidebar.innerHTML = nextSidebar.innerHTML;
-        }
+        if (nextSidebar && sidebar) updateChapterSidebar(nextSidebar);
 
         document.title = parsed.title || document.title;
         var nextTitle = parsed.querySelector('.top-title');
@@ -344,18 +406,42 @@
         });
         document.body.classList.remove('side-open');
       })
-      .catch(function () { location.href = target.href; });
+      .catch(function () { if (navigation === docsNavigation) location.href = target.href; })
+      .finally(function () { if (docsNavigationRequest === request) docsNavigationRequest = null; });
   }
 
+  var searchRevision;
+  var searchIndex;
+  var searchRequest;
   function filterSidebar() {
     var input = document.getElementById('doc-search');
     if (!input) return;
     var q = input.value.trim().toLowerCase();
+    var revision = sidebar.dataset.docsRevision;
+    if (searchRevision !== revision) {
+      searchRevision = revision;
+      searchIndex = null;
+      searchRequest = null;
+    }
+    if (q && !searchIndex && !searchRequest) {
+      searchRequest = fetch('/docs-assets/search.json')
+        .then(function (response) {
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          return response.json();
+        }).then(function (entries) {
+          if (searchRevision !== revision) return;
+          searchIndex = new Map(entries);
+          filterSidebar();
+        }).catch(function () {}).finally(function () {
+          if (searchRevision === revision) searchRequest = null;
+        });
+    }
     var links = document.querySelectorAll('.side-link');
     for (var i = 0; i < links.length; i++) {
       var link = links[i];
-      var chapterText = ((link.textContent || '') + ' ' + (link.getAttribute('data-search') || '')).toLowerCase();
-      var chapterMatch = !q || chapterText.indexOf(q) >= 0;
+      var chapterText = (link.textContent || '').toLowerCase();
+      var fullText = searchIndex?.get(link.getAttribute('href'));
+      var chapterMatch = !q || chapterText.includes(q) || fullText?.includes(q);
       var sections = link.nextElementSibling;
       var hasSection = sections && sections.className === 'side-sections';
       var anySection = false;

@@ -110,6 +110,7 @@ typedef struct CsayChunk {
 
 typedef struct CsayRegion {
     CsayChunk* chunks;
+    CsayChunk* spare;
     struct CsayRegion* prev;
 } CsayRegion;
 
@@ -130,6 +131,10 @@ typedef struct {
 static CsayGCBlock* csay_gc_blocks = NULL;
 static CsayGCBlock** csay_gc_index = NULL;
 static int64_t csay_gc_index_count = 0;
+static int64_t csay_gc_index_cap = 0;
+static uintptr_t csay_gc_first_address;
+static uintptr_t csay_gc_end_address;
+static CsayGCBlock* csay_gc_pending = NULL;
 static int64_t csay_gc_block_count = 0;
 static int64_t csay_gc_bytes = 0;
 static int64_t csay_gc_threshold = 8 * 1024 * 1024;
@@ -156,40 +161,89 @@ static void csay_gc_init(void* bottom) {
     csay_gc_stack_bottom = (char*)bottom;
 }
 
-static void csay_gc_mark_block(CsayGCBlock* b);
+static uintptr_t csay_gc_address(const CsayGCBlock* block) {
+    return (uintptr_t)(block + 1);
+}
 
 static int csay_gc_cmp_block(const void* a, const void* b) {
-    char* da = (char*)(*(CsayGCBlock* const*)a + 1);
-    char* db = (char*)(*(CsayGCBlock* const*)b + 1);
+    uintptr_t da = csay_gc_address(*(CsayGCBlock* const*)a);
+    uintptr_t db = csay_gc_address(*(CsayGCBlock* const*)b);
     return da < db ? -1 : (da > db ? 1 : 0);
 }
 
+static int csay_gc_reserve_index(int64_t count) {
+    if (count <= csay_gc_index_cap && count >= csay_gc_index_cap / 4) return 1;
+    int64_t capacity = 64;
+    while (capacity < count) capacity *= 2;
+    if (capacity == csay_gc_index_cap) return 1;
+    CsayGCBlock** next = (CsayGCBlock**)realloc(csay_gc_index, (size_t)capacity * sizeof(*next));
+    if (next == NULL) return count <= csay_gc_index_cap;
+    csay_gc_index = next;
+    csay_gc_index_cap = capacity;
+    return 1;
+}
+
+static int csay_gc_build_index(void) {
+    int64_t count = csay_gc_block_count;
+    int64_t sorted = csay_gc_index_count;
+    int64_t added = count - sorted;
+    // 新块占多数时直接全排序。小批次在索引尾部使用临时空间合并。
+    if (added > 0 && added >= sorted) sorted = 0;
+    int64_t scratch = sorted == 0 ? 0 : added;
+    if (!csay_gc_reserve_index(count + scratch)) {
+        if (scratch == 0 || !csay_gc_reserve_index(count)) return 0;
+        sorted = 0;
+    }
+    CsayGCBlock* block = csay_gc_blocks;
+    for (int64_t i = sorted; i < count; i++) {
+        csay_gc_index[i] = block;
+        block = block->next;
+    }
+    if (count - sorted > 1) {
+        qsort(csay_gc_index + sorted, (size_t)(count - sorted), sizeof(*csay_gc_index), csay_gc_cmp_block);
+    }
+    if (sorted > 0 && sorted < count &&
+        csay_gc_address(csay_gc_index[sorted - 1]) > csay_gc_address(csay_gc_index[sorted])) {
+        CsayGCBlock** suffix = csay_gc_index + count;
+        int64_t right = count - sorted;
+        memcpy(suffix, csay_gc_index + sorted, (size_t)right * sizeof(*suffix));
+        int64_t left = sorted;
+        int64_t end = count;
+        while (left > 0 && right > 0) {
+            if (csay_gc_address(csay_gc_index[left - 1]) > csay_gc_address(suffix[right - 1])) {
+                csay_gc_index[--end] = csay_gc_index[--left];
+            } else {
+                csay_gc_index[--end] = suffix[--right];
+            }
+        }
+        while (right > 0) csay_gc_index[--end] = suffix[--right];
+    }
+    csay_gc_index_count = count;
+    csay_gc_first_address = csay_gc_address(csay_gc_index[0]);
+    CsayGCBlock* last = csay_gc_index[count - 1];
+    csay_gc_end_address = csay_gc_address(last) + (uintptr_t)last->size;
+    return 1;
+}
+
 static void csay_gc_mark_ptr(uintptr_t p) {
-    if (p == 0 || csay_gc_index_count == 0) return;
+    if (p < csay_gc_first_address || p >= csay_gc_end_address) return;
     int64_t lo = 0, hi = csay_gc_index_count;
     while (lo < hi) {
         int64_t mid = lo + (hi - lo) / 2;
         CsayGCBlock* b = csay_gc_index[mid];
-        char* data = (char*)(b + 1);
-        if (p < (uintptr_t)data) {
+        uintptr_t data = csay_gc_address(b);
+        if (p < data) {
             hi = mid;
-        } else if (p >= (uintptr_t)(data + b->size)) {
+        } else if (p - data >= (uintptr_t)b->size) {
             lo = mid + 1;
         } else {
-            csay_gc_mark_block(b);
+            if (!b->mark) {
+                b->mark = 1;
+                b->next = csay_gc_pending;
+                csay_gc_pending = b;
+            }
             return;
         }
-    }
-}
-
-static void csay_gc_mark_block(CsayGCBlock* b) {
-    if (b->mark) return;
-    b->mark = 1;
-    char* data = (char*)(b + 1);
-    for (int64_t i = 0; i + 8 <= b->size; i += 8) {
-        uintptr_t v;
-        memcpy(&v, data + i, sizeof v);
-        csay_gc_mark_ptr(v);
     }
 }
 
@@ -207,21 +261,20 @@ static void csay_gc_collect(void) {
     if (csay_gc_stack_bottom == NULL || csay_gc_running) return;
     /* 区域活动期间，GC 块可能只被区域内存引用，暂不回收。 */
     if (csay_region_top != NULL) return;
+    if (csay_gc_block_count == 0) {
+        free(csay_gc_index);
+        csay_gc_index = NULL;
+        csay_gc_index_cap = 0;
+        csay_gc_threshold = 4 * 1024 * 1024;
+        return;
+    }
     csay_gc_running = 1;
 
-    csay_gc_index = (CsayGCBlock**)realloc(csay_gc_index, (size_t)(csay_gc_block_count * (int64_t)sizeof(CsayGCBlock*)));
-    if (csay_gc_index == NULL) {
+    if (!csay_gc_build_index()) {
         csay_gc_threshold = csay_gc_bytes * 2 + 4 * 1024 * 1024;
         csay_gc_running = 0;
         return;
     }
-    int64_t index_count = 0;
-    for (CsayGCBlock* b = csay_gc_blocks; b != NULL; b = b->next) {
-        csay_gc_index[index_count++] = b;
-    }
-    csay_gc_index_count = index_count;
-    qsort(csay_gc_index, (size_t)index_count, sizeof(CsayGCBlock*), csay_gc_cmp_block);
-
     for (int64_t i = 0; i < csay_gc_root_count; i++) {
         char* p = (char*)csay_gc_roots[i].p;
         csay_gc_mark_range(p, p + csay_gc_roots[i].n);
@@ -236,21 +289,35 @@ static void csay_gc_collect(void) {
     char* here = (char*)&marker;
     csay_gc_mark_range(here, csay_gc_stack_bottom);
 
-    CsayGCBlock** link = &csay_gc_blocks;
-    while (*link != NULL) {
-        CsayGCBlock* b = *link;
+    // 标记期间借用块的链指针作为待扫描栈，避免递归遍历对象图。
+    while (csay_gc_pending != NULL) {
+        CsayGCBlock* b = csay_gc_pending;
+        csay_gc_pending = b->next;
+        char* data = (char*)(b + 1);
+        for (int64_t offset = 0; offset + 8 <= b->size; offset += 8) {
+            uintptr_t value;
+            memcpy(&value, data + offset, sizeof value);
+            csay_gc_mark_ptr(value);
+        }
+    }
+
+    CsayGCBlock* live = NULL;
+    int64_t kept = 0;
+    for (int64_t i = 0; i < csay_gc_index_count; i++) {
+        CsayGCBlock* b = csay_gc_index[i];
         if (b->mark) {
             b->mark = 0;
-            link = &b->next;
+            b->next = live;
+            live = b;
+            csay_gc_index[kept++] = b;
         } else {
-            *link = b->next;
-            csay_gc_block_count--;
             csay_gc_bytes -= b->size;
             free(b);
         }
     }
 
-    csay_gc_index_count = 0;
+    csay_gc_blocks = live;
+    csay_gc_index_count = csay_gc_block_count = kept;
     csay_gc_threshold = csay_gc_bytes * 2 + 4 * 1024 * 1024;
     csay_gc_running = 0;
 }
@@ -277,15 +344,21 @@ static void* csay_alloc(int64_t n) {
     if (csay_region_top == NULL) return csay_gc_alloc(n);
     CsayChunk* c = csay_region_top->chunks;
     if (c == NULL || c->used + n > c->cap) {
-        int64_t cap = 4096;
-        while (cap < n) cap *= 2;
-        CsayChunk* nc = (CsayChunk*)malloc(sizeof(CsayChunk));
-        nc->mem = (char*)malloc((size_t)cap);
-        nc->used = 0;
-        nc->cap = cap;
-        nc->next = csay_region_top->chunks;
-        csay_region_top->chunks = nc;
-        c = nc;
+        CsayChunk** slot = &csay_region_top->spare;
+        while (*slot != NULL && (*slot)->cap < n) slot = &(*slot)->next;
+        c = *slot;
+        if (c != NULL) {
+            *slot = c->next;
+        } else {
+            int64_t cap = 4096;
+            while (cap < n) cap *= 2;
+            c = (CsayChunk*)malloc(sizeof(CsayChunk));
+            c->mem = (char*)malloc((size_t)cap);
+            c->cap = cap;
+        }
+        c->used = 0;
+        c->next = csay_region_top->chunks;
+        csay_region_top->chunks = c;
     }
     char* p = c->mem + c->used;
     c->used += n;
@@ -356,20 +429,43 @@ static void csay_array_remove(void** pp, int64_t* len, int64_t elem, int64_t at)
 static CsayRegion* csay_region_begin(void) {
     CsayRegion* r = (CsayRegion*)malloc(sizeof(CsayRegion));
     r->chunks = NULL;
+    r->spare = NULL;
     r->prev = csay_region_top;
     csay_region_top = r;
     return r;
 }
 
-static void csay_region_end(CsayRegion* r) {
-    csay_region_top = r->prev;
-    CsayChunk* c = r->chunks;
+typedef struct { CsayChunk* chunk; int64_t used; } CsayRegionMark;
+
+static CsayRegionMark csay_region_mark(CsayRegion* r) {
+    CsayRegionMark mark = { r->chunks, r->chunks == NULL ? 0 : r->chunks->used };
+    return mark;
+}
+
+/* 临时数据已用完，保留分配块供下一次尝试复用。 */
+static void csay_region_rewind(CsayRegion* r, CsayRegionMark mark) {
+    while (r->chunks != mark.chunk) {
+        CsayChunk* c = r->chunks;
+        r->chunks = c->next;
+        c->next = r->spare;
+        r->spare = c;
+    }
+    if (mark.chunk != NULL) mark.chunk->used = mark.used;
+}
+
+static void csay_free_chunks(CsayChunk* c) {
     while (c != NULL) {
         CsayChunk* next = c->next;
         free(c->mem);
         free(c);
         c = next;
     }
+}
+
+static void csay_region_end(CsayRegion* r) {
+    csay_region_top = r->prev;
+    csay_free_chunks(r->chunks);
+    csay_free_chunks(r->spare);
     free(r);
 }
 
@@ -389,6 +485,7 @@ static void csay_println_bool(CsayBool v) { printf("%s\n", v ? "\xE7\x9C\x9F" : 
 #ifdef CSAY_DEBUGGER
 static const char* csay_dbg_frames[64];
 static int csay_dbg_depth = 0;
+static const char* csay_dbg_file = NULL;
 static void csay_dbg_enter(const char* func) {
     if (csay_dbg_depth < 64) csay_dbg_frames[csay_dbg_depth++] = func;
 }
@@ -397,20 +494,32 @@ static void csay_dbg_leave(void) {
 }
 static void csay_dbg_var_str(const char* name, CsayStr value) {
     fprintf(stderr, "##CSAYDBG|V|%s|", name);
-    for (size_t i = 0; value.p != NULL && i < value.n; i++) {
-        char ch = value.p[i];
-        if (ch == '\\') fputs("\\\\", stderr);
-        else if (ch == '\r') fputs("\\r", stderr);
-        else if (ch == '\n') fputs("\\n", stderr);
-        else fputc((unsigned char)ch, stderr);
+    if (value.p != NULL && value.n > 0) {
+        size_t start = 0;
+        for (size_t i = 0; i < (size_t)value.n; i++) {
+            char ch = value.p[i];
+            const char* escape = ch == '\\' ? "\\\\" : ch == '\r' ? "\\r" : ch == '\n' ? "\\n" : NULL;
+            if (escape == NULL) continue;
+            if (i > start) fwrite(value.p + start, 1, i - start, stderr);
+            fputs(escape, stderr);
+            start = i + 1;
+        }
+        if (start < (size_t)value.n) fwrite(value.p + start, 1, (size_t)value.n - start, stderr);
     }
     fputc('\n', stderr);
-    fflush(stderr);
 }
-static void csay_dbg_line(const char* file, int line, const char* func) {
+static int csay_dbg_probe(const char* file, int line) {
     char cmd[16];
     fflush(stdout);
-    fprintf(stderr, "##CSAYDBG|%s|%d|%s|", file, line, func == NULL ? "" : func);
+    int changed = csay_dbg_file == NULL || (file != csay_dbg_file && strcmp(file, csay_dbg_file) != 0);
+    fprintf(stderr, "##CSAYDBG|P|%d|%d|%s\n", line, csay_dbg_depth, changed ? file : "");
+    csay_dbg_file = file;
+    fflush(stderr);
+    return fgets(cmd, sizeof cmd, stdin) != NULL && cmd[0] == 'v';
+}
+static void csay_dbg_snapshot(const char* func) {
+    char cmd[16];
+    fprintf(stderr, "##CSAYDBG|S|%s|", func);
     for (int i = 0; i < csay_dbg_depth; i++) {
         fprintf(stderr, "%s%s", i == 0 ? "" : ">", csay_dbg_frames[i]);
     }
@@ -422,7 +531,8 @@ static void csay_dbg_line(const char* file, int line, const char* func) {
 #define csay_dbg_enter(func) ((void)0)
 #define csay_dbg_leave() ((void)0)
 #define csay_dbg_var_str(name, value) ((void)0)
-#define csay_dbg_line(file, line, func) ((void)0)
+#define csay_dbg_probe(file, line) (0)
+#define csay_dbg_snapshot(func) ((void)0)
 #endif
 
 static void csay_println_str(CsayStr s) {
@@ -441,32 +551,42 @@ static CsayStr csay_cat(CsayStr a, CsayStr b) {
     return csay_str(p, n);
 }
 
-static CsayStr csay_str_of_int(CsayInt v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
+static int csay_format_int(char* buf, size_t cap, CsayInt v) {
+    return snprintf(buf, cap, "%lld", (long long)v);
+}
+
+static int csay_format_float32(char* buf, size_t cap, CsayFloat32 v) {
+    if (v == (CsayFloat32)(long long)v) return csay_format_int(buf, cap, (long long)v);
+    return snprintf(buf, cap, "%.7g", (double)v);
+}
+
+static int csay_format_float_text(char* buf, size_t cap, CsayFloat v) {
+    if (v == (CsayFloat)(long long)v) return csay_format_int(buf, cap, (long long)v);
+    return snprintf(buf, cap, "%g", v);
+}
+
+static CsayStr csay_copy_formatted(const char* buf, int n) {
     char* p = (char*)csay_alloc(n + 1);
     memcpy(p, buf, (size_t)n + 1);
     return csay_str(p, n);
+}
+
+static CsayStr csay_str_of_int(CsayInt v) {
+    char buf[32];
+    int n = csay_format_int(buf, sizeof buf, v);
+    return csay_copy_formatted(buf, n);
 }
 
 static CsayStr csay_str_of_float32(CsayFloat32 v) {
     char buf[64];
-    int n;
-    if (v == (CsayFloat32)(long long)v) n = snprintf(buf, sizeof buf, "%lld", (long long)v);
-    else n = snprintf(buf, sizeof buf, "%.7g", (double)v);
-    char* p = (char*)csay_alloc(n + 1);
-    memcpy(p, buf, (size_t)n + 1);
-    return csay_str(p, n);
+    int n = csay_format_float32(buf, sizeof buf, v);
+    return csay_copy_formatted(buf, n);
 }
 
 static CsayStr csay_str_of_float(CsayFloat v) {
     char buf[64];
-    int n;
-    if (v == (CsayFloat)(long long)v) n = snprintf(buf, sizeof buf, "%lld", (long long)v);
-    else n = snprintf(buf, sizeof buf, "%g", v);
-    char* p = (char*)csay_alloc(n + 1);
-    memcpy(p, buf, (size_t)n + 1);
-    return csay_str(p, n);
+    int n = csay_format_float_text(buf, sizeof buf, v);
+    return csay_copy_formatted(buf, n);
 }
 
 static CsayStr csay_str_of_bool(CsayBool v) {
@@ -527,7 +647,7 @@ static void csay_println_any(CsayAny v) {
 }
 
 static CsayBool csay_str_eq(CsayStr a, CsayStr b) {
-    return a.n == b.n && (a.n == 0 || memcmp(a.p, b.p, (size_t)a.n) == 0);
+    return a.n == b.n && (a.p == b.p || a.n == 0 || memcmp(a.p, b.p, (size_t)a.n) == 0);
 }
 
 /* Windows 的 fopen 按 ANSI 编码解释路径，中文路径会失败。
@@ -1201,11 +1321,17 @@ static CsayStr csay_run_capture(CsayStr command) {
 }
 
 static CsayInt csay_utf8_len(CsayStr s) {
-    CsayInt n = 0;
-    for (CsayInt i = 0; i < s.n; i++) {
-        if (((unsigned char)s.p[i] & 0xC0) != 0x80) n++;
+    CsayInt units = s.n;
+    CsayInt i = 0;
+    for (; s.n - i >= 8; i += 8) {
+        uint64_t bytes;
+        memcpy(&bytes, s.p + i, sizeof bytes);
+        /* UTF-8 延续字节的高两位是 10。把八个字节的标记相加。 */
+        uint64_t tails = (bytes & ~(bytes << 1) & UINT64_C(0x8080808080808080)) >> 7;
+        units -= (CsayInt)((tails * UINT64_C(0x0101010101010101)) >> 56);
     }
-    return n;
+    for (; i < s.n; i++) if (((unsigned char)s.p[i] & 0xC0) == 0x80) units--;
+    return units;
 }
 
 static int csay_utf8_seq_len(unsigned char c) {
@@ -1252,8 +1378,7 @@ static CsayStr csay_str_slice(CsayStr text, CsayInt from, CsayInt to) {
 }
 
 /* 把 Unicode 码点编码成 UTF-8 文本 */
-static CsayStr csay_char_of_code(CsayInt cp) {
-    char* p = (char*)csay_alloc(5);
+static int csay_encode_utf8(char* p, CsayInt cp) {
     int n = 0;
     if (cp < 0x80) {
         p[n++] = (char)cp;
@@ -1270,7 +1395,12 @@ static CsayStr csay_char_of_code(CsayInt cp) {
         p[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
         p[n++] = (char)(0x80 | (cp & 0x3F));
     }
-    return csay_str(p, n);
+    return n;
+}
+
+static CsayStr csay_char_of_code(CsayInt cp) {
+    char* p = (char*)csay_alloc(5);
+    return csay_str(p, csay_encode_utf8(p, cp));
 }
 
 static void csay_exit(CsayInt code) { exit((int)code); }
@@ -1286,26 +1416,56 @@ typedef struct {
     int64_t len;
     int64_t cap;
     int64_t elem;
+    int64_t head;
 } CsayList;
 
-static CsayList* csay_list_new(int64_t elem) {
+static CsayList* csay_list_new_with_capacity(int64_t elem, int64_t capacity) {
     CsayList* l = (CsayList*)csay_alloc((int64_t)sizeof(CsayList));
     l->len = 0;
-    l->cap = 8;
+    l->cap = capacity < 8 ? 8 : capacity;
     l->elem = elem;
+    l->head = 0;
     l->data = (char*)csay_alloc(l->cap * elem);
     return l;
 }
 
-static void csay_list_add(CsayList* l, const void* item) {
-    if (l->len >= l->cap) {
-        /* 区域分配不能 realloc：新开一块拷过去，旧块随区域一起回收 */
-        int64_t newCap = l->cap * 2;
-        char* nd = (char*)csay_alloc(newCap * l->elem);
-        memcpy(nd, l->data, (size_t)(l->len * l->elem));
-        l->data = nd;
-        l->cap = newCap;
+static CsayList* csay_list_new(int64_t elem) {
+    return csay_list_new_with_capacity(elem, 8);
+}
+
+static const void* csay_list_reserve_end(CsayList* l, const void* item, int front) {
+    size_t bytes = (size_t)(l->len * l->elem);
+    uintptr_t offset = (uintptr_t)item - (uintptr_t)l->data;
+    int reuse = l->cap - l->len >= l->cap / 2;
+    int64_t capacity = reuse ? l->cap : l->cap * 2;
+    int64_t spare = capacity - l->len;
+    // 靠前插入时多留头部位置，同时给后续追加保留余量。
+    int64_t head = front ? spare - spare / 4 : 0;
+    char* data;
+    if (reuse) {
+        /* 至少有半块空位才在原块内搬移，连续向同一端操作的搬移成本可以摊销。 */
+        char* base = l->data - l->head * l->elem;
+        data = base + head * l->elem;
+        int64_t moved = head - l->head;
+        memmove(data, l->data, bytes);
+        size_t vacated = (size_t)((moved < 0 ? -moved : moved) * l->elem);
+        if (vacated > bytes) vacated = bytes;
+        // 只清掉搬移后不再使用的旧位置，避免旧指针被 GC 继续扫描。
+        if (moved > 0) memset(l->data, 0, vacated);
+        else if (moved < 0) memset(l->data + bytes - vacated, 0, vacated);
+    } else {
+        /* 区域分配不能 realloc：新开一块拷过去，旧块随区域一起回收。 */
+        data = (char*)csay_alloc(capacity * l->elem) + head * l->elem;
+        memcpy(data, l->data, bytes);
     }
+    l->data = data;
+    l->cap = capacity;
+    l->head = head;
+    return offset < bytes ? data + offset : item;
+}
+
+static void csay_list_add(CsayList* l, const void* item) {
+    if (l->len >= l->cap - l->head) item = csay_list_reserve_end(l, item, 0);
     memcpy(l->data + l->len * l->elem, item, (size_t)l->elem);
     l->len++;
 }
@@ -1329,18 +1489,40 @@ static void* csay_list_at(CsayList* l, CsayInt i) {
 
 static void csay_list_insert(CsayList* l, CsayInt at, const void* item) {
     if (at < 0) at = 0;
-    if (at > l->len) at = l->len;
-    if (l->len >= l->cap) {
-        int64_t newCap = l->cap * 2;
-        char* nd = (char*)csay_alloc(newCap * l->elem);
-        memcpy(nd, l->data, (size_t)(l->len * l->elem));
-        l->data = nd;
-        l->cap = newCap;
+    if (at >= l->len) {
+        csay_list_add(l, item);
+        return;
     }
-    memmove(l->data + (at + 1) * l->elem, l->data + at * l->elem,
-            (size_t)((l->len - at) * l->elem));
-    memcpy(l->data + at * l->elem, item, (size_t)l->elem);
+    int front = at < l->len - at;
+    if (front ? l->head == 0 : l->len >= l->cap - l->head) item = csay_list_reserve_end(l, item, front);
+    uintptr_t offset = (uintptr_t)item - (uintptr_t)l->data;
+    size_t position = (size_t)(at * l->elem);
+    if (front) {
+        char* previous = l->data;
+        l->data -= l->elem;
+        l->head--;
+        if (position > 0) memmove(l->data, previous, position);
+    } else {
+        memmove(l->data + position + l->elem, l->data + position,
+                (size_t)((l->len - at) * l->elem));
+    }
+    if (offset < (uintptr_t)(l->len * l->elem)) {
+        item = l->data + offset + (offset < position ? 0 : l->elem);
+    }
+    memcpy(l->data + position, item, (size_t)l->elem);
     l->len++;
+}
+
+static void csay_list_remove_front(CsayList* l) {
+    /* 清掉移除元素里的指针，避免 GC 继续保留其中的对象。 */
+    memset(l->data, 0, (size_t)l->elem);
+    if (--l->len == 0) {
+        l->data -= l->head * l->elem;
+        l->head = 0;
+    } else {
+        l->data += l->elem;
+        l->head++;
+    }
 }
 
 static void csay_list_remove(CsayList* l, CsayInt at) {
@@ -1348,12 +1530,27 @@ static void csay_list_remove(CsayList* l, CsayInt at) {
         fputs("\xE5\x88\xA0\xE9\x99\xA4\xE4\xBD\x8D\xE7\xBD\xAE\xE8\xB6\x8A\xE7\x95\x8C\n", stderr);
         exit(1);
     }
-    memmove(l->data + at * l->elem, l->data + (at + 1) * l->elem,
-            (size_t)((l->len - at - 1) * l->elem));
+    if (at == 0) {
+        csay_list_remove_front(l);
+        return;
+    }
+    int64_t remaining = l->len - at - 1;
+    if (at < remaining) {
+        memmove(l->data + l->elem, l->data, (size_t)(at * l->elem));
+        csay_list_remove_front(l);
+        return;
+    }
+    if (remaining > 0) {
+        memmove(l->data + at * l->elem, l->data + (at + 1) * l->elem,
+                (size_t)(remaining * l->elem));
+    }
     l->len--;
+    memset(l->data + l->len * l->elem, 0, (size_t)l->elem);
 }
 
 static void csay_list_clear(CsayList* l) {
+    l->data -= l->head * l->elem;
+    l->head = 0;
     l->len = 0;
 }
 
@@ -1420,7 +1617,7 @@ static CsayBool csay_list_add_unique_bool(CsayList* l, CsayBool v) {
 static CsayInt csay_list_pop_front_int(CsayList* l) {
     if (l->len == 0) { csay_throw_error(csay_error(csay_lit("队列为空"), CSAY_ERR_INDEX)); return 0; }
     CsayInt v = *(CsayInt*)l->data;
-    csay_list_remove(l, 0);
+    csay_list_remove_front(l);
     return v;
 }
 
@@ -1434,14 +1631,14 @@ static CsayInt csay_list_pop_back_int(CsayList* l) {
 static CsayFloat csay_list_pop_front_float(CsayList* l) {
     if (l->len == 0) { csay_throw_error(csay_error(csay_lit("队列为空"), CSAY_ERR_INDEX)); return 0.0; }
     CsayFloat v = *(CsayFloat*)l->data;
-    csay_list_remove(l, 0);
+    csay_list_remove_front(l);
     return v;
 }
 
 static CsayFloat32 csay_list_pop_front_float32(CsayList* l) {
     if (l->len == 0) { csay_throw_error(csay_error(csay_lit("队列为空"), CSAY_ERR_INDEX)); return 0.0f; }
     CsayFloat32 v = *(CsayFloat32*)l->data;
-    csay_list_remove(l, 0);
+    csay_list_remove_front(l);
     return v;
 }
 
@@ -1462,7 +1659,7 @@ static CsayFloat32 csay_list_pop_back_float32(CsayList* l) {
 static CsayStr csay_list_pop_front_str(CsayList* l) {
     if (l->len == 0) { csay_throw_error(csay_error(csay_lit("队列为空"), CSAY_ERR_INDEX)); return csay_lit(""); }
     CsayStr v = *(CsayStr*)l->data;
-    csay_list_remove(l, 0);
+    csay_list_remove_front(l);
     return v;
 }
 
@@ -1476,7 +1673,7 @@ static CsayStr csay_list_pop_back_str(CsayList* l) {
 static CsayBool csay_list_pop_front_bool(CsayList* l) {
     if (l->len == 0) { csay_throw_error(csay_error(csay_lit("队列为空"), CSAY_ERR_INDEX)); return false; }
     CsayBool v = *(CsayBool*)l->data;
-    csay_list_remove(l, 0);
+    csay_list_remove_front(l);
     return v;
 }
 
@@ -1554,17 +1751,30 @@ static CsayList* csay_list_dir(CsayStr path) {
 
 static CsayStr csay_repeat(CsayStr s, CsayInt times) {
     if (times <= 0 || s.n == 0) return csay_lit("");
+    if (s.n > (INT64_MAX - 8) / times) {
+        csay_throw_error(csay_error(csay_lit("重复后的文本过长"), CSAY_ERR_ARG));
+        return csay_lit("");
+    }
     int64_t n = s.n * times;
     char* p = (char*)csay_alloc(n + 1);
-    for (int64_t i = 0; i < times; i++) memcpy(p + i * s.n, s.p, (size_t)s.n);
+    if (s.n == 1) memset(p, (unsigned char)s.p[0], (size_t)n);
+    else {
+        memcpy(p, s.p, (size_t)s.n);
+        for (int64_t copied = s.n; copied < n; ) {
+            int64_t chunk = copied < n - copied ? copied : n - copied;
+            memcpy(p + copied, p, (size_t)chunk);
+            copied += chunk;
+        }
+    }
     p[n] = 0;
     return csay_str(p, n);
 }
 
 static CsayStr csay_join(CsayList* l, CsayStr sep) {
+    const CsayStr* items = (const CsayStr*)l->data;
     int64_t n = 0;
     for (int64_t i = 0; i < l->len; i++) {
-        n += ((CsayStr*)csay_list_at(l, i))->n;
+        n += items[i].n;
         if (i + 1 < l->len) n += sep.n;
     }
     char* p = (char*)csay_alloc(n + 1);
@@ -1574,7 +1784,7 @@ static CsayStr csay_join(CsayList* l, CsayStr sep) {
             memcpy(p + o, sep.p, (size_t)sep.n);
             o += sep.n;
         }
-        CsayStr v = *(CsayStr*)csay_list_at(l, i);
+        CsayStr v = items[i];
         memcpy(p + o, v.p, (size_t)v.n);
         o += v.n;
     }
@@ -1640,82 +1850,66 @@ static CsayStr csay_fill_text(CsayStr s, CsayInt width, CsayStr fill) {
     return csay_str(p, s.n + pad.n);
 }
 
-static CsayInt csay_find_text(CsayStr s, CsayStr sub) {
-    if (sub.n == 0) return 0;
-    for (int64_t i = 0; i + sub.n <= s.n; i++) {
-        if (memcmp(s.p + i, sub.p, (size_t)sub.n) == 0) {
-            CsayInt n = 0;
-            for (int64_t j = 0; j < i; j++) {
-                if (((unsigned char)s.p[j] & 0xC0) != 0x80) n++;
-            }
-            return n;
+typedef struct {
+    CsayStr needle;
+    int64_t* prefix;
+} CsayByteSearch;
+
+static void csay_prepare_byte_search(CsayByteSearch* search) {
+    CsayStr sub = search->needle;
+    if ((uint64_t)sub.n > SIZE_MAX / sizeof(int64_t)) return;
+    int64_t* prefix = (int64_t*)malloc((size_t)sub.n * sizeof(*prefix));
+    if (!prefix) return;
+    prefix[0] = 0;
+    for (int64_t i = 1, matched = 0; i < sub.n; i++) {
+        while (matched && sub.p[i] != sub.p[matched]) matched = prefix[matched - 1];
+        if (sub.p[i] == sub.p[matched]) matched++;
+        prefix[i] = matched;
+    }
+    search->prefix = prefix;
+}
+
+static int64_t csay_search_bytes(CsayStr s, CsayByteSearch* search, int64_t from) {
+    CsayStr sub = search->needle;
+    int64_t last = s.n - sub.n;
+    if (sub.n == 0) return from <= last ? from : -1;
+    int probes = 0;
+    while (from <= last && !search->prefix) {
+        const char* candidate = s.p + from;
+        if (*candidate != sub.p[0]) {
+            candidate = (const char*)memchr(candidate + 1, (unsigned char)sub.p[0], (size_t)(last - from));
+        }
+        if (!candidate) break;
+        int64_t index = candidate - s.p;
+        if (sub.n == 1) return index;
+        if (candidate[sub.n - 1] == sub.p[sub.n - 1]) {
+            if (memcmp(candidate + 1, sub.p + 1, (size_t)(sub.n - 2)) == 0) return index;
+            /* 长模式反复核对候选时用前缀表，避免重复比较相同的字节。 */
+            if (sub.n >= 32 && last - index >= sub.n && probes < 16 && ++probes == 16) csay_prepare_byte_search(search);
+        }
+        from = index + 1;
+    }
+    if (search->prefix && from <= last) {
+        for (int64_t i = from, matched = 0; i < s.n; i++) {
+            while (matched && s.p[i] != sub.p[matched]) matched = search->prefix[matched - 1];
+            if (s.p[i] == sub.p[matched]) matched++;
+            if (matched == sub.n) return i - sub.n + 1;
         }
     }
     return -1;
 }
 
-static CsayStr csay_json_text(CsayStr s) {
-    char* p = (char*)csay_alloc(s.n * 6 + 3);
-    int64_t o = 0;
-    const char* hex = "0123456789abcdef";
-    p[o++] = '"';
-    for (int64_t i = 0; i < s.n; i++) {
-        unsigned char c = (unsigned char)s.p[i];
-        if (c == '"' || c == '\\') {
-            p[o++] = '\\';
-            p[o++] = (char)c;
-        } else if (c == '\n') {
-            p[o++] = '\\'; p[o++] = 'n';
-        } else if (c == '\r') {
-            p[o++] = '\\'; p[o++] = 'r';
-        } else if (c == '\t') {
-            p[o++] = '\\'; p[o++] = 't';
-        } else if (c < 0x20) {
-            p[o++] = '\\'; p[o++] = 'u'; p[o++] = '0'; p[o++] = '0';
-            p[o++] = hex[c >> 4];
-            p[o++] = hex[c & 15];
-        } else {
-            p[o++] = (char)c;
-        }
-    }
-    p[o++] = '"';
-    p[o] = 0;
-    return csay_str(p, o);
+static int64_t csay_find_bytes(CsayStr s, CsayStr sub, int64_t from) {
+    CsayByteSearch search = {sub, NULL};
+    int64_t match = csay_search_bytes(s, &search, from);
+    if (search.prefix) free(search.prefix);
+    return match;
 }
 
-static CsayStr csay_json_bool(CsayBool v) {
-    return v ? csay_lit("true") : csay_lit("false");
-}
-
-static CsayStr csay_json_list(CsayList* l, int kind) {
-    int64_t cap = 3;
-    for (int64_t i = 0; i < l->len; i++) {
-        if (kind == 0) cap += ((CsayStr*)csay_list_at(l, i))->n * 6 + 3;
-        else cap += 80;
-    }
-    char* p = (char*)csay_alloc(cap);
-    int64_t o = 0;
-    p[o++] = '[';
-    for (int64_t i = 0; i < l->len; i++) {
-        if (i > 0) p[o++] = ',';
-        CsayStr v;
-        if (kind == 0) {
-            v = csay_json_text(*(CsayStr*)csay_list_at(l, i));
-        } else if (kind == 1) {
-            v = csay_str_of_int(*(CsayInt*)csay_list_at(l, i));
-        } else if (kind == 2) {
-            v = csay_str_of_float(*(CsayFloat*)csay_list_at(l, i));
-        } else if (kind == 4) {
-            v = csay_str_of_float32(*(CsayFloat32*)csay_list_at(l, i));
-        } else {
-            v = csay_json_bool(*(CsayBool*)csay_list_at(l, i));
-        }
-        memcpy(p + o, v.p, (size_t)v.n);
-        o += v.n;
-    }
-    p[o++] = ']';
-    p[o] = 0;
-    return csay_str(p, o);
+static CsayInt csay_find_text(CsayStr s, CsayStr sub) {
+    int64_t index = csay_find_bytes(s, sub, 0);
+    if (index < 0) return -1;
+    return csay_utf8_len(csay_str(s.p, index));
 }
 
 static void csay_list_reverse(CsayList* l) {
@@ -1735,74 +1929,14 @@ static CsayList* csay_list_slice(CsayList* l, CsayInt from, CsayInt to) {
     if (from < 0) from = 0;
     if (to > l->len) to = l->len;
     if (to < from) to = from;
-    CsayList* r = csay_list_new(l->elem);
-    for (int64_t i = from; i < to; i++) csay_list_add(r, l->data + i * l->elem);
+    CsayList* r = csay_list_new_with_capacity(l->elem, to - from);
+    r->len = to - from;
+    if (r->len > 0) memcpy(r->data, l->data + from * l->elem, (size_t)(r->len * l->elem));
     return r;
 }
 
-/* 去重：保留首次出现的顺序。O(n²)，数据量不大够用 */
-static void csay_list_unique_int(CsayList* l) {
-    int64_t w = 0;
-    for (int64_t i = 0; i < l->len; i++) {
-        CsayInt v = *(CsayInt*)(l->data + i * l->elem);
-        int dup = 0;
-        for (int64_t j = 0; j < w; j++) {
-            if (*(CsayInt*)(l->data + j * l->elem) == v) { dup = 1; break; }
-        }
-        if (!dup) {
-            if (w != i) memcpy(l->data + w * l->elem, l->data + i * l->elem, (size_t)l->elem);
-            w++;
-        }
-    }
-    l->len = w;
-}
-
-static void csay_list_unique_float(CsayList* l) {
-    int64_t w = 0;
-    for (int64_t i = 0; i < l->len; i++) {
-        CsayFloat v = *(CsayFloat*)(l->data + i * l->elem);
-        int dup = 0;
-        for (int64_t j = 0; j < w; j++) {
-            if (*(CsayFloat*)(l->data + j * l->elem) == v) { dup = 1; break; }
-        }
-        if (!dup) {
-            if (w != i) memcpy(l->data + w * l->elem, l->data + i * l->elem, (size_t)l->elem);
-            w++;
-        }
-    }
-    l->len = w;
-}
-
-static void csay_list_unique_float32(CsayList* l) {
-    int64_t w = 0;
-    for (int64_t i = 0; i < l->len; i++) {
-        CsayFloat32 v = *(CsayFloat32*)(l->data + i * l->elem);
-        int dup = 0;
-        for (int64_t j = 0; j < w; j++) {
-            if (*(CsayFloat32*)(l->data + j * l->elem) == v) { dup = 1; break; }
-        }
-        if (!dup) {
-            if (w != i) memcpy(l->data + w * l->elem, l->data + i * l->elem, (size_t)l->elem);
-            w++;
-        }
-    }
-    l->len = w;
-}
-
-static void csay_list_unique_str(CsayList* l) {
-    int64_t w = 0;
-    for (int64_t i = 0; i < l->len; i++) {
-        CsayStr v = *(CsayStr*)(l->data + i * l->elem);
-        int dup = 0;
-        for (int64_t j = 0; j < w; j++) {
-            if (csay_str_eq(*(CsayStr*)(l->data + j * l->elem), v)) { dup = 1; break; }
-        }
-        if (!dup) {
-            if (w != i) memcpy(l->data + w * l->elem, l->data + i * l->elem, (size_t)l->elem);
-            w++;
-        }
-    }
-    l->len = w;
+static CsayList* csay_list_snapshot(CsayList* l) {
+    return csay_list_slice(l, 0, l->len);
 }
 
 static CsayInt csay_list_max_int(CsayList* l) {
@@ -1908,7 +2042,7 @@ static CsayStr csay_keep_str(CsayStr s) {
 static CsayList* csay_keep_list(CsayList* l) {
     CsayRegion* r = csay_region_top;
     csay_region_top = r == NULL ? NULL : r->prev;
-    CsayList* out = csay_list_new(l->elem);
+    CsayList* out = csay_list_new_with_capacity(l->elem, l->len);
     if (l->elem == (int64_t)sizeof(CsayStr)) {
         for (int64_t i = 0; i < l->len; i++) {
             CsayStr v = *(CsayStr*)(l->data + i * l->elem);
@@ -1919,7 +2053,8 @@ static CsayList* csay_keep_list(CsayList* l) {
             csay_list_add(out, &copy);
         }
     } else {
-        for (int64_t i = 0; i < l->len; i++) csay_list_add(out, l->data + i * l->elem);
+        out->len = l->len;
+        memcpy(out->data, l->data, (size_t)(l->len * l->elem));
     }
     csay_region_top = r;
     return out;
@@ -1932,7 +2067,7 @@ static CsayList* csay_keep_list(CsayList* l) {
 static CsayList* csay_keep_list_deep(CsayList* l) {
     CsayRegion* r = csay_region_top;
     csay_region_top = r == NULL ? NULL : r->prev;
-    CsayList* out = csay_list_new(l->elem);
+    CsayList* out = csay_list_new_with_capacity(l->elem, l->len);
     for (int64_t i = 0; i < l->len; i++) {
         CsayList* inner = *(CsayList**)(l->data + i * l->elem);
         csay_region_top = r;
@@ -2027,17 +2162,99 @@ static int csay_eq_str(const void* a, const void* b) {
     return csay_str_eq(*(const CsayStr*)a, *(const CsayStr*)b);
 }
 
-/* 整数键 */
-static uint64_t csay_hash_int(const void* p) {
-    uint64_t x = (uint64_t)*(const CsayInt*)p;
+static uint64_t csay_hash_word(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
     x ^= x >> 33;
     return x;
 }
+
+/* 整数键 */
+static uint64_t csay_hash_int(const void* p) {
+    return csay_hash_word((uint64_t)*(const CsayInt*)p);
+}
 static int csay_eq_int(const void* a, const void* b) {
     return *(const CsayInt*)a == *(const CsayInt*)b;
 }
+
+static uint64_t csay_hash_float(const void* p) {
+    uint64_t bits;
+    if (*(const CsayFloat*)p == 0.0) return 0;
+    memcpy(&bits, p, sizeof(bits));
+    return csay_hash_word(bits);
+}
+
+static int csay_eq_float(const void* a, const void* b) {
+    return *(const CsayFloat*)a == *(const CsayFloat*)b;
+}
+
+static uint64_t csay_hash_float32(const void* p) {
+    uint32_t bits;
+    if (*(const CsayFloat32*)p == 0.0f) return 0;
+    memcpy(&bits, p, sizeof(bits));
+    return csay_hash_word(bits);
+}
+
+static int csay_eq_float32(const void* a, const void* b) {
+    return *(const CsayFloat32*)a == *(const CsayFloat32*)b;
+}
+
+/* 用索引记录已保留的元素，仍按原顺序原地压紧列表。 */
+static void csay_list_unique(CsayList* l, uint64_t (*hash)(const void*), int (*eq)(const void*, const void*)) {
+    if (l->len < 2) return;
+    size_t small[32];
+    size_t* slots = l->len > 16 ? small : NULL;
+    if (slots) memset(small, 0, sizeof(small));
+    size_t cap = 32, indexed = 0;
+    int64_t kept = 0;
+    for (int64_t i = 0; i < l->len; i++) {
+        char* value = l->data + i * l->elem;
+        if (slots && eq(value, value)) {
+            size_t mask = cap - 1;
+            size_t hashed = (size_t)hash(value);
+            size_t h = hashed & mask;
+            while (slots[h] && !eq(l->data + (slots[h] - 1) * l->elem, value)) h = (h + 1) & mask;
+            if (slots[h]) continue;
+            if (indexed == cap / 2) {
+                size_t* grown = cap <= SIZE_MAX / sizeof(*slots) / 2 ? calloc(cap * 2, sizeof(*slots)) : NULL;
+                if (grown) {
+                    mask = cap * 2 - 1;
+                    for (size_t j = 0; j < cap; j++) {
+                        if (!slots[j]) continue;
+                        size_t destination = (size_t)hash(l->data + (slots[j] - 1) * l->elem) & mask;
+                        while (grown[destination]) destination = (destination + 1) & mask;
+                        grown[destination] = slots[j];
+                    }
+                    cap *= 2;
+                    h = hashed & mask;
+                    while (grown[h]) h = (h + 1) & mask;
+                }
+                if (slots != small) free(slots);
+                slots = grown;
+            }
+            if (slots) {
+                slots[h] = (size_t)kept + 1;
+                indexed++;
+            }
+        }
+        if (!slots) {
+            int64_t j = 0;
+            while (j < kept && !eq(l->data + j * l->elem, value)) j++;
+            if (j != kept) continue;
+        }
+        if (kept != i) memcpy(l->data + kept * l->elem, value, (size_t)l->elem);
+        kept++;
+    }
+    if (slots && slots != small) free(slots);
+    /* GC 会扫描整个缓冲区，需要清除已移除文本的引用。 */
+    if (kept < l->len) memset(l->data + kept * l->elem, 0, (size_t)((l->len - kept) * l->elem));
+    l->len = kept;
+}
+
+static void csay_list_unique_int(CsayList* l) { csay_list_unique(l, csay_hash_int, csay_eq_int); }
+static void csay_list_unique_float(CsayList* l) { csay_list_unique(l, csay_hash_float, csay_eq_float); }
+static void csay_list_unique_float32(CsayList* l) { csay_list_unique(l, csay_hash_float32, csay_eq_float32); }
+static void csay_list_unique_str(CsayList* l) { csay_list_unique(l, csay_hash_str, csay_eq_str); }
 
 /* 真假键 */
 static uint64_t csay_hash_bool(const void* p) {
@@ -2047,21 +2264,33 @@ static int csay_eq_bool(const void* a, const void* b) {
     return *(const CsayBool*)a == *(const CsayBool*)b;
 }
 
-static CsayMap* csay_map_new(int64_t keySize, int64_t valSize,
-                             uint64_t (*hash)(const void*),
-                             int (*eq)(const void*, const void*)) {
+static CsayMap* csay_map_new_with_capacity(int64_t keySize, int64_t valSize,
+                                           uint64_t (*hash)(const void*),
+                                           int (*eq)(const void*, const void*), int64_t capacity) {
     CsayMap* m = (CsayMap*)csay_alloc((int64_t)sizeof(CsayMap));
-    m->cap = 16;
+    m->cap = capacity;
     m->len = 0;
     m->keySize = keySize;
     m->valSize = valSize;
     m->hash = hash;
     m->eq = eq;
-    m->keys = (char*)csay_alloc(16 * keySize);
-    m->vals = (char*)csay_alloc(16 * valSize);
-    m->used = (unsigned char*)csay_alloc(16);
-    memset(m->used, 0, 16);
+    m->keys = (char*)csay_alloc(capacity * keySize);
+    m->vals = (char*)csay_alloc(capacity * valSize);
+    m->used = (unsigned char*)csay_alloc(capacity);
+    memset(m->used, 0, (size_t)capacity);
     return m;
+}
+
+static CsayMap* csay_map_new(int64_t keySize, int64_t valSize,
+                             uint64_t (*hash)(const void*),
+                             int (*eq)(const void*, const void*)) {
+    return csay_map_new_with_capacity(keySize, valSize, hash, eq, 16);
+}
+
+static CsayMap* csay_map_for_copy(const CsayMap* source) {
+    int64_t capacity = 16;
+    while (source->len >= capacity - capacity / 4) capacity *= 2;
+    return csay_map_new_with_capacity(source->keySize, source->valSize, source->hash, source->eq, capacity);
 }
 
 static int64_t csay_map_probe(CsayMap* m, const void* k) {
@@ -2096,9 +2325,12 @@ static void csay_map_rehash(CsayMap* m) {
 }
 
 static void csay_map_set(CsayMap* m, const void* k, const void* v) {
-    if ((m->len + 1) * 4 >= m->cap * 3) csay_map_rehash(m);
     int64_t h = csay_map_probe(m, k);
     if (!m->used[h]) {
+        if ((m->len + 1) * 4 >= m->cap * 3) {
+            csay_map_rehash(m);
+            h = csay_map_probe(m, k);
+        }
         memcpy(m->keys + h * m->keySize, k, (size_t)m->keySize);
         m->used[h] = 1;
         m->len++;
@@ -2135,12 +2367,11 @@ static void csay_keep_value(const CsayKeepDesc* d, const void* src, void* dst) {
         CsayList* l = *(CsayList**)src;
         CsayList* out = NULL;
         if (l != NULL) {
-            out = csay_list_new(l->elem);
+            out = csay_list_new_with_capacity(l->elem, l->len);
             for (int64_t i = 0; i < l->len; i++) {
-                char* item = (char*)csay_alloc(d->elem->size);
-                csay_keep_value(d->elem, l->data + i * l->elem, item);
-                csay_list_add(out, item);
+                csay_keep_value(d->elem, l->data + i * l->elem, out->data + i * l->elem);
             }
+            out->len = l->len;
         }
         *(CsayList**)dst = out;
         return;
@@ -2148,14 +2379,15 @@ static void csay_keep_value(const CsayKeepDesc* d, const void* src, void* dst) {
     CsayMap* m = *(CsayMap**)src;
     CsayMap* out = NULL;
     if (m != NULL) {
-        out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+        out = csay_map_for_copy(m);
         for (int64_t i = 0; i < m->cap; i++) {
             if (!m->used[i]) continue;
-            char* k = (char*)csay_alloc(d->key->size);
-            char* v = (char*)csay_alloc(d->elem->size);
-            csay_keep_value(d->key, m->keys + i * m->keySize, k);
-            csay_keep_value(d->elem, m->vals + i * m->valSize, v);
-            csay_map_set(out, k, v);
+            const char* key = m->keys + i * m->keySize;
+            int64_t slot = csay_map_probe(out, key);
+            csay_keep_value(d->key, key, out->keys + slot * out->keySize);
+            csay_keep_value(d->elem, m->vals + i * m->valSize, out->vals + slot * out->valSize);
+            out->used[slot] = 1;
+            out->len++;
         }
     }
     *(CsayMap**)dst = out;
@@ -2187,7 +2419,7 @@ static CsayMap* csay_keep_map_as(CsayMap* m, const CsayKeepDesc* d) {
 static CsayMap* csay_keep_map(CsayMap* m) {
     CsayRegion* r = csay_region_top;
     csay_region_top = r == NULL ? NULL : r->prev;
-    CsayMap* out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+    CsayMap* out = csay_map_for_copy(m);
     for (int64_t i = 0; i < m->cap; i++) {
         if (!m->used[i]) continue;
         const void* kp = m->keys + i * m->keySize;
@@ -2223,7 +2455,7 @@ static CsayMap* csay_keep_map(CsayMap* m) {
 static CsayMap* csay_keep_map_list(CsayMap* m) {
     CsayRegion* r = csay_region_top;
     csay_region_top = r == NULL ? NULL : r->prev;
-    CsayMap* out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+    CsayMap* out = csay_map_for_copy(m);
     for (int64_t i = 0; i < m->cap; i++) {
         if (!m->used[i]) continue;
         const void* kp = m->keys + i * m->keySize;
@@ -2253,7 +2485,7 @@ static CsayMap* csay_keep_map_list(CsayMap* m) {
 static CsayMap* csay_keep_map_map(CsayMap* m) {
     CsayRegion* r = csay_region_top;
     csay_region_top = r == NULL ? NULL : r->prev;
-    CsayMap* out = csay_map_new(m->keySize, m->valSize, m->hash, m->eq);
+    CsayMap* out = csay_map_for_copy(m);
     for (int64_t i = 0; i < m->cap; i++) {
         if (!m->used[i]) continue;
         const void* kp = m->keys + i * m->keySize;
@@ -2304,89 +2536,23 @@ static void* csay_map_at(CsayMap* m, const void* k) {
     return p;
 }
 
-/* 开放寻址删除要重建，否则探测链会断。这里直接整体重排一遍，O(n) 但不会错 */
+/* 只移动探测路径经过空洞的条目，直到本段探测链结束。 */
 static void csay_map_remove(CsayMap* m, const void* k) {
-    int64_t target = csay_map_probe(m, k);
-    if (!m->used[target]) return;
-
-    int64_t oldCap = m->cap;
-    char* oldK = m->keys;
-    char* oldV = m->vals;
-    unsigned char* oldU = m->used;
-
-    m->keys = (char*)csay_alloc(oldCap * m->keySize);
-    m->vals = (char*)csay_alloc(oldCap * m->valSize);
-    m->used = (unsigned char*)csay_alloc(oldCap);
-    memset(m->used, 0, (size_t)oldCap);
-    m->len = 0;
-
-    for (int64_t i = 0; i < oldCap; i++) {
-        if (!oldU[i] || i == target) continue;
-        int64_t h = csay_map_probe(m, oldK + i * m->keySize);
-        memcpy(m->keys + h * m->keySize, oldK + i * m->keySize, (size_t)m->keySize);
-        memcpy(m->vals + h * m->valSize, oldV + i * m->valSize, (size_t)m->valSize);
-        m->used[h] = 1;
-        m->len++;
+    uint64_t hole = (uint64_t)csay_map_probe(m, k);
+    if (!m->used[hole]) return;
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    for (uint64_t next = (hole + 1) & mask; m->used[next]; next = (next + 1) & mask) {
+        char* key = m->keys + next * m->keySize;
+        uint64_t home = m->hash(key) & mask;
+        if (((hole - home) & mask) >= ((next - home) & mask)) continue;
+        memcpy(m->keys + hole * m->keySize, key, (size_t)m->keySize);
+        memcpy(m->vals + hole * m->valSize, m->vals + next * m->valSize, (size_t)m->valSize);
+        hole = next;
     }
+    m->used[hole] = 0;
+    memset(m->keys + hole * m->keySize, 0, (size_t)m->keySize);
+    memset(m->vals + hole * m->valSize, 0, (size_t)m->valSize);
+    m->len--;
 }
 
-static CsayStr csay_json_array(const void* a, CsayInt n, int kind) {
-    int64_t cap = 3;
-    for (CsayInt i = 0; i < n; i++) {
-        if (kind == 0) cap += ((CsayStr*)a)[i].n * 6 + 3;
-        else cap += 80;
-    }
-    char* p = (char*)csay_alloc(cap);
-    int64_t o = 0;
-    p[o++] = '[';
-    for (CsayInt i = 0; i < n; i++) {
-        if (i > 0) p[o++] = ',';
-        CsayStr v;
-        if (kind == 0) v = csay_json_text(((CsayStr*)a)[i]);
-        else if (kind == 1) v = csay_str_of_int(((CsayInt*)a)[i]);
-        else if (kind == 2) v = csay_str_of_float(((CsayFloat*)a)[i]);
-        else if (kind == 4) v = csay_str_of_float32(((CsayFloat32*)a)[i]);
-        else v = csay_json_bool(((CsayBool*)a)[i]);
-        memcpy(p + o, v.p, (size_t)v.n);
-        o += v.n;
-    }
-    p[o++] = ']';
-    p[o] = 0;
-    return csay_str(p, o);
-}
-
-static CsayStr csay_json_map(CsayMap* m, int kind) {
-    int64_t cap = 3;
-    for (int64_t i = 0; i < m->cap; i++) {
-        if (!m->used[i]) continue;
-        CsayStr k = *(CsayStr*)(m->keys + i * m->keySize);
-        cap += k.n * 6 + 3 + 48;
-    }
-    char* p = (char*)csay_alloc(cap);
-    int64_t o = 0;
-    int first = 1;
-    p[o++] = '{';
-    for (int64_t i = 0; i < m->cap; i++) {
-        if (!m->used[i]) continue;
-        CsayStr k = *(CsayStr*)(m->keys + i * m->keySize);
-        CsayStr key = csay_json_text(k);
-        if (!first) p[o++] = ',';
-        first = 0;
-        memcpy(p + o, key.p, (size_t)key.n);
-        o += key.n;
-        p[o++] = ':';
-        void* v = m->vals + i * m->valSize;
-        CsayStr val;
-        if (kind == 0) val = csay_json_text(*(CsayStr*)v);
-        else if (kind == 1) val = csay_str_of_int(*(CsayInt*)v);
-        else if (kind == 2) val = csay_str_of_float(*(CsayFloat*)v);
-        else if (kind == 4) val = csay_str_of_float32(*(CsayFloat32*)v);
-        else val = csay_json_bool(*(CsayBool*)v);
-        memcpy(p + o, val.p, (size_t)val.n);
-        o += val.n;
-    }
-    p[o++] = '}';
-    p[o] = 0;
-    return csay_str(p, o);
-}
 `

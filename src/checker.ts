@@ -4,15 +4,67 @@
 import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from './ast.ts'
 import type { Diagnostic } from './token.ts'
 import { BUILTIN_FUNCTION_NAMES, BUILTIN_NAMES } from './stdlib.ts'
-import { matchName, readDottedName } from './name-match.js'
+import { createNameMatcher, readDottedName } from './name-match.js'
+import { PRIMITIVE_TYPES } from './parser.ts'
+import { KEYWORDS } from './token.ts'
+import { utf16Offset } from './text-position.ts'
+import lexical from './lexical-rules.cjs'
 
 type MemberExpr = Extract<Expr, { kind: 'member' }>
 type NameCorrection = Pick<Diagnostic, 'hint' | 'range' | 'quickFix'>
+const IDENTIFIER = new RegExp(`^${lexical.identifier}$`, 'u')
+
+export type NameLookup = Iterable<string> & Pick<ReadonlySet<string>, 'has'>
+type NameWriter = { add(name: string): void }
+
+class NameScope implements NameLookup {
+  private own = new Set<string>()
+  readonly parent: NameLookup
+
+  constructor(parent: NameLookup) {
+    this.parent = parent
+  }
+
+  has(name: string): boolean {
+    return this.own.has(name) || this.parent.has(name)
+  }
+
+  add(name: string): void {
+    if (!this.parent.has(name)) this.own.add(name)
+  }
+
+  get revision(): number {
+    return this.own.size + (this.parent instanceof NameScope ? this.parent.revision : 0)
+  }
+
+  localNames(): Iterable<string> {
+    return this.own
+  }
+
+  *[Symbol.iterator](): IterableIterator<string> {
+    yield* this.parent
+    yield* this.own
+  }
+}
+
+function nameLookup(names: Iterable<string>): NameLookup {
+  if (names && typeof names === 'object' && 'has' in names && typeof names.has === 'function') return names as NameLookup
+  return new Set(names)
+}
 
 interface NameSuggestions {
-  functions: Set<string>
+  functions: NameScope
   lines: string[]
   offsets: number[]
+  names: WeakMap<NameLookup, RankedLookup>
+  calls: WeakMap<NameLookup, RankedLookup>
+}
+
+interface RankedName { name: string; score: number }
+interface RankedLookup {
+  revision: number
+  functionRevision: number
+  searches: Map<string, RankedName[]>
 }
 
 interface Ctx {
@@ -21,26 +73,59 @@ interface Ctx {
   suggestions?: NameSuggestions
 }
 
-function nameSuggestion(ctx: Ctx, scope: Set<string>, name: string, line: number, col: number, call: boolean): NameCorrection {
+function rankNames(resources: NameSuggestions, scope: NameLookup, name: string, call: boolean,
+  matchCandidate: ReturnType<typeof createNameMatcher>): RankedName[] {
+  const layer = scope instanceof NameScope ? scope : undefined
+  const revision = layer?.revision ?? 0
+  const functionRevision = call ? resources.functions.revision : 0
+  const caches = call ? resources.calls : resources.names
+  let cache = caches.get(scope)
+  if (!cache || cache.revision !== revision || cache.functionRevision !== functionRevision) {
+    cache = { revision, functionRevision, searches: new Map() }
+    caches.set(scope, cache)
+  }
+  const cached = cache.searches.get(name)
+  if (cached) return cached
+
+  // 外层中的前三名足以与本层候选合并，同分时保留原来的名字顺序。
+  const matches = layer ? rankNames(resources, layer.parent, name, call, matchCandidate).slice() : []
+  const offer = (word: string): void => {
+    const fit = matchCandidate(word)
+    if (!fit) return
+    const index = matches.findIndex(entry => fit.score < entry.score ||
+      (fit.score === entry.score && word.localeCompare(entry.name, 'zh') < 0))
+    if (index < 0) {
+      if (matches.length < 3) matches.push({ name: word, score: fit.score })
+    } else {
+      matches.splice(index, 0, { name: word, score: fit.score })
+      if (matches.length > 3) matches.pop()
+    }
+  }
+  const seen = call && !layer && !(scope instanceof Set) ? new Set<string>() : undefined
+  if (call && !layer) for (const word of BUILTIN_FUNCTION_NAMES) offer(word)
+  for (const word of layer?.localNames() ?? scope) {
+    if (call) {
+      if (BUILTIN_FUNCTION_NAMES.has(word) || !resources.functions.has(word) || layer?.parent.has(word) || seen?.has(word)) continue
+      seen?.add(word)
+    }
+    offer(word)
+  }
+  cache.searches.set(name, matches)
+  return matches
+}
+
+function nameSuggestion(ctx: Ctx, scope: NameScope, name: string, line: number, col: number, call: boolean): NameCorrection {
   const resources = ctx.suggestions
   if (!resources) return {}
-  const candidates = call
-    ? new Set([...BUILTIN_FUNCTION_NAMES, ...[...scope].filter((word) => resources.functions.has(word))])
-    : scope
-  const matches = []
-  for (const word of candidates) {
-    const match = matchName(name, word)
-    if (match) matches.push({ name: word, score: match.score })
-  }
-  matches.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name, 'zh'))
+  const matches = rankNames(resources, scope, name, call, createNameMatcher(name))
   const best = matches[0]
   if (!best) return {}
-  const likely = matches.filter((match) => match.score <= best.score + 3).slice(0, 3)
+  const likely = matches.filter((match) => match.score <= best.score + 3)
   const clearBest = likely.length === 1 || likely[1].score - best.score >= 2
   const hint = clearBest ? `是否想写「${best.name}」？` : `可能是${likely.map((item) => `「${item.name}」`).join('、')}`
   const row = resources.lines[line - 1]
   if (row === undefined) return { hint }
-  const ch = Array.from(row).slice(0, col - 1).join('').length
+  const ch = utf16Offset(row, col - 1)
   if (row.slice(ch, ch + name.length) !== name) return { hint }
   const start = resources.offsets[line - 1] + ch
   const range = { start, end: start + name.length }
@@ -59,11 +144,11 @@ function reportUnknownName(ctx: Ctx, name: string, line: number, col: number, co
   })
 }
 
-function err(ctx: Ctx, scope: Set<string>, name: string, line: number, col: number, call = false): void {
+function err(ctx: Ctx, scope: NameScope, name: string, line: number, col: number, call = false): void {
   reportUnknownName(ctx, name, line, col, nameSuggestion(ctx, scope, name, line, col, call))
 }
 
-function checkMemberTarget(e: MemberExpr, scope: Set<string>, ctx: Ctx, call = false): void {
+function checkMemberTarget(e: MemberExpr, scope: NameScope, ctx: Ctx, call = false): void {
   const resources = ctx.suggestions
   if (resources) {
     const members: MemberExpr[] = []
@@ -74,7 +159,7 @@ function checkMemberTarget(e: MemberExpr, scope: Set<string>, ctx: Ctx, call = f
     }
     if (root.kind === 'name' && !scope.has(root.name) && !BUILTIN_NAMES.has(root.name)) {
       const line = resources.lines[root.line - 1] ?? ''
-      const ch = Array.from(line).slice(0, root.col - 1).join('').length
+      const ch = utf16Offset(line, root.col - 1)
       const expression = readDottedName(line.slice(ch))
       const parts = [root.name, ...members.map((member) => member.name)]
       const joined = parts.join('')
@@ -101,7 +186,7 @@ function checkMemberTarget(e: MemberExpr, scope: Set<string>, ctx: Ctx, call = f
 /**
  * 收集一段语句里声明的所有名字（函数级并集，不做块级区分）。
  */
-export function collectNames(stmts: Stmt[], scope: Set<string>, functions?: Set<string>): void {
+export function collectNames(stmts: Stmt[], scope: NameWriter, functions?: NameWriter): void {
   for (const s of stmts) {
     switch (s.kind) {
       case 'var': scope.add(s.name); break
@@ -131,7 +216,7 @@ export function collectNames(stmts: Stmt[], scope: Set<string>, functions?: Set<
   }
 }
 
-function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
+function checkExpr(e: Expr, scope: NameScope, ctx: Ctx): void {
   switch (e.kind) {
     case 'name':
       if (!scope.has(e.name) && !BUILTIN_NAMES.has(e.name)) err(ctx, scope, e.name, e.line, e.col)
@@ -142,8 +227,31 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
       return
     case 'unary': case 'postfix':
       checkExpr(e.operand, scope, ctx); return
-    case 'assign':
-      checkExpr(e.target, scope, ctx); checkExpr(e.value, scope, ctx); return
+    case 'assign': {
+      const target = e.target
+      if (e.op === '=' && target.kind === 'name' && !scope.has(target.name) && !BUILTIN_NAMES.has(target.name)) {
+        for (const type of PRIMITIVE_TYPES) {
+          if (type === '无' || !target.name.startsWith(type)) continue
+          const name = target.name.slice(type.length)
+          if (!IDENTIFIER.test(name) || KEYWORDS.has(name) || scope.has(name)) continue
+          const row = ctx.suggestions?.lines[target.line - 1]
+          const column = row === undefined ? -1 : utf16Offset(row, target.col - 1)
+          const start = ctx.suggestions ? ctx.suggestions.offsets[target.line - 1] + column : -1
+          const end = start + target.name.length
+          reportUnknownName(ctx, target.name, target.line, target.col, {
+            hint: `如果要声明变量，类型「${type}」和变量名「${name}」之间需要空格`,
+            ...(row?.slice(column, column + target.name.length) === target.name ? {
+              range: { start, end }, quickFix: { kind: 'insert', start: start + type.length, end: start + type.length, text: ' ' },
+            } : {}),
+          })
+          checkExpr(e.value, scope, ctx)
+          return
+        }
+      }
+      checkExpr(target, scope, ctx)
+      checkExpr(e.value, scope, ctx)
+      return
+    }
     case 'cond':
       checkExpr(e.cond, scope, ctx); checkExpr(e.then, scope, ctx); checkExpr(e.else, scope, ctx); return
     case 'call':
@@ -175,7 +283,7 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
       for (const el of e.elems) checkExpr(el, scope, ctx)
       return
     case 'lambda': {
-      const inner = new Set(scope)
+      const inner = new NameScope(scope)
       for (const p of e.params) inner.add(p.name)
       if (e.body.kind === 'block') {
         collectNames(e.body.stmts, inner, ctx.suggestions?.functions)
@@ -196,11 +304,11 @@ function checkExpr(e: Expr, scope: Set<string>, ctx: Ctx): void {
   }
 }
 
-function checkStmts(stmts: Stmt[], scope: Set<string>, ctx: Ctx): void {
+function checkStmts(stmts: Stmt[], scope: NameScope, ctx: Ctx): void {
   for (const s of stmts) checkStmt(s, scope, ctx)
 }
 
-function checkStmt(s: Stmt, scope: Set<string>, ctx: Ctx): void {
+function checkStmt(s: Stmt, scope: NameScope, ctx: Ctx): void {
   switch (s.kind) {
     case 'var':
       if (s.init !== null) checkExpr(s.init, scope, ctx)
@@ -257,8 +365,8 @@ function checkStmt(s: Stmt, scope: Set<string>, ctx: Ctx): void {
   }
 }
 
-function checkMember(m: Member, outerScope: Set<string>, ctx: Ctx): void {
-  const locals = new Set(outerScope)
+function checkMember(m: Member, outerScope: NameScope, ctx: Ctx): void {
+  const locals = new NameScope(outerScope)
   switch (m.kind) {
     case 'field':
       if (m.init !== null) checkExpr(m.init, locals, ctx)
@@ -284,12 +392,12 @@ function checkDecl(
   ctx: Ctx,
   classMembers: Map<string, Set<string>>,
   classBases: Map<string, string>,
-  outerScope: Set<string>,
+  outerScope: NameScope,
 ): void {
   switch (d.kind) {
     case 'class': case 'struct': {
       // 类成员互相可见：先把所有成员名（含继承链）和顶层名字收集起来，再逐个检查
-      const members = new Set<string>(outerScope)
+      const members = new NameScope(outerScope)
       const addBase = (name: string): void => {
         for (const m of classMembers.get(name) ?? []) members.add(m)
         const base = classBases.get(name)
@@ -310,7 +418,7 @@ function checkDecl(
       return
     case 'enum':
       for (const item of d.items) {
-        if (item.value !== null) checkExpr(item.value, new Set<string>(outerScope), ctx)
+        if (item.value !== null) checkExpr(item.value, outerScope, ctx)
       }
       return
     case 'namespace':
@@ -330,21 +438,20 @@ export function checkNames(unit: CompilationUnit, extraNames: Iterable<string> =
       offset += line.length + 1
       return start
     })
-    ctx.suggestions = { lines, offsets, functions: new Set(functions) }
+    ctx.suggestions = { lines, offsets, functions: new NameScope(nameLookup(functions)), names: new WeakMap(), calls: new WeakMap() }
   }
-  const globals = new Set<string>(extraNames)
+  const topScope = new NameScope(nameLookup(extraNames))
 
   const addGlobals = (decls: Decl[]): void => {
     for (const d of decls) {
       if (d.kind === 'namespace') {
-        for (const part of d.name.split('.')) globals.add(part)
+        for (const part of d.name.split('.')) topScope.add(part)
         addGlobals(d.decls)
-      } else if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface' || d.kind === 'enum' || d.kind === 'delegate') globals.add(d.name)
+      } else if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface' || d.kind === 'enum' || d.kind === 'delegate') topScope.add(d.name)
     }
   }
   addGlobals(unit.decls)
 
-  const topScope = new Set(globals)
   collectNames(unit.stmts, topScope, ctx.suggestions?.functions)
   checkStmts(unit.stmts, topScope, ctx)
 
@@ -368,7 +475,7 @@ export function checkNames(unit: CompilationUnit, extraNames: Iterable<string> =
 }
 
 /** 跨文件私有类型检查：这里只确认没有引用别的文件声明的私有类型。 */
-export function checkTypeVisibility(unit: CompilationUnit, hidden: Set<string>): Diagnostic[] {
+export function checkTypeVisibility(unit: CompilationUnit, hidden: Pick<ReadonlySet<string>, 'has'>): Diagnostic[] {
   const diags: Diagnostic[] = []
   const reported = new Set<string>()
   const type = (t: TypeRef | null | undefined): void => {

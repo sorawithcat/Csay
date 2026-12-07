@@ -15,6 +15,7 @@ document.getElementById('btnProject').addEventListener('click', editProject);
 document.getElementById('btnPackage').addEventListener('click', packageProject);
 document.getElementById('projCancel').addEventListener('click', closeProjectDialog);
 document.getElementById('projSave').addEventListener('click', saveProjectForm);
+document.getElementById('projUnityAliases').addEventListener('click', openUnityAliases);
 document.getElementById('projPick').addEventListener('click', chooseProjectEntry);
 projectModal.addEventListener('click', function (e) { if (e.target === projectModal) closeProjectDialog(); });
 projectModal.addEventListener('keydown', function (e) {
@@ -26,11 +27,6 @@ document.getElementById('btnSettings').addEventListener('click', openSettings);
 document.getElementById('settingsModal').addEventListener('click', function (e) { if (e.target === document.getElementById('settingsModal')) closeSettingsDialog(); });
 document.getElementById('filter').addEventListener('input', function (e) { FILTER = e.target.value.trim(); renderTree(); });
 
-treeEl.addEventListener('contextmenu', function (e) {
-  e.preventDefault(); e.stopPropagation();
-  SELECTED = null; selectNode(null);
-  showMenu(e.clientX, e.clientY, blankMenu());
-});
 document.addEventListener('click', hideMenu);
 document.addEventListener('scroll', hideMenu, true);
 window.addEventListener('resize', hideMenu);
@@ -88,6 +84,7 @@ var dockEditorKeys = {
   'Ctrl-W': function () { if (ACTIVE >= 0) closeTab(ACTIVE); },
   'Ctrl-/': function () { if (!cm.getOption('readOnly')) cm.execCommand('toggleComment'); },
   'Ctrl-Space': function (editor) { showCsayHint(editor); },
+  'Ctrl-Alt-I': insertInterpolation,
   'Ctrl-.': fixProblemAtCursor,
   'F12': function () { symbolRequest('definition', cm.getCursor()); },
   'Shift-F12': function () { symbolRequest('references', cm.getCursor()); },
@@ -118,7 +115,9 @@ var editorInstance = document.querySelector('meta[name="csay-editor-instance"]')
 var pendingEditorInstance = '';
 var deferredEditorInstance = '';
 var applyingEditorUpdate = false;
+var releaseUpdateSession = null;
 var resumeEditorUpdate = document.getElementById('resumeEditorUpdate');
+var editorPageStorageKey = SESSION_KEY + '.page';
 var editorPage = null;
 var checkingEditorPage = null;
 var editorSessionTimer = 0;
@@ -142,7 +141,7 @@ async function applyEditorUpdate(force) {
     if (pending.length) await Promise.all(pending);
     if (editorUpdateBlocked()) return;
     resumeEditorUpdate.hidden = true;
-    var session = captureEditorSession();
+    var session = releaseUpdateSession || captureEditorSession();
     if (hasUnsavedChanges()) {
       var result = await closeTabsInOrder(TABS.slice(), '更新编辑器');
       if (result !== 'closed' || hasUnsavedChanges()) {
@@ -177,7 +176,8 @@ function checkEditorSession() {
   var watched = collectEditorDiskFiles();
   fetch('/api/editor-session', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ page: page, files: watched.map(function (item) {
+    signal: AbortSignal.timeout(10_000),
+    body: JSON.stringify({ page: page, activeFile: current()?.path, files: watched.map(function (item) {
       return { file: item.file, diskStamp: item.diskStamp };
     }) })
   }).then(function (response) {
@@ -202,7 +202,13 @@ function checkEditorSession() {
 
 function startEditorSession() {
   if (editorPage) return;
-  editorPage = crypto.randomUUID();
+  // 浏览器回收后台页后会重新加载，沿用该标签之前的登记。
+  try {
+    if (document.wasDiscarded) editorPage = sessionStorage.getItem(editorPageStorageKey);
+    editorPage ||= crypto.randomUUID();
+    sessionStorage.setItem(editorPageStorageKey, editorPage);
+  } catch (error) {}
+  editorPage ||= crypto.randomUUID();
   checkEditorSession();
   editorSessionTimer = setInterval(checkEditorSession, 2000);
 }
@@ -219,6 +225,7 @@ if (editorInstance) {
     clearInterval(editorSessionTimer);
     var payload = new Blob([JSON.stringify({ page: editorPage, closed: true })], { type: 'application/json' });
     editorPage = null;
+    try { sessionStorage.removeItem(editorPageStorageKey); } catch (error) {}
     if (!navigator.sendBeacon('/api/editor-session', payload)) {
       fetch('/api/editor-session', { method: 'POST', body: payload, keepalive: true }).catch(function () {});
     }

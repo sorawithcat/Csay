@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { tokenize } from '../src/lexer.ts'
+import { Lexer } from '../src/lexer.ts'
 import { resolveImport } from '../src/loader.ts'
 
 function relativeInside(root, path) {
@@ -24,39 +24,49 @@ function* scriptsAt(dir) {
   }
 }
 
-function originalOffsets(text) {
-  const offsets = []
-  for (let i = text.charCodeAt(0) === 0xFEFF ? 1 : 0; i < text.length; i++) {
-    offsets.push(i)
-    if (text[i] === '\r' && text[i + 1] === '\n') i++
+function applyImportRewrites(text, replacements) {
+  let shift = text.charCodeAt(0) === 0xFEFF ? 1 : 0
+  let crlf = text.indexOf('\r\n', shift)
+  function originalOffset(offset) {
+    while (crlf >= 0 && crlf < offset + shift) {
+      shift++
+      crlf = text.indexOf('\r\n', crlf + 2)
+    }
+    return offset + shift
   }
-  offsets.push(text.length)
-  return offsets
+  let rewritten = ''
+  let cursor = 0
+  for (const change of replacements) {
+    rewritten += text.slice(cursor, originalOffset(change.start)) + change.quoted
+    cursor = originalOffset(change.end)
+  }
+  return rewritten + text.slice(cursor)
 }
 
 function rewriteImports(text, path, nextPath, from, to) {
   if (!text.includes('引')) return text
-  const { tokens, diags } = tokenize(text, true)
-  if (diags.some((d) => d.severity === 'error')) return text
+  const lexer = new Lexer(text)
   const replacements = []
-  let index = 0
-  while (tokens[index]?.kind === 'keyword' && tokens[index].text === '引') {
-    const first = tokens[++index]
+  let token = lexer.nextToken(true)
+  while (token.kind === 'keyword' && token.text === '引') {
+    const first = lexer.nextToken()
     let last = first
     let name
     if (first.kind === 'string' && first.segments?.length === 1 && first.segments[0].kind === 'text') {
       name = first.segments[0].text
-      index++
+      token = lexer.nextToken()
     } else if (first.kind === 'ident') {
       name = first.text
-      index++
-      while (tokens[index]?.text === '.' && tokens[index + 1]?.kind === 'ident') {
-        last = tokens[index + 1]
+      token = lexer.nextToken()
+      while (token.text === '.') {
+        const segment = lexer.nextToken()
+        if (segment.kind !== 'ident') break
+        last = segment
         name += '.' + last.text
-        index += 2
+        token = lexer.nextToken()
       }
     } else break
-    if (tokens[index]?.text === ';') index++
+    if (token.text === ';') token = lexer.nextToken()
     const dependency = movedPath(resolveImport(path, name), from, to)
     if (relative(resolveImport(nextPath, name), dependency) === '') continue
     const location = relative(dirname(nextPath), dependency).split(sep).join('/')
@@ -64,11 +74,10 @@ function rewriteImports(text, path, nextPath, from, to) {
     replacements.push({ start: first.range.start, end: last.range.end, quoted })
   }
   if (!replacements.length) return text
-  const offsets = originalOffsets(text)
-  for (const change of replacements.reverse()) {
-    text = text.slice(0, offsets[change.start]) + change.quoted + text.slice(offsets[change.end])
-  }
-  return text
+  // 只有改写候选才验证文件余下的词法，避免处理有词法错误的文件。
+  while (token.kind !== 'eof') token = lexer.nextToken(false)
+  if (lexer.diagnostics.some(diagnostic => diagnostic.severity === 'error')) return text
+  return applyImportRewrites(text, replacements)
 }
 
 export function planImportRename(workspace, from, to, openFiles) {

@@ -31,69 +31,87 @@ var modalResolve = null;
 var modalInputMode = false;
 var loading = false;
 
-var csayQuotePairs = { '"': '"', "'": "'", '“': '”', '‘': '’', '＂': '＂', '＇': '＇' };
-var csayCodeAliases = {
-  '（': '(', '）': ')', '［': '[', '］': ']', '【': '[', '】': ']',
-  '｛': '{', '｝': '}', '「': '{', '」': '}', '＜': '<', '＞': '>', '《': '<', '》': '>',
-  '，': ',', '、': ',', '；': ';', '。': ';', '：': ':', '＝': '=', '？': '?', '．': '.',
-  '＋': '+', '－': '-', '＊': '*', '／': '/', '％': '%', '！': '!', '＆': '&', '｜': '|', '×': '*', '÷': '/'
-};
+var csayQuotePairs = CsayHighlight.quotePairs;
+var csayCodeAliases = CsayLexical.codeAliases;
+var csayNameBefore = new RegExp(CsayLexical.identifier + '$', 'u');
+var csayNames = new RegExp(CsayLexical.identifier, 'gu');
+
+function csayIdentifierAt(line, column) {
+  csayNames.lastIndex = 0;
+  var match;
+  while ((match = csayNames.exec(line)) && match.index <= column) {
+    if (column <= csayNames.lastIndex) return { word: match[0], start: match.index, end: csayNames.lastIndex };
+  }
+  return null;
+}
+
+function csayReceiverBefore(text) {
+  var source = text.trimEnd();
+  var literal = /(?:["“＂](?:\\.|[^"”＂\\])*["”＂]|[-－]?[0-9０-９]+(?:[.．][0-9０-９]+)?)$/u.exec(source);
+  var name = csayNameBefore.exec(source);
+  if (name && (!literal || name.index <= literal.index)) return name[0];
+  return literal ? CsayLexical.halfwidthNumber(literal[0]).replace(/^－/, '-') : '';
+}
 
 CodeMirror.defineMode('csay', function () {
-  var types = {
-    '字节': 1, '有符号字节': 1, '短整数': 1, '无符号短整数': 1,
-    '整数': 1, '无符号整数': 1, '长整数': 1, '无符号长整数': 1,
-    '浮点数': 1, '长小数': 1, '文本': 1, '字符': 1, '真假': 1, '无': 1, '列表': 1, '表': 1
-  };
-  var decls = { '类': 1, '结构': 1, '接口': 1, '枚举': 1 };
-  var mods = { '公开': 1, '私有': 1, '保护': 1, '内部': 1, '静态': 1, '虚拟': 1, '覆盖': 1 };
-  var ctl = { '若': 1, '否则若': 1, '否则': 1, '选择': 1, '情况': 1, '默认': 1, '循环': 1, '遍历': 1, '只要': 1, '做': 1, '在': 1, '返回': 1, '跳出': 1, '跳过': 1, '区域': 1, '使用': 1, '命名空间': 1, '试': 1, '捕获': 1, '最终': 1, '抛出': 1 };
-  var atoms = { '新': 1, '空': 1, '真': 1, '假': 1, '自': 1, '基': 1, '取': 1, '写': 1 };
+  var bracketClosers = { '(': ')', '[': ']', '{': '}' };
+  var bracketColorCount = 5;
 
-  function readBlockComment(stream, state) {
-    while (!stream.eol()) {
-      if (stream.match(/^[*＊][/／]/)) { state.blockComment = false; break; }
-      stream.next();
+  function unwindInterpolationBrackets(state, depth) {
+    var opening = null;
+    while (state.bracket && state.bracket.interpolationDepth > depth) {
+      if (state.bracket.interpolation) opening = state.bracket;
+      state.bracket = state.bracket.parent;
     }
-    return 'comment';
+    return opening;
   }
 
-  function readLiteral(stream, state) {
-    while (!stream.eol()) {
-      if (stream.match(state.quote)) { state.quote = ''; break; }
-      var ch = stream.next();
-      if (ch === '\\' && state.quote !== '"""') stream.next();
+  function bracketStyle(state, stream, type) {
+    var interpolation = type === 'interpolation';
+    if (type && !interpolation) return type;
+    var ch = stream.string[stream.start];
+    var normalized = csayCodeAliases[ch] || ch;
+    var closer = bracketClosers[normalized];
+    var opening;
+    if (closer) {
+      // CodeMirror 会缓存行状态。栈节点保留原值，后续扫描只移动栈顶。
+      var parent = state.bracket;
+      opening = state.bracket = {
+        parent: parent,
+        closer: closer,
+        color: parent ? (parent.color + 1) % bracketColorCount : 0,
+        interpolation: interpolation,
+        interpolationDepth: state.interpolations.length,
+        guideIndent: closer === '}' && !interpolation && !state.interpolations.length ? stream.indentation() : null,
+        column: stream.start
+      };
+    } else if (interpolation) {
+      opening = unwindInterpolationBrackets(state, state.interpolations.length);
+    } else if (state.bracket?.closer === normalized && !state.bracket.interpolation) {
+      opening = state.bracket;
+      state.bracket = opening.parent;
     }
-    return 'string';
+    if (!opening) return type;
+    return (interpolation ? 'interpolation ' : '') + 'rainbow-bracket-' + opening.color;
   }
 
   return {
-    startState: function () { return { blockComment: false, lineComment: false, quote: '' }; },
+    startState: function () {
+      var state = CsayHighlight.startState();
+      state.bracket = null;
+      return state;
+    },
+    blankLine: function (state) {
+      unwindInterpolationBrackets(state, 0);
+      CsayHighlight.startLine(state);
+    },
     token: function (stream, state) {
-      if (stream.sol()) {
-        state.lineComment = false;
-        if (state.quote !== '"""') state.quote = '';
-      }
-      if (state.blockComment) return readBlockComment(stream, state);
-      if (state.quote) return readLiteral(stream, state);
-      if (stream.eatSpace()) return null;
-      if (stream.match(/^[/／]{2}/)) { state.lineComment = true; stream.skipToEnd(); return 'comment'; }
-      if (stream.match(/^[/／][*＊]/)) { state.blockComment = true; return readBlockComment(stream, state); }
-      if (stream.match('"""')) { state.quote = '"""'; return readLiteral(stream, state); }
-      var literal = stream.match(/^(?:[$＄](?=["“＂]))?(["'“‘＂＇])/);
-      if (literal) { state.quote = csayQuotePairs[literal[1]]; return readLiteral(stream, state); }
-      if (stream.match(/^\d+(?:[.．]\d+)?/)) return 'number';
-      var word = stream.match(/[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*/);
-      if (word) {
-        if (types[word]) return 'type';
-        if (decls[word]) return 'def';
-        if (mods[word]) return 'modifier';
-        if (ctl[word]) return 'keyword';
-        if (atoms[word]) return 'atom';
-        return 'variable';
-      }
-      stream.next();
-      return null;
+      if (stream.sol()) unwindInterpolationBrackets(state, 0);
+      var start = stream.pos;
+      var token = CsayHighlight.readToken(stream.string, start, state);
+      stream.pos = token.end;
+      if (token.quoteColor !== undefined) return 'string rainbow-quote-' + token.quoteColor;
+      return token.end === start + 1 ? bracketStyle(state, stream, token.type) : token.type;
     }
   };
 });
@@ -115,22 +133,21 @@ var cm = mainEditor;
 
 // 类型提示使用等长的代码副本，保留光标偏移和字面内容。
 function editorAnalysisText(text, maskLiterals) {
-  var punctuation = /[（）［］【】｛｝「」＜＞《》，、；。：＝？．＋－＊／％！＆｜×÷]/g;
-  if (!maskLiterals && text.search(punctuation) < 0) return text;
-  var mode = CodeMirror.getMode({}, 'csay');
-  var state = CodeMirror.startState(mode);
+  var punctuation = new RegExp('[' + Object.keys(csayCodeAliases).join('') + ']', 'g');
+  if (!maskLiterals && text.search(punctuation) < 0 && !/[０-９]/.test(text)) return text;
+  var state = CsayHighlight.startState();
   return text.split('\n').map(function (line) {
-    var stream = new CodeMirror.StringStream(line);
     var pieces = [];
-    while (!stream.eol()) {
-      stream.start = stream.pos;
-      var type = mode.token(stream, state);
-      var value = stream.current();
-      if (type === 'comment' || type === 'string') {
+    for (var start = 0; start < line.length;) {
+      var { end, type } = CsayHighlight.readToken(line, start, state);
+      var value = line.slice(start, end);
+      var literal = type === 'string' || type === 'interpolation' || (maskLiterals && state.interpolations.length > 0);
+      if (type === 'comment' || literal) {
         pieces.push(maskLiterals ? value.replace(/[^\t ]/g, ' ') : value);
       } else {
-        pieces.push(value.replace(punctuation, function (ch) { return csayCodeAliases[ch]; }));
+        pieces.push(type === 'number' ? CsayLexical.halfwidthNumber(value) : value.replace(punctuation, function (ch) { return csayCodeAliases[ch]; }));
       }
+      start = end;
     }
     return pieces.join('');
   }).join('\n');

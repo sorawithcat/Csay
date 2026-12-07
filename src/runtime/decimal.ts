@@ -195,69 +195,88 @@ static CsayDec csay_dec_mul(CsayDec a, CsayDec b) {
     return r;
 }
 
-static void csay_dec_mul_small(const uint32_t* a, uint32_t m, uint32_t* out) {
+static uint32_t csay_dec_scale_digits(const uint32_t* src, uint32_t* dest, int count, uint32_t scale) {
     uint64_t carry = 0;
-    int i;
-    for (i = 0; i < 5; i++) {
-        uint64_t cur = (uint64_t)a[i] * (uint64_t)m + carry;
-        out[i] = (uint32_t)(cur % CSAY_DEC_BASE);
-        carry = cur / CSAY_DEC_BASE;
+    for (int i = 0; i < count; i++) {
+        uint64_t product = (uint64_t)src[i] * scale + carry;
+        carry = product / CSAY_DEC_BASE;
+        dest[i] = (uint32_t)(product - carry * CSAY_DEC_BASE);
     }
-    out[5] = (uint32_t)carry;
+    return (uint32_t)carry;
 }
 
-static int csay_dec_cmp6(const uint32_t* a, const uint32_t* b) {
-    int i;
-    for (i = 5; i >= 0; i--) {
-        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+/* 以规格化除数的高两位估计商，再用减法修正偏大的估计。 */
+static uint32_t csay_dec_div_digit(uint32_t* dividend, const uint32_t* divisor, int count) {
+    uint64_t high = divisor[count - 1];
+    uint64_t head = (uint64_t)dividend[count] * CSAY_DEC_BASE + dividend[count - 1];
+    uint64_t digit = head / high;
+    if (digit >= CSAY_DEC_BASE) digit = CSAY_DEC_BASE - 1;
+    uint64_t remainder = head - digit * high;
+    while (remainder < CSAY_DEC_BASE &&
+           digit * divisor[count - 2] > remainder * CSAY_DEC_BASE + dividend[count - 2]) {
+        digit--;
+        remainder += high;
     }
-    return 0;
-}
 
-static void csay_dec_sub6(uint32_t* a, const uint32_t* b) {
-    int64_t borrow = 0;
-    int i;
-    for (i = 0; i < 6; i++) {
-        int64_t cur = (int64_t)a[i] - (int64_t)b[i] - borrow;
-        if (cur < 0) { cur += CSAY_DEC_BASE; borrow = 1; }
-        else borrow = 0;
-        a[i] = (uint32_t)cur;
+    uint64_t borrow = 0;
+    for (int i = 0; i < count; i++) {
+        uint64_t product = digit * divisor[i] + borrow;
+        borrow = product / CSAY_DEC_BASE;
+        uint32_t low = (uint32_t)(product - borrow * CSAY_DEC_BASE);
+        if (dividend[i] < low) {
+            dividend[i] += CSAY_DEC_BASE;
+            borrow++;
+        }
+        dividend[i] -= low;
     }
+    if (dividend[count] < borrow) {
+        digit--;
+        uint32_t carry = 0;
+        for (int i = 0; i < count; i++) {
+            uint32_t sum = dividend[i] + divisor[i] + carry;
+            carry = sum >= CSAY_DEC_BASE;
+            dividend[i] = carry ? sum - CSAY_DEC_BASE : sum;
+        }
+    }
+    /* 当前窗口的最高位已被消费，下一轮只读取它下面的余数。 */
+    return (uint32_t)digit;
 }
 
 static CsayDec csay_dec_div(CsayDec a, CsayDec b) {
     CsayDec r = csay_dec_zero();
-    uint32_t n[6], d[5], rem[6], q[6], p[6];
-    int i, j;
-    if (b.neg == 0) return r;
-    if (a.neg == 0) return r;
-    n[0] = 0;
-    for (i = 0; i < 5; i++) { n[i + 1] = a.v[i]; d[i] = b.v[i]; }
-    for (i = 0; i < 6; i++) { rem[i] = 0; q[i] = 0; }
-    for (i = 5; i >= 0; i--) {
-        for (j = 5; j > 0; j--) rem[j] = rem[j - 1];
-        rem[0] = n[i];
-        {
-            uint32_t lo = 0, hi = CSAY_DEC_BASE - 1, best = 0;
-            while (lo <= hi) {
-                uint32_t mid = lo + (hi - lo) / 2u;
-                csay_dec_mul_small(d, mid, p);
-                if (csay_dec_cmp6(p, rem) <= 0) {
-                    best = mid;
-                    if (mid == CSAY_DEC_BASE - 1) break;
-                    lo = mid + 1;
-                } else {
-                    if (mid == 0) break;
-                    hi = mid - 1;
-                }
-            }
-            csay_dec_mul_small(d, best, p);
-            csay_dec_sub6(rem, p);
-            q[i] = best;
+    if (a.neg == 0 || b.neg == 0) return r;
+    uint32_t numerator[] = { 0, a.v[0], a.v[1], a.v[2], a.v[3], a.v[4] };
+    int n = 6;
+    while (numerator[n - 1] == 0) n--;
+    int d = 5;
+    while (b.v[d - 1] == 0) d--;
+    if (n < d) return r;
+
+    /* 丢掉双方较低的零位权，不改变整数商；小整数除数也能走单位长除法。 */
+    int low = 0;
+    while (b.v[low] == 0) low++;
+    const uint32_t* num = numerator + low;
+    const uint32_t* den = b.v + low;
+    n -= low;
+    d -= low;
+    if (d == 1) {
+        uint64_t remainder = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            uint64_t partial = remainder * CSAY_DEC_BASE + num[i];
+            uint32_t digit = (uint32_t)(partial / den[0]);
+            remainder = partial - (uint64_t)digit * den[0];
+            if (i < 5) r.v[i] = digit;
+        }
+    } else {
+        uint32_t dividend[7], divisor[5];
+        uint32_t scale = CSAY_DEC_BASE / (den[d - 1] + 1u);
+        csay_dec_scale_digits(den, divisor, d, scale);
+        dividend[n] = csay_dec_scale_digits(num, dividend, n, scale);
+        for (int i = n - d; i >= 0; i--) {
+            r.v[i] = csay_dec_div_digit(dividend + i, divisor, d);
         }
     }
-    for (i = 0; i < 5; i++) r.v[i] = q[i];
-    r.neg = (a.neg * b.neg) < 0 ? -1 : 1;
+    r.neg = a.neg == b.neg ? 1 : -1;
     csay_dec_norm(&r);
     return r;
 }

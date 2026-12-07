@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/codemirror/show-hint.css">
 <link rel="stylesheet" href="/editor/editor.css">
 </head>
-<body data-tab-overflow="wrap">
+<body class="rainbow-brackets rainbow-quotes" data-tab-overflow="wrap">
 <header>
   <span class="logo">Csay</span>
   <span id="folderTitle"></span>
@@ -82,7 +82,15 @@
       <div id="problems" class="tool-content show">
         <div id="problemRows"></div>
       </div>
-      <div id="output" class="tool-content"></div>
+      <div id="output" class="tool-content">
+        <div id="runOutput"></div>
+        <form id="runInputForm" class="debug-input" hidden>
+          <input id="runInput" type="text" aria-label="程序输入" placeholder="程序输入" autocomplete="off">
+          <button type="submit">发送</button>
+          <button type="button" id="endRunInput">结束输入</button>
+          <button type="button" id="stopRun">停止</button>
+        </form>
+      </div>
       <div id="refs" class="tool-content"></div>
       <div id="debugger" class="tool-content">
         <div class="debug-actions">
@@ -137,6 +145,7 @@
   <span id="pos">行 1，列 1</span>
   <span id="status" role="status">就绪</span>
   <button type="button" id="resumeEditorUpdate" hidden>继续更新</button>
+  <button type="button" id="editorReleaseNotice" hidden></button>
   <span id="hint">Ctrl+S 保存 · Ctrl+Enter 运行 · F12 定义 · Shift+F12 引用 · Ctrl+N 新建</span>
 </footer>
 
@@ -212,6 +221,7 @@
     <div id="projError" class="proj-error"></div>
     </div>
     <div class="modal-actions">
+      <button id="projUnityAliases" type="button" hidden>编辑中文别名</button>
       <button id="projCancel">取消</button>
       <button id="projSave" class="ok">保存项目</button>
     </div>
@@ -221,22 +231,41 @@
 
 <div id="settingsModal" class="hidden">
   <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
-    <aside class="settings-nav">
+    <nav class="settings-nav" aria-label="设置分类">
       <div id="settingsTitle" class="settings-nav-title">设置</div>
-      <button type="button" class="settings-nav-item active" data-settings-page="general">常规</button>
+      <button type="button" class="settings-nav-item" data-settings-page="general" aria-current="page">常规</button>
       <button type="button" class="settings-nav-item" data-settings-page="editing">编辑</button>
-      <button type="button" class="settings-nav-item settings-nav-sub" data-settings-page="completion">自动补全</button>
+      <button type="button" class="settings-nav-item" data-settings-page="formatting">排版</button>
       <button type="button" class="settings-nav-item" data-settings-page="appearance">外观</button>
-    </aside>
+      <button type="button" class="settings-nav-item" data-settings-page="external">外部编辑器</button>
+    </nav>
     <section class="settings-main">
       <div class="settings-head">
-        <nav id="settingsBreadcrumb" class="settings-breadcrumb" aria-label="设置路径"></nav>
+        <h3 id="settingsPageTitle">常规</h3>
         <button type="button" id="settingsX" class="settings-x" aria-label="关闭设置">×</button>
       </div>
       <div class="settings-body">
-        <section class="settings-page active" data-settings-panel="general">
-          <h3>常规</h3>
-          <p class="settings-intro">控制启动、保存和删除时的行为。</p>
+        <section class="settings-page" data-settings-panel="general">
+          <h4 class="settings-group-title">启动与更新</h4>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <span class="settings-label" id="editorReleaseVersion">Csay 版本</span>
+              <p id="editorReleaseStatus" role="status"></p>
+              <a id="editorReleaseNotes" target="_blank" rel="noopener" hidden>查看更新内容</a>
+            </div>
+            <div class="editor-release-actions" id="editorReleaseActions" hidden>
+              <button type="button" id="checkEditorRelease">检查更新</button>
+              <button type="button" id="installEditorRelease" hidden>下载并安装</button>
+              <label id="editorReleaseBackupOption" hidden><input type="checkbox" id="editorReleaseBackup" checked>保留当前版本备份</label>
+            </div>
+          </div>
+          <div class="settings-row" id="editorReleaseCheckOption" hidden>
+            <div class="settings-copy">
+              <label class="settings-label" for="setCheckUpdates">启动时检查更新</label>
+              <p id="checkUpdatesHelp">每天检查一次。有新版时提示，可稍后再安装。</p>
+            </div>
+            <label class="settings-switch"><input id="setCheckUpdates" type="checkbox" aria-describedby="checkUpdatesHelp"><span class="settings-slider"></span></label>
+          </div>
           <div class="settings-row">
             <div class="settings-copy">
               <label class="settings-label" for="setRestoreTabs">启动时恢复上次会话</label>
@@ -244,13 +273,7 @@
             </div>
             <label class="settings-switch"><input id="setRestoreTabs" type="checkbox" aria-describedby="restoreTabsHelp"><span class="settings-slider"></span></label>
           </div>
-          <div class="settings-row">
-            <div class="settings-copy">
-              <label class="settings-label" for="setAutoFormat">保存时自动排版</label>
-              <p>保存 .csay 文件前按标准格式重新打印；语法有错时保留原文并提示。</p>
-            </div>
-            <label class="settings-switch" aria-label="保存时自动排版"><input id="setAutoFormat" type="checkbox"><span class="settings-slider"></span></label>
-          </div>
+          <h4 class="settings-group-title">文件与历史</h4>
           <div class="settings-row">
             <div class="settings-copy">
               <label class="settings-label" for="setPermanentDelete">默认勾选彻底删除</label>
@@ -266,19 +289,37 @@
             <input id="setTimelineLimit" type="number" min="1" step="1" aria-describedby="timelineLimitHelp" disabled>
           </div>
         </section>
-        <section class="settings-page" data-settings-panel="editing">
-          <h3>编辑</h3>
-          <p class="settings-intro">控制输入辅助和代码提示。</p>
-          <div class="settings-row settings-link-row" data-settings-goto="completion" tabindex="0" role="button">
+        <section class="settings-page" data-settings-panel="editing" hidden>
+          <h4 class="settings-group-title">输入与缩进</h4>
+          <div class="settings-row">
             <div class="settings-copy">
-              <span class="settings-label">自动补全与代码悬浮</span>
-              <p>候选列表、符号配对和鼠标悬停时的签名说明。</p>
+              <label class="settings-label" for="setExpandBracesOnEnter">花括号中回车自动缩进</label>
+              <p id="setExpandBracesOnEnterHelp">在空的一对花括号内按回车，展开代码块，光标停在缩进后的空行。</p>
             </div>
-            <span class="settings-chevron" aria-hidden="true">›</span>
+            <label class="settings-switch"><input id="setExpandBracesOnEnter" type="checkbox" aria-describedby="setExpandBracesOnEnterHelp"><span class="settings-slider"></span></label>
           </div>
-        </section>
-        <section class="settings-page" data-settings-panel="completion">
-          <h3>自动补全</h3>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setConvertCornerBraces">输入时将「」转换为 {}</label>
+              <p id="setConvertCornerBracesHelp">仅转换代码区新输入的「」；文本、注释及粘贴内容保留原样。</p>
+            </div>
+            <label class="settings-switch"><input id="setConvertCornerBraces" type="checkbox" aria-describedby="setConvertCornerBracesHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setAutoClose">自动补全括号、引号和注释</label>
+              <p>补上对应的右括号或右引号。输入 /// 或 ／／／ 可展开文档注释。</p>
+            </div>
+            <label class="settings-switch"><input id="setAutoClose" type="checkbox"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setTabSize">缩进空格</label>
+              <p>按 Tab 或自动缩进时使用的空格数。</p>
+            </div>
+            <select id="setTabSize"><option value="2">2</option><option value="4">4</option></select>
+          </div>
+          <h4 class="settings-group-title">补全与提示</h4>
           <div class="settings-row">
             <div class="settings-copy">
               <label class="settings-label" for="setAutoSuggest">输入时弹出补全候选</label>
@@ -295,22 +336,86 @@
           </div>
           <div class="settings-row">
             <div class="settings-copy">
-              <label class="settings-label" for="setAutoClose">自动补全括号、引号和注释</label>
-              <p>按输入的半角或全角样式配对括号和引号，输入 /// 可展开文档注释模板。</p>
-            </div>
-            <label class="settings-switch" aria-label="自动补全括号、引号和注释"><input id="setAutoClose" type="checkbox"><span class="settings-slider"></span></label>
-          </div>
-          <div class="settings-row">
-            <div class="settings-copy">
               <label class="settings-label" for="setHover">代码悬浮提示</label>
               <p>鼠标停在变量、函数、类型或成员上时显示签名和说明。</p>
             </div>
-            <label class="settings-switch" aria-label="代码悬浮提示"><input id="setHover" type="checkbox"><span class="settings-slider"></span></label>
+            <label class="settings-switch"><input id="setHover" type="checkbox"><span class="settings-slider"></span></label>
           </div>
         </section>
-        <section class="settings-page" data-settings-panel="appearance">
-          <h3>外观</h3>
-          <p class="settings-intro">调整界面布局、编辑区显示和代码排版样式。</p>
+        <section class="settings-page" data-settings-panel="formatting" hidden>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setAutoFormat">保存时自动排版</label>
+              <p>保存 .csay 文件时应用下方的排版设置。遇到语法错误时保留原文。</p>
+            </div>
+            <label class="settings-switch"><input id="setAutoFormat" type="checkbox"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setFormatPreservePunctuation">排版时保留原标点</label>
+              <p id="formatPreserveHelp">调整空白和缩进，保留源码里的全角、半角符号与文本。</p>
+            </div>
+            <label class="settings-switch"><input id="setFormatPreservePunctuation" type="checkbox" aria-describedby="formatPreserveHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setFormatBrace">格式化花括号</label>
+              <p>格式化时左花括号跟在同一行，还是另起一行。</p>
+            </div>
+            <select id="setFormatBrace"><option value="same">同一行</option><option value="next">下一行</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setFormatBlankLines">排版时添加空行</label>
+              <p>用空行分隔导入区、类型、函数和类的成员声明。</p>
+            </div>
+            <label class="settings-switch"><input id="setFormatBlankLines" type="checkbox"><span class="settings-slider"></span></label>
+          </div>
+        </section>
+        <section class="settings-page" data-settings-panel="appearance" hidden>
+          <h4 class="settings-group-title">代码显示</h4>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setFontSize">字号</label>
+              <p>编辑区文字大小。</p>
+            </div>
+            <select id="setFontSize"><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setLineNumbers">显示行号</label>
+            </div>
+            <label class="settings-switch"><input id="setLineNumbers" type="checkbox"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setLineWrapping">长行自动换行</label>
+              <p id="lineWrappingHelp">长行在编辑区内折行显示，源码行数保持原样。</p>
+            </div>
+            <label class="settings-switch"><input id="setLineWrapping" type="checkbox" aria-describedby="lineWrappingHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setRainbowBrackets">炫彩括号</label>
+              <p id="rainbowBracketsHelp">圆括号、方括号和花括号按嵌套层级着色。</p>
+            </div>
+            <label class="settings-switch"><input id="setRainbowBrackets" type="checkbox" aria-describedby="rainbowBracketsHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setRainbowQuotes">炫彩引号</label>
+              <p id="setRainbowQuotesHelp">按引号类型和嵌套层级为成对的引号着色。</p>
+            </div>
+            <label class="settings-switch"><input id="setRainbowQuotes" type="checkbox" aria-describedby="setRainbowQuotesHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setBraceGuides">花括号引导线</label>
+              <p id="setBraceGuidesHelp">用浅虚线标示多行代码块的起止范围。</p>
+            </div>
+            <label class="settings-switch"><input id="setBraceGuides" type="checkbox" aria-describedby="setBraceGuidesHelp"><span class="settings-slider"></span></label>
+          </div>
+          <h4 class="settings-group-title">工作区布局</h4>
           <div class="settings-row">
             <div class="settings-copy">
               <label class="settings-label" for="setSidebarPosition">文件树位置</label>
@@ -330,46 +435,64 @@
             </div>
             <select id="setTabOverflow"><option value="wrap">多行滚动</option><option value="scroll">横向滚动条</option></select>
           </div>
+        </section>
+        <section class="settings-page" data-settings-panel="external" hidden>
+          <div class="settings-row external-editor-detect">
+            <div class="settings-copy">
+              <h4 class="settings-group-title">本机编辑器</h4>
+              <p id="externalEditorDetectStatus" role="status"></p>
+            </div>
+            <button type="button" id="externalEditorDetect">重新检测</button>
+          </div>
+          <div id="externalEditorDetected"></div>
+          <h4 class="settings-group-title">语言服务</h4>
           <div class="settings-row">
             <div class="settings-copy">
-              <label class="settings-label" for="setLineNumbers">显示行号</label>
+              <span class="settings-label">供外部编辑器使用的 Csay</span>
+              <p id="externalEditorInstallation" role="status">正在读取设置…</p>
             </div>
-            <label class="settings-switch"><input id="setLineNumbers" type="checkbox"><span class="settings-slider"></span></label>
+            <button type="button" id="externalEditorUseCurrent" disabled>使用当前安装</button>
+          </div>
+          <div class="settings-row">
+            <label class="settings-label" for="externalEditorCompletion">代码补全</label>
+            <label class="settings-switch"><input id="externalEditorCompletion" type="checkbox" disabled><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <label class="settings-label" for="externalEditorDiagnostics">错误和警告</label>
+            <label class="settings-switch"><input id="externalEditorDiagnostics" type="checkbox" disabled><span class="settings-slider"></span></label>
+          </div>
+          <h4 class="settings-group-title">手动安装与接入</h4>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <span class="settings-label">VS Code、Cursor、TRAE、Windsurf</span>
+              <p>在扩展面板中从 VSIX 安装。</p>
+            </div>
+            <a id="externalEditorVscode" class="settings-download" download hidden>下载扩展</a>
           </div>
           <div class="settings-row">
             <div class="settings-copy">
-              <label class="settings-label" for="setLineWrapping">长行自动换行</label>
-              <p id="lineWrappingHelp">长行在编辑区内折行显示，源码行数保持原样。</p>
+              <span class="settings-label">Visual Studio 2022 / 2026</span>
+              <p>2022 需 17.14 或更新版本。支持 x64 和 ARM64。</p>
             </div>
-            <label class="settings-switch"><input id="setLineWrapping" type="checkbox" aria-describedby="lineWrappingHelp"><span class="settings-slider"></span></label>
+            <a id="externalEditorVisualStudio" class="settings-download" download hidden>下载扩展</a>
           </div>
           <div class="settings-row">
             <div class="settings-copy">
-              <label class="settings-label" for="setFontSize">字号</label>
-              <p>编辑区文字大小。</p>
+              <span class="settings-label">Visual Studio 2017 / 2019</span>
+              <p>2017 需 15.8 或更新版本。</p>
             </div>
-            <select id="setFontSize"><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option></select>
+            <a id="externalEditorVisualStudioLegacy" class="settings-download" download hidden>下载扩展</a>
           </div>
           <div class="settings-row">
             <div class="settings-copy">
-              <label class="settings-label" for="setTabSize">缩进空格</label>
-              <p>按 Tab 或自动缩进时使用的空格数。</p>
+              <span class="settings-label">Codex 桌面版</span>
+              <p id="externalEditorCodexStatus" role="status">将 Csay 加入「打开方式」。</p>
             </div>
-            <select id="setTabSize"><option value="2">2</option><option value="4">4</option></select>
+            <button type="button" id="externalEditorCopyCodex" disabled>复制本机配置</button>
           </div>
           <div class="settings-row">
-            <div class="settings-copy">
-              <label class="settings-label" for="setFormatBrace">格式化花括号</label>
-              <p>格式化时左花括号跟在同一行，还是另起一行。</p>
-            </div>
-            <select id="setFormatBrace"><option value="same">同一行</option><option value="next">下一行</option></select>
-          </div>
-          <div class="settings-row">
-            <div class="settings-copy">
-              <label class="settings-label" for="setFormatBlankLines">排版时添加空行</label>
-              <p>用空行分隔导入区、类型、函数和类的成员声明。</p>
-            </div>
-            <label class="settings-switch" aria-label="排版时添加空行"><input id="setFormatBlankLines" type="checkbox"><span class="settings-slider"></span></label>
+            <span class="settings-label">用 AI 接入 Csay</span>
+            <a class="settings-download" href="/docs/编辑器#交给-ai-接入-csay" target="_blank" rel="noopener">查看接入提示词</a>
           </div>
         </section>
       </div>
@@ -385,13 +508,14 @@
 <script src="/codemirror/codemirror.js"></script>
 <script src="/codemirror/show-hint.js"></script>
 <script src="/codemirror/comment.js"></script>
+<script src="/editor/lexical-rules.cjs"></script>
+<script src="/editor/csay-highlight.cjs"></script>
 <script src="/editor/core.js"></script>
 <script src="/editor/layout.js"></script>
 <script src="/editor/settings.js"></script>
 <script src="/editor/hints-data.js"></script>
-<script src="/editor/unity-hints.js"></script>
 <script src="/editor/syntax.js"></script>
-<script src="/editor/hints.js"></script>
+<script src="/editor/hints.js" data-name-match="/editor/name-match.js" data-unity-hints="/editor/unity-hints.js"></script>
 <script src="/editor/hover.js"></script>
 <script src="/editor/editing.js"></script>
 <script src="/editor/markdown.js"></script>
@@ -405,6 +529,7 @@
 <script src="/editor/menus.js"></script>
 <script src="/editor/symbols.js"></script>
 <script src="/editor/debug.js"></script>
+<script src="/editor/timeline-edits.cjs"></script>
 <script src="/editor/timeline-diff.js"></script>
 <script src="/editor/drafts.js"></script>
 <script src="/editor/timeline.js"></script>
@@ -412,5 +537,6 @@
 <script src="/editor/unity-feedback.js"></script>
 <script src="/editor/disk-changes.js"></script>
 <script src="/editor/app.js"></script>
+<script src="/editor/update.js"></script>
 </body>
 </html>

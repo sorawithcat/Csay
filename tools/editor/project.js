@@ -87,6 +87,7 @@ function editProject() {
   var close = document.getElementById('projCancel');
   document.getElementById('projTitle').textContent = unity ? 'Unity 项目 · ' + unity.name : '项目设置';
   document.getElementById('projUnity').hidden = !unity;
+  document.getElementById('projUnityAliases').hidden = !unity;
   document.getElementById('projStandalone').hidden = !!unity;
   document.getElementById('projSave').hidden = !!unity;
   close.textContent = unity ? '关闭' : '取消';
@@ -116,6 +117,32 @@ function editProject() {
 function closeProjectDialog() {
   projectModal.classList.add('hidden');
   cm.focus();
+}
+async function openUnityAliases() {
+  var project = currentUnityProject();
+  if (!project) return;
+  try {
+    var response = await fetch('/api/unity-aliases', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: project.root })
+    });
+    var data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    closeProjectDialog();
+    if (data.created) await loadTree(TREE_ROOT);
+    await openPath(data.file);
+  } catch (error) {
+    closeProjectDialog();
+    setStatus('无法打开 Unity 中文别名：' + error.message, 'err');
+  }
+}
+
+function refreshUnityAliasTabs(path) {
+  if (baseName(path).toLowerCase() !== 'csay中文别名.json') return;
+  TABS.forEach(function (tab) {
+    if (!tab.unityProject || tab.preview || editorPathKey(parentPath(path)) !== editorPathKey(tab.unityProject.assets)) return;
+    refreshWorkspaceSources(tab);
+    scheduleCheck(tab);
+  });
 }
 function saveProjectForm() {
   if (currentUnityProject()) return;

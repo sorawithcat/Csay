@@ -1,71 +1,82 @@
 // Csay 编辑器：tree.js
 function parentPath(p) { return String(p || "").replace(/[\\/][^\\/]*$/, ""); }
+var indexedTree = null;
+var treeNodes = new Map();
+var treeRows = new Map();
+var treeMatches = null;
+var duplicateTreeProjects = false;
+var selectedTreeRow = null;
+
+function indexTree(nodes) {
+  var projects = 0;
+  for (var node of nodes) {
+    treeNodes.set(node.path, node);
+    if (node.name === '项目.csayproj') projects++;
+    if (node.dir) projects += indexTree(node.children);
+  }
+  return projects;
+}
+
+function filterTree(nodes, query, matches) {
+  var found = false;
+  for (var node of nodes) {
+    var childMatches = node.dir && filterTree(node.children, query, matches);
+    if (childMatches || node.name.toLowerCase().includes(query)) {
+      matches.add(node);
+      found = true;
+    }
+  }
+  return found;
+}
+
+function populateTreeDirectory(row, node, depth) {
+  if (row.childElementCount > 1) return;
+  var children = document.createElement('div');
+  for (var child of node.children) appendTreeNode(child, children, depth + 1);
+  row.appendChild(children);
+}
+
+function appendTreeNode(node, box, depth) {
+  if (treeMatches && !treeMatches.has(node)) return;
+  var row = document.createElement(node.dir ? 'details' : 'div');
+  row.dataset.path = node.path;
+  treeRows.set(node.path, row);
+  if (node.dir) {
+    row.className = 'tree-dir';
+    var summary = document.createElement('summary');
+    summary.textContent = node.name;
+    row.appendChild(summary);
+    row.open = depth < 2 || !!treeMatches;
+    if (row.open) populateTreeDirectory(row, node, depth);
+    else row.addEventListener('toggle', function () {
+      if (row.open && row.isConnected) populateTreeDirectory(row, node, depth);
+    });
+  } else {
+    var canOpen = node.name.endsWith('.csay') || /\.csayproj$/i.test(node.name);
+    row.className = 'tree-file' + (canOpen ? '' : ' other-file');
+    row.textContent = node.name === '项目.csayproj' && duplicateTreeProjects
+      ? node.name + '  ·  ' + (relPath(parentPath(node.path)) || '根目录')
+      : node.name;
+    row.title = relPath(node.path);
+  }
+  box.appendChild(row);
+}
+
 function renderTree() {
-  treeEl.innerHTML = '';
+  treeEl.textContent = '';
+  treeRows.clear();
+  selectedTreeRow = null;
+  if (indexedTree !== TREE) {
+    indexedTree = TREE;
+    treeNodes.clear();
+    duplicateTreeProjects = !!TREE && indexTree(TREE.entries) > 1;
+  }
   if (!TREE) return;
-  function visible(node) {
-    if (!FILTER) return true;
-    var q = FILTER.toLowerCase();
-    if (node.name.toLowerCase().indexOf(q) >= 0) return true;
-    if (node.dir && node.children) {
-      for (var i = 0; i < node.children.length; i++) if (visible(node.children[i])) return true;
-    }
-    return false;
-  }
-  function add(node, box, depth) {
-    if (!visible(node)) return;
-    if (node.dir) {
-      var details = document.createElement('details');
-      details.className = 'tree-dir';
-      details.open = depth < 2 || FILTER !== '';
-      details.dataset.path = node.path;
-      var summary = document.createElement('summary');
-      summary.textContent = node.name;
-      summary.addEventListener('click', function () { selectNode({ path: node.path, dir: true, name: node.name }); });
-      details.addEventListener('contextmenu', function (ev) {
-        ev.preventDefault(); ev.stopPropagation();
-        var info = { path: node.path, dir: true, name: node.name };
-        selectNode(info);
-        showMenu(ev.clientX, ev.clientY, nodeMenu(info));
-      });
-      details.appendChild(summary);
-      var kids = document.createElement('div');
-      for (var i = 0; i < node.children.length; i++) add(node.children[i], kids, depth + 1);
-      details.appendChild(kids);
-      box.appendChild(details);
-    } else {
-      var row = document.createElement('div');
-      var canOpen = node.name.endsWith('.csay') || /\.csayproj$/i.test(node.name);
-      row.className = 'tree-file' + (canOpen ? '' : ' other-file');
-      row.dataset.path = node.path;
-      row.textContent = node.name === '项目.csayproj' && duplicateProjects
-        ? node.name + '  ·  ' + (relPath(parentPath(node.path)) || '根目录')
-        : node.name;
-      row.title = relPath(node.path);
-      row.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-        var info = { path: node.path, dir: false, name: node.name };
-        selectNode(info);
-        openPath(node.path);
-      });
-      row.addEventListener('contextmenu', function (ev) {
-        ev.preventDefault(); ev.stopPropagation();
-        var info = { path: node.path, dir: false, name: node.name };
-        selectNode(info);
-        showMenu(ev.clientX, ev.clientY, nodeMenu(info));
-      });
-      box.appendChild(row);
-    }
-  }
-  var projectFiles = [];
-  (function collect(nodes) {
-    for (var pi = 0; pi < nodes.length; pi++) {
-      if (nodes[pi].name === '项目.csayproj') projectFiles.push(nodes[pi].path);
-      if (nodes[pi].dir && nodes[pi].children) collect(nodes[pi].children);
-    }
-  })(TREE.entries);
-  var duplicateProjects = projectFiles.length > 1;
-  for (var i = 0; i < TREE.entries.length; i++) add(TREE.entries[i], treeEl, 0);
+  treeMatches = FILTER ? new Set() : null;
+  if (treeMatches) filterTree(TREE.entries, FILTER.toLowerCase(), treeMatches);
+  var fragment = document.createDocumentFragment();
+  for (var node of TREE.entries) appendTreeNode(node, fragment, 0);
+  treeEl.appendChild(fragment);
   if (!treeEl.children.length) {
     var empty = document.createElement('div');
     empty.className = 'tree-empty';
@@ -76,18 +87,62 @@ function renderTree() {
 }
 function selectNode(node) {
   SELECTED = node;
-  var all = treeEl.querySelectorAll('.selected');
-  for (var i = 0; i < all.length; i++) all[i].classList.remove('selected');
-  if (!node) return;
-  var rows = treeEl.querySelectorAll('[data-path]');
-  for (var j = 0; j < rows.length; j++) {
-    if (rows[j].dataset.path === node.path) rows[j].classList.add('selected');
-  }
+  var row = node && treeRows.get(node.path);
+  if (row === selectedTreeRow) return;
+  selectedTreeRow?.classList.remove('selected');
+  selectedTreeRow = row;
+  selectedTreeRow?.classList.add('selected');
 }
+
+function selectTreePath(path) {
+  if (!path) return;
+  var separator = TREE_ROOT.startsWith('/') ? '/' : '\\';
+  var node = treeNodes.get(path) || treeNodes.get(path.replace(/[\\/]/g, separator));
+  if (!node || (treeMatches && !treeMatches.has(node))) return;
+  var parents = [];
+  for (var parent = node.path; parent.includes(separator); ) {
+    parent = parent.slice(0, parent.lastIndexOf(separator));
+    var entry = treeNodes.get(parent);
+    if (!entry) break;
+    parents.push(entry);
+  }
+  parents.reverse().forEach(function (folder, depth) {
+    var row = treeRows.get(folder.path);
+    row.open = true;
+    populateTreeDirectory(row, folder, depth);
+  });
+  selectNode(node);
+  treeRows.get(node.path).scrollIntoView({ block: 'nearest' });
+}
+
+treeEl.addEventListener('click', function (e) {
+  var target = e.target.closest('.tree-file, .tree-dir > summary');
+  if (!target) return;
+  var row = target.dataset.path ? target : target.parentElement;
+  var node = treeNodes.get(row.dataset.path);
+  selectNode(node);
+  if (!node.dir) {
+    e.stopPropagation();
+    openPath(node.path);
+  }
+});
+
+treeEl.addEventListener('contextmenu', function (e) {
+  e.preventDefault();
+  e.stopPropagation();
+  var row = e.target.closest('[data-path]');
+  var node = row ? treeNodes.get(row.dataset.path) : null;
+  selectNode(node);
+  showMenu(e.clientX, e.clientY, node ? nodeMenu(node) : blankMenu());
+});
+
 var treeRequest = 0;
+var treeAbort = null;
 function loadTree(dir, picked) {
   var request = ++treeRequest;
-  return fetch('/api/tree?dir=' + encodeURIComponent(dir) + (picked ? '&picked=1' : ''))
+  treeAbort?.abort();
+  var controller = treeAbort = new AbortController();
+  return fetch('/api/tree?dir=' + encodeURIComponent(dir) + (picked ? '&picked=1' : ''), { signal: controller.signal })
     .then(function (r) { return r.json(); })
     .then(function (d) {
       if (request !== treeRequest) return;
@@ -106,7 +161,8 @@ function loadTree(dir, picked) {
     })
     .catch(function (e) {
       if (request === treeRequest) setStatus('打开文件夹失败：' + e, 'err');
-    });
+    })
+    .finally(function () { if (treeAbort === controller) treeAbort = null; });
 }
 
 function relPath(p) {

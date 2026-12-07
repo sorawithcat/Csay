@@ -4,7 +4,9 @@ var quickInput = document.getElementById('quickOpenInput');
 var quickResults = document.getElementById('quickOpenResults');
 var quickFiles = [];
 var quickChoice = 0;
-var quickRequest = 0;
+var quickRequest = null;
+var quickFileLimit = 80;
+var quickFileOrder = new Intl.Collator('zh');
 var RECENT_FILES_KEY = 'csay.editor.recentFiles';
 var recentFiles = [];
 try {
@@ -20,52 +22,69 @@ function rememberQuickFile(path) {
 
 function closeQuickFiles() {
   quickOpen.hidden = true;
-  quickRequest++;
+  quickRequest?.abort();
+  quickRequest = null;
+  quickFiles = [];
+  quickResults.textContent = '';
   cm.focus();
 }
 
 function renderQuickFiles() {
   var query = quickInput.value.trim().toLowerCase();
-  var words = query.split(/\s+/).filter(Boolean);
+  var words = query.replace(/\\/g, '/').split(/\s+/).filter(Boolean);
   var rank = new Map(recentFiles.map(function (path, index) { return [path, index]; }));
-  var files = quickFiles.filter(function (path) {
-    var label = relPath(path).replace(/\\/g, '/').toLowerCase();
-    return words.every(function (word) { return label.includes(word.replace(/\\/g, '/')); });
-  }).sort(function (a, b) {
-    var aName = !!query && baseName(a).toLowerCase().startsWith(query);
-    var bName = !!query && baseName(b).toLowerCase().startsWith(query);
-    return Number(bName) - Number(aName)
-      || (rank.get(a) ?? 1000) - (rank.get(b) ?? 1000) || relPath(a).localeCompare(relPath(b), 'zh');
-  }).slice(0, 80);
+  var recentPrefix = [];
+  var prefix = [];
+  var recent = [];
+  var other = [];
+  for (var file of quickFiles) {
+    if (!words.every(function (word) { return file.pathKey.includes(word); })) continue;
+    var nameMatches = query && file.nameKey.startsWith(query);
+    var position = rank.get(file.path);
+    if (position !== undefined) {
+      (nameMatches ? recentPrefix : recent)[position] = file;
+    } else {
+      var group = nameMatches ? prefix : other;
+      if (group.length < quickFileLimit) group.push(file);
+    }
+  }
+  var files = recentPrefix.filter(Boolean).concat(prefix, recent.filter(Boolean), other).slice(0, quickFileLimit);
   quickResults.textContent = '';
   quickChoice = 0;
-  files.forEach(function (path, index) {
+  files.forEach(function (file, index) {
     var button = document.createElement('button');
     button.type = 'button';
     if (index === 0) button.className = 'on';
     var name = document.createElement('span');
     var folder = document.createElement('small');
-    name.textContent = baseName(path);
-    folder.textContent = relPath(parentPath(path)) || '项目根目录';
+    name.textContent = file.name;
+    folder.textContent = file.folder;
     button.append(name, folder);
-    button.addEventListener('click', function () { closeQuickFiles(); openPath(path); });
+    button.addEventListener('click', function () { closeQuickFiles(); openPath(file.path); });
     quickResults.appendChild(button);
   });
   if (!files.length) quickResults.textContent = query ? '没有匹配的文件' : '暂无可打开的文件';
 }
 
 async function openQuickFiles() {
-  var request = ++quickRequest;
+  quickRequest?.abort();
+  var request = quickRequest = new AbortController();
+  quickFiles = [];
   quickOpen.hidden = false;
   quickInput.value = '';
   quickResults.textContent = '正在读取文件…';
   quickInput.focus();
   try {
-    var response = await fetch('/api/workspace-files?dir=' + encodeURIComponent(TREE_ROOT || WORKSPACE));
+    var response = await fetch('/api/workspace-files?dir=' + encodeURIComponent(TREE_ROOT || WORKSPACE), { signal: request.signal });
     var data = await response.json();
     if (request !== quickRequest) return;
     if (!response.ok) throw new Error(data.error);
-    quickFiles = Array.from(new Set(data.files.concat(TABS.map(function (t) { return t.path; }))));
+    quickFiles = Array.from(new Set(data.files.concat(TABS.map(function (t) { return t.path; }))), function (path) {
+      var label = relPath(path);
+      var name = baseName(path);
+      return { path: path, label: label, name: name, pathKey: label.toLowerCase(), nameKey: name.toLowerCase(),
+        folder: relPath(parentPath(path)) || '项目根目录' };
+    }).sort(function (a, b) { return quickFileOrder.compare(a.label, b.label); });
     renderQuickFiles();
   } catch (error) {
     if (request === quickRequest) quickResults.textContent = error.message;
@@ -96,6 +115,7 @@ var applyReplace = document.getElementById('applyReplace');
 var searchStatus = document.getElementById('searchStatus');
 var searchResults = document.getElementById('searchResults');
 var searchRequest = 0;
+var searchAbort = null;
 var searchMatches = null;
 var replacementPreview = false;
 var applyingReplacement = false;
@@ -141,21 +161,25 @@ function renderEditorSearch() {
 }
 
 async function runEditorSearch() {
+  searchAbort?.abort();
   var revision = ++searchRequest;
   searchMatches = null;
   replacementPreview = false;
   renderEditorSearch();
   var query = searchText.value;
-  var active = current();
+  var active = searchScope.value === 'file' ? current() : null;
   if (!query) { searchStatus.textContent = '请输入查找文字'; return; }
   if (searchScope.value === 'file' && !active) { searchStatus.textContent = '请先打开文件'; return; }
   searchStatus.textContent = '正在查找…';
   var buffers = Object.create(null);
-  TABS.forEach(function (t) { if (t.dirty) buffers[t.path] = t.doc.getValue(); });
+  (active ? [active] : TABS).forEach(function (t) {
+    if (t.dirty && (active || /\.csay$/i.test(t.path))) buffers[t.path] = t.doc.getValue();
+  });
+  var request = searchAbort = new AbortController();
   try {
     var response = await fetch('/api/search', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        query: query, dir: TREE_ROOT || WORKSPACE, file: searchScope.value === 'file' ? active.path : null,
+      method: 'POST', signal: request.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        query: query, dir: TREE_ROOT || WORKSPACE, file: active?.path ?? null,
         matchCase: searchCase.checked, buffers: buffers
       })
     });
@@ -167,6 +191,8 @@ async function runEditorSearch() {
     renderEditorSearch();
   } catch (error) {
     if (revision === searchRequest) searchStatus.textContent = error.message;
+  } finally {
+    if (searchAbort === request) searchAbort = null;
   }
 }
 
@@ -229,6 +255,7 @@ applyReplace.addEventListener('click', applyEditorReplacements);
 [searchText, searchScope, searchCase].forEach(function (control) {
   control.addEventListener('input', function () {
     searchRequest++;
+    searchAbort?.abort();
     searchMatches = null;
     replacementPreview = false;
     searchStatus.textContent = '';

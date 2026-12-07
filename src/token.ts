@@ -47,12 +47,14 @@ export type TokenKind =
 /** 字符串插值的片段 */
 export type StringSegment =
   | { kind: 'text'; text: string }
-  | { kind: 'expr'; tokens: Token[]; end: { line: number; col: number } }
+  | { kind: 'expr'; tokens: Token[]; end: Pick<Token, 'line' | 'col' | 'range'> }
 
 export interface Token {
   kind: TokenKind
-  /** 原始文本。字符串为去掉引号后的原文，eof 为空串 */
+  /** 规范化后的词法值。eof 为空串。 */
   text: string
+  /** 运算符在源代码里的字形（与 text 不同才记录）。 */
+  written?: string
   /** 1 基行号 */
   line: number
   /** 1 基列号 */
@@ -87,16 +89,6 @@ export interface Diagnostic {
   repairAlternatives?: SourceEdit[]
   repairRequiresCallable?: string
 }
-
-/** 代码区接受的中文标点别名。 */
-export const FULLWIDTH_MAP = new Map<string, string>([
-  ['（', '('], ['）', ')'], ['｛', '{'], ['｝', '}'], ['「', '{'], ['」', '}'],
-  ['【', '['], ['】', ']'], ['［', '['], ['］', ']'],
-  ['，', ','], ['、', ','], ['；', ';'], ['。', ';'], ['：', ':'],
-  ['＝', '='], ['＋', '+'], ['－', '-'], ['＊', '*'], ['／', '/'],
-  ['＜', '<'], ['＞', '>'], ['《', '<'], ['》', '>'], ['！', '!'],
-  ['％', '%'], ['＆', '&'], ['｜', '|'], ['？', '?'], ['．', '.'], ['×', '*'], ['÷', '/'],
-])
 
 /** 多字符运算符，按长度降序匹配 */
 export const OPERATORS_3 = new Set<string>([

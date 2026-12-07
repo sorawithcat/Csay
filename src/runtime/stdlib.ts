@@ -2,31 +2,30 @@ export const RUNTIME_STDLIB_C = String.raw`
 /* ---------------- 文本切分 ---------------- */
 
 static CsayList* csay_split(CsayStr s, CsayStr sep) {
-    CsayList* l = csay_list_new((int64_t)sizeof(CsayStr));
     if (sep.n == 0) {
         /* 空分隔符按 Unicode 码点切成单个字符，自举编译器用它避免 O(n²) 下标 */
+        CsayList* l = csay_list_new_with_capacity(sizeof(CsayStr), csay_utf8_len(s));
         int64_t i = 0;
         while (i < s.n) {
             int len = csay_utf8_seq_len((unsigned char)s.p[i]);
             if (i + len > s.n) len = 1;
             CsayStr part = csay_str(s.p + i, len);
-            csay_list_add(l, &part);
+            if (l->len < l->cap) ((CsayStr*)l->data)[l->len++] = part;
+            else csay_list_add(l, &part);
             i += len;
         }
         return l;
     }
+    CsayList* l = csay_list_new(sizeof(CsayStr));
+    CsayByteSearch search = {sep, NULL};
     int64_t start = 0;
-    int64_t i = 0;
-    while (i + sep.n <= s.n) {
-        if (memcmp(s.p + i, sep.p, (size_t)sep.n) == 0) {
-            CsayStr part = csay_str(s.p + start, i - start);
-            csay_list_add(l, &part);
-            i += sep.n;
-            start = i;
-        } else {
-            i++;
-        }
+    int64_t match;
+    while ((match = csay_search_bytes(s, &search, start)) >= 0) {
+        CsayStr part = csay_str(s.p + start, match - start);
+        csay_list_add(l, &part);
+        start = match + sep.n;
     }
+    if (search.prefix) free(search.prefix);
     CsayStr last = csay_str(s.p + start, s.n - start);
     csay_list_add(l, &last);
     return l;
@@ -146,6 +145,12 @@ static CsayStr csay_read_line(void) {
     fflush(stdout);
     fputs("##CSAYDBG|INPUT\n", stderr);
     fflush(stderr);
+#elif defined(CSAY_EDITOR_RUN)
+    const char* input_marker = getenv("CSAY_EDITOR_INPUT");
+    if (input_marker != NULL) {
+        fputs(input_marker, stdout);
+        fflush(stdout);
+    }
 #endif
 #ifdef _WIN32
     void* h = GetStdHandle((unsigned long)-10);
@@ -219,31 +224,44 @@ static CsayStr csay_str_trim(CsayStr s) {
     return csay_str((char*)s.p + start, end - start);
 }
 
-static CsayStr csay_str_replace(CsayStr s, CsayStr from, CsayStr to) {    if (from.n == 0) return s;
-    CsayStr buf = csay_str((char*)csay_alloc(s.n * 2 + 1), 0);
-    char* out = (char*)buf.p;
-    int64_t outLen = 0;
-    int64_t i = 0;
-    while (i < s.n) {
-        if (i + from.n <= s.n && memcmp(s.p + i, from.p, (size_t)from.n) == 0) {
-            memcpy(out + outLen, to.p, (size_t)to.n);
-            outLen += to.n;
-            i += from.n;
-        } else {
-            out[outLen++] = s.p[i++];
+static CsayStr csay_str_replace(CsayStr s, CsayStr from, CsayStr to) {
+    if (from.n == 0 || csay_str_eq(from, to)) return s;
+    CsayByteSearch search = {from, NULL};
+    int64_t first = csay_search_bytes(s, &search, 0);
+    if (first < 0) {
+        if (search.prefix) free(search.prefix);
+        return s;
+    }
+    int64_t length = s.n;
+    int64_t change = to.n - from.n;
+    if (change != 0) {
+        for (int64_t match = first; match >= 0; match = csay_search_bytes(s, &search, match + from.n)) {
+            if (change > INT64_MAX - 8 - length) {
+                if (search.prefix) free(search.prefix);
+                csay_throw_error(csay_error(csay_lit("替换后的文本过长"), CSAY_ERR_ARG));
+                return csay_lit("");
+            }
+            length += change;
         }
     }
-    out[outLen] = 0;
-    buf.n = outLen;
-    return buf;
+    char* result = (char*)csay_alloc(length + 1);
+    int64_t start = 0, offset = 0;
+    for (int64_t match = first; match >= 0; match = csay_search_bytes(s, &search, start)) {
+        int64_t count = match - start;
+        memcpy(result + offset, s.p + start, (size_t)count);
+        offset += count;
+        if (to.n > 0) memcpy(result + offset, to.p, (size_t)to.n);
+        offset += to.n;
+        start = match + from.n;
+    }
+    if (search.prefix) free(search.prefix);
+    memcpy(result + offset, s.p + start, (size_t)(s.n - start));
+    result[length] = 0;
+    return csay_str(result, length);
 }
 
 static CsayBool csay_str_contains(CsayStr s, CsayStr sub) {
-    if (sub.n == 0) return true;
-    for (int64_t i = 0; i + sub.n <= s.n; i++) {
-        if (memcmp(s.p + i, sub.p, (size_t)sub.n) == 0) return true;
-    }
-    return false;
+    return csay_find_bytes(s, sub, 0) >= 0;
 }
 
 /* TCC 没有 strtoll（且它的 long 是 32 位），手写解析 */

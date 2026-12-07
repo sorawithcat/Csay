@@ -1,18 +1,23 @@
 // Csay 词法分析器。规格见 docs/EBNF与词法-v1.md 第 1 节。
 
+import lexical from './lexical-rules.cjs'
 import {
-  KEYWORDS, FULLWIDTH_MAP, OPERATORS_3, OPERATORS_2, OPERATORS_1,
+  KEYWORDS, OPERATORS_3, OPERATORS_2, OPERATORS_1,
   type Token, type Diagnostic, type StringSegment,
 } from './token.ts'
 
-const HAN = /[\p{Script=Han}]/u
-const LETTER = /[A-Za-z_]/
-const DIGIT = /[0-9]/
+const NAME_START = new RegExp(lexical.nameStart, 'u')
+const IDENTIFIER = new RegExp(lexical.identifier, 'uy')
+const SURROGATE = /[\uD800-\uDBFF]/
+const DIGIT = lexical.digit
+const DIGITS = new RegExp(DIGIT.source + '+', 'y')
+const TWO_CHAR_PREFIXES = new Set([...OPERATORS_2, ...OPERATORS_3].map(op => op[0]))
+const THREE_CHAR_PREFIXES = new Set([...OPERATORS_3].map(op => op.slice(0, 2)))
 const STRING_QUOTES = new Map([['"', '"'], ['“', '”'], ['＂', '＂']])
 const CHAR_QUOTES = new Map([["'", "'"], ['‘', '’'], ['＇', '＇']])
 
 function operatorChar(ch: string): string {
-  return FULLWIDTH_MAP.get(ch) ?? ch
+  return ch < '\x80' ? ch : lexical.codeAliases[ch as keyof typeof lexical.codeAliases] ?? ch
 }
 
 function commentChar(ch: string): string {
@@ -37,30 +42,44 @@ export class Lexer {
     this.col = startCol
   }
 
+  get sourceText(): string { return this.src }
+  get diagnostics(): readonly Diagnostic[] { return this.diags }
+
   tokenize(withRanges = false): { tokens: Token[]; diags: Diagnostic[] } {
     this.withRanges = withRanges
     const tokens: Token[] = []
     for (;;) {
-      if (withRanges) this.skipTrivia()
-      const start = this.pos
-      const tok = this.next()
-      if (withRanges) tok.range = { start, end: this.pos }
+      const tok = this.nextToken()
       tokens.push(tok)
       if (tok.kind === 'eof') break
     }
     return { tokens, diags: this.diags }
   }
 
+  nextToken(withRanges?: boolean): Token {
+    if (withRanges !== undefined) this.withRanges = withRanges
+    this.skipTrivia()
+    const start = this.pos
+    let token = this.readToken()
+    while (!token) {
+      this.skipTrivia()
+      token = this.readToken()
+    }
+    if (this.withRanges) token.range = { start, end: this.pos }
+    return token
+  }
+
   // ---- 字符推进 ----
 
   private peek(offset = 0): string {
-    if (this.pos + offset >= this.src.length) return ''
-    const cp = this.src.codePointAt(this.pos + offset)
-    return cp === undefined ? '' : String.fromCodePoint(cp)
+    const index = this.pos + offset
+    const code = this.src.charCodeAt(index)
+    return code >= 0xd800 && code <= 0xdbff
+      ? String.fromCodePoint(this.src.codePointAt(index)!)
+      : this.src[index] ?? ''
   }
 
-  private advance(): string {
-    const ch = this.peek()
+  private advance(ch = this.peek()): string {
     if (ch === '') return ''
     this.pos += ch.length
     if (ch === '\n') {
@@ -72,18 +91,13 @@ export class Lexer {
     return ch
   }
 
-  private at(a: string, b: string): boolean {
-    return commentChar(this.peek()) === a && commentChar(this.peek(1)) === b
-  }
-
   private error(line: number, col: number, message: string, hint?: string): void {
     this.diags.push({ severity: 'error', line, col, message, hint })
   }
 
   // ---- 主分派 ----
 
-  private next(): Token {
-    this.skipTrivia()
+  private readToken(): Token | undefined {
     const line = this.line
     const col = this.col
 
@@ -106,39 +120,45 @@ export class Lexer {
       if (close) return this.readString(line, col, close)
       this.error(line, col, '$ 只能作为文本插值前缀使用，例如 $"共 {数量} 个"',
         '如果只是想写美元符号，请放进字符串里："$100"')
-      return this.next()
+      return
     }
 
     if (DIGIT.test(ch)) return this.readNumber(line, col)
 
     if (this.isIdentStart(ch)) return this.readIdent(line, col)
 
-    const next = this.peek(1)
     const half = operatorChar(ch)
-    const normalized = half + operatorChar(next)
-    const three = normalized + operatorChar(this.peek(2))
-    if (three.length === 3 && OPERATORS_3.has(three)) {
-      this.advance()
-      this.advance()
-      this.advance()
-      return { kind: 'op', text: three, line, col }
-    }
-    // 保留现有的连续负号含义，例如 －－甲 仍然是两次取负。
-    const two = normalized === '++' || normalized === '--' ? ch + next : normalized
-    if (two.length === 2 && OPERATORS_2.has(two)) {
-      this.advance()
-      this.advance()
-      return { kind: 'op', text: two, line, col }
+    if (TWO_CHAR_PREFIXES.has(half)) {
+      const next = this.peek(1)
+      const normalized = half + operatorChar(next)
+      if (THREE_CHAR_PREFIXES.has(normalized)) {
+        const third = this.peek(2)
+        const three = normalized + operatorChar(third)
+        if (OPERATORS_3.has(three)) {
+          this.advance(ch)
+          this.advance(next)
+          this.advance(third)
+          const written = ch + next + third
+          return { kind: 'op', text: three, line, col, ...(written !== three ? { written } : {}) }
+        }
+      }
+      // 保留现有的连续负号含义，例如 －－甲 仍然是两次取负。
+      const written = ch + next
+      const two = normalized === '++' || normalized === '--' ? written : normalized
+      if (OPERATORS_2.has(two)) {
+        this.advance(ch)
+        this.advance(next)
+        return { kind: 'op', text: two, line, col, ...(written !== two ? { written } : {}) }
+      }
     }
     if (OPERATORS_1.has(half)) {
-      this.advance()
-      return { kind: 'op', text: half, line, col }
+      this.advance(ch)
+      return { kind: 'op', text: half, line, col, ...(ch !== half ? { written: ch } : {}) }
     }
 
-    this.advance()
+    this.advance(ch)
     this.error(line, col, `无法识别的字符「${ch}」`,
       '代码区可用的中文标点见手册「词法」')
-    return this.next()
   }
 
   // ---- 空白与注释 ----
@@ -147,7 +167,7 @@ export class Lexer {
     for (;;) {
       const ch = this.peek()
       if (ch === ' ' || ch === '\t' || ch === '\n') {
-        this.advance()
+        this.advance(ch)
         continue
       }
       // 全角空格：当空白处理，但提醒一次，避免整屏刷同一个错
@@ -164,14 +184,15 @@ export class Lexer {
             } : {}),
           })
         }
-        this.advance()
+        this.advance(ch)
         continue
       }
-      if (this.at('/', '/')) {
+      const next = ch === '/' || ch === '／' ? commentChar(this.peek(1)) : ''
+      if (next === '/') {
         while (this.pos < this.src.length && this.peek() !== '\n') this.advance()
         continue
       }
-      if (this.at('/', '*')) {
+      if (next === '*') {
         const start = this.pos
         const line = this.line
         const col = this.col
@@ -179,13 +200,14 @@ export class Lexer {
         this.advance()
         let closed = false
         while (this.pos < this.src.length) {
-          if (this.at('*', '/')) {
-            this.advance()
+          const current = this.peek()
+          if (commentChar(current) === '*' && commentChar(this.peek(1)) === '/') {
+            this.advance(current)
             this.advance()
             closed = true
             break
           }
-          this.advance()
+          this.advance(current)
         }
         if (!closed) {
           const slash = this.src[start]
@@ -207,44 +229,44 @@ export class Lexer {
   // ---- 标识符与保留字 ----
 
   private isIdentStart(ch: string): boolean {
-    return HAN.test(ch) || LETTER.test(ch)
-  }
-
-  private isIdentPart(ch: string): boolean {
-    return HAN.test(ch) || LETTER.test(ch) || DIGIT.test(ch)
+    return NAME_START.test(ch)
   }
 
   private readIdent(line: number, col: number): Token {
-    let text = ''
-    while (this.pos < this.src.length && this.isIdentPart(this.peek())) {
-      text += this.advance()
-    }
-
+    IDENTIFIER.lastIndex = this.pos
+    const text = IDENTIFIER.exec(this.src)![0]
+    this.pos = IDENTIFIER.lastIndex
+    this.col += SURROGATE.test(text) ? [...text].length : text.length
     const kind = KEYWORDS.has(text) ? 'keyword' : 'ident'
     return { kind, text, line, col }
   }
 
   // ---- 数字 ----
 
+  private readDigits(): string {
+    DIGITS.lastIndex = this.pos
+    const text = DIGITS.exec(this.src)![0]
+    this.pos = DIGITS.lastIndex
+    this.col += text.length
+    return text
+  }
+
   private readNumber(line: number, col: number): Token {
-    let text = ''
-    while (DIGIT.test(this.peek())) text += this.advance()
+    const text = this.readDigits()
 
     if (operatorChar(this.peek()) === '.') {
       if (!DIGIT.test(this.peek(1))) {
-        if (operatorChar(this.peek(1)) === '.') return { kind: 'int', text, line, col }
+        if (operatorChar(this.peek(1)) === '.') return { kind: 'int', text: lexical.halfwidthNumber(text), line, col }
         this.advance()
         this.error(line, col, `数字「${text}」后面的小数点缺少数值`,
           '小数要写成 3.14 这样，小数点两边都要有数字')
-        return { kind: 'int', text, line, col }
+        return { kind: 'int', text: lexical.halfwidthNumber(text), line, col }
       }
       this.advance()
-      text += '.'
-      while (DIGIT.test(this.peek())) text += this.advance()
-      return { kind: 'float', text, line, col }
+      return { kind: 'float', text: lexical.halfwidthNumber(text + '.' + this.readDigits()), line, col }
     }
 
-    return { kind: 'int', text, line, col }
+    return { kind: 'int', text: lexical.halfwidthNumber(text), line, col }
   }
 
   // ---- 字符 ----
@@ -427,11 +449,28 @@ export class Lexer {
     }
 
     const sub = this.src.slice(start, this.pos)
-    const end = { line: this.line, col: this.col }
+    const end = { line: this.line, col: this.col, ...(this.withRanges ? { range: { start: this.pos, end: this.pos } } : {}) }
     if (this.peek() === '}') this.advance() // 吃掉 }
 
     const inner = new Lexer(sub, startLine, startCol + 1)
-    const r = inner.tokenize()
+    const r = inner.tokenize(this.withRanges)
+    if (this.withRanges) {
+      function shift(range: { start: number; end: number } | undefined): void {
+        if (range) { range.start += start; range.end += start }
+      }
+      function shiftTokens(tokens: Token[]): void {
+        for (const token of tokens) {
+          shift(token.range)
+          for (const segment of token.segments ?? []) {
+            if (segment.kind !== 'expr') continue
+            shift(segment.end.range)
+            shiftTokens(segment.tokens)
+          }
+        }
+      }
+      shiftTokens(r.tokens)
+      for (const diagnostic of r.diags) { shift(diagnostic.range); shift(diagnostic.quickFix) }
+    }
     this.diags.push(...r.diags)
     return { kind: 'expr', tokens: r.tokens.slice(0, -1), end }
   }

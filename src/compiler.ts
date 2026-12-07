@@ -2,8 +2,8 @@
 // 优先用能开优化的 clang / gcc（-O2），都没有时退回随仓库携带的 TCC。
 // 可用环境变量 CSAY_CC 指定任意 C 编译器。
 
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
+import { delimiter, extname, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -28,18 +28,25 @@ function locate(cmd: string): string | null {
   if (cmd.includes('/') || cmd.includes('\\')) {
     return existsSync(cmd) ? cmd : null
   }
-  const which = process.platform === 'win32' ? 'where' : 'which'
-  try {
-    const out = execFileSync(which, [cmd], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
-    const first = out.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0)[0]
-    return first ?? null
-  } catch {
-    return null
+  const windows = process.platform === 'win32'
+  const directories = (process.env.PATH ?? '').split(delimiter)
+  if (windows) directories.unshift(process.cwd())
+  const names = windows && !extname(cmd)
+    ? (process.env.PATHEXT || '.COM;.EXE').split(';').filter(suffix => /^\.(?:exe|com)$/i.test(suffix)).map(suffix => cmd + suffix)
+    : [cmd]
+  for (const directory of directories) {
+    for (const name of names) {
+      const file = resolve(windows ? directory.replace(/^"|"$/g, '') : directory, name)
+      try {
+        if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue
+        if (!windows) accessSync(file, constants.X_OK)
+        return file
+      } catch {
+        // PATH 中不可访问的目录不应拦住后续候选。
+      }
+    }
   }
+  return null
 }
 
 /** 常见但不在 PATH 里的安装位置 */
@@ -121,7 +128,7 @@ export function findCompiler(preferred?: string, fast = false): CCompiler {
   return { name: 'tcc', path: BUNDLED_TCC, optimized: false, flags: [] }
 }
 
-export function compile(cc: CCompiler, srcPath: string, exePath: string, cwd: string): void {
+export function compile(cc: CCompiler, srcPath: string, exePath: string, cwd: string, env?: NodeJS.ProcessEnv): void {
   const args = [...cc.flags, '-o', exePath, srcPath]
-  execFileSync(cc.path, args, { cwd, stdio: 'pipe', encoding: 'utf8', windowsHide: true })
+  execFileSync(cc.path, args, { cwd, env, stdio: 'pipe', encoding: 'utf8', windowsHide: true })
 }

@@ -1,32 +1,86 @@
 import http from 'node:http'
 import { createConnection } from 'node:net'
 import { spawn } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const defaultPort = 8124
 export const fallbackPorts = Array.from({ length: 8 }, (_, index) => defaultPort + index + 1)
 const registrations = join(tmpdir(), 'Csay-editor-0.4')
 const installation = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const buildDirectories = ['src', 'tools']
+let buildDirectorySnapshots
 
-export function readEditorBuild() {
+function modificationTime(stat) {
+  return Math.max(stat.mtimeMs, stat.ctimeMs)
+}
+
+function buildPartTime(path, stat) {
+  let modified = modificationTime(stat)
+  if (stat.isDirectory()) {
+    for (const entry of readdirSync(path, { recursive: true, withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue
+      modified = Math.max(modified, modificationTime(statSync(join(entry.parentPath, entry.name))))
+    }
+  }
+  return modified
+}
+
+function buildPartKey(name) {
+  return process.platform === 'win32' ? name.toLowerCase() : name
+}
+
+function readBuildDirectory(name, previous, changedParts) {
+  if (previous && !changedParts) return previous
+  const root = join(installation, name)
+  const rootTime = modificationTime(statSync(root))
+  const rescan = !previous || changedParts.has(undefined)
+  const parts = rescan ? new Map() : new Map(previous.parts)
+  if (rescan) {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue
+      const path = join(root, entry.name)
+      parts.set(buildPartKey(entry.name), buildPartTime(path, statSync(path)))
+    }
+  } else {
+    for (const part of changedParts) {
+      const path = join(root, part)
+      const stat = lstatSync(path, { throwIfNoEntry: false })
+      if (!stat || stat.isSymbolicLink()) parts.delete(buildPartKey(part))
+      else parts.set(buildPartKey(part), buildPartTime(path, stat))
+    }
+  }
+  let modified = rootTime
+  for (const time of parts.values()) modified = Math.max(modified, time)
+  return { parts, modified }
+}
+
+export function readEditorBuild(changedFiles) {
   const manifest = join(installation, 'package.json')
   const { version } = JSON.parse(readFileSync(manifest, 'utf8'))
   const manifestStat = statSync(manifest)
-  const timestamps = ['src', 'tools'].map((directory) => {
-    const root = join(installation, directory)
-    const directoryStat = statSync(root)
-    let modified = Math.max(directoryStat.mtimeMs, directoryStat.ctimeMs)
-    for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue
-      const stat = statSync(join(entry.parentPath, entry.name))
-      modified = Math.max(modified, stat.mtimeMs, stat.ctimeMs)
-    }
-    return modified
+  const changedParts = new Map()
+  for (const file of changedFiles ?? []) {
+    const [directory, part] = file.split(sep, 2)
+    if (!buildDirectories.includes(directory)) continue
+    if (!changedParts.has(directory)) changedParts.set(directory, new Set())
+    changedParts.get(directory).add(part)
+  }
+  // 只复查变动所在的直属文件或子树，定期全量检查会重建快照。
+  buildDirectorySnapshots = buildDirectories.map((directory, index) => {
+    const previous = changedFiles === undefined ? undefined : buildDirectorySnapshots?.[index]
+    return readBuildDirectory(directory, previous, changedParts.get(directory))
   })
+  const timestamps = buildDirectorySnapshots.map((snapshot) => snapshot.modified)
   return { installation, version, revision: [manifestStat.mtimeMs, manifestStat.ctimeMs, ...timestamps].join(':') }
+}
+
+export function readEditorStartupBuild() {
+  const inherited = process.connected ? process.env.CSAY_EDITOR_STARTUP_BUILD : undefined
+  delete process.env.CSAY_EDITOR_STARTUP_BUILD
+  return inherited === undefined ? readEditorBuild() : JSON.parse(inherited)
 }
 
 export function sameEditorBuild(left, right) {

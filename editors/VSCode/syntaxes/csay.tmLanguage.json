@@ -1,0 +1,40 @@
+{
+  "name": "Csay",
+  "scopeName": "source.csay",
+  "fileTypes": ["csay"],
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "name": "comment.line.double-slash.csay", "begin": "[/／]{2}", "end": "$" },
+        { "name": "comment.block.csay", "begin": "[/／][*＊]", "end": "[*＊][/／]" },
+        { "name": "string.quoted.triple.csay", "begin": "\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.double.csay", "begin": "[$＄]?\"", "end": "\"|$", "patterns": [{ "include": "#stringBody" }] },
+        { "name": "string.quoted.double.csay", "begin": "[$＄]?“", "end": "”|$", "patterns": [{ "include": "#stringBody" }] },
+        { "name": "string.quoted.double.csay", "begin": "[$＄]?＂", "end": "＂|$", "patterns": [{ "include": "#stringBody" }] },
+        { "name": "string.quoted.single.csay", "begin": "'", "end": "'|$", "patterns": [{ "include": "#escape" }] },
+        { "name": "string.quoted.single.csay", "begin": "‘", "end": "’|$", "patterns": [{ "include": "#escape" }] },
+        { "name": "string.quoted.single.csay", "begin": "＇", "end": "＇|$", "patterns": [{ "include": "#escape" }] },
+        { "name": "storage.type.csay", "match": "(?<![\\w\\p{Han}])(?:无符号长整数|无符号短整数|无符号整数|有符号字节|长整数|短整数|浮点数|长小数|整数|字节|文本|字符|真假|任意|无|列表|表|动作|函数)(?![\\w\\p{Han}])" },
+        { "name": "storage.modifier.csay", "match": "(?<![\\w\\p{Han}])(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|常|密封)(?![\\w\\p{Han}])" },
+        { "name": "keyword.control.csay", "match": "(?<![\\w\\p{Han}])(?:类|结构|接口|枚举|委托|命名空间|引|若|否则若|否则|选择|情况|默认|循环|遍历|只要|做|在|返回|跳出|跳过|区域|使用|试|捕获|最终|抛出|新|取|写)(?![\\w\\p{Han}])" },
+        { "name": "constant.language.csay", "match": "(?<![\\w\\p{Han}])(?:真|假|空|自|基)(?![\\w\\p{Han}])" },
+        { "name": "constant.numeric.csay", "match": "(?<![\\w\\p{Han}])[0-9０-９]+(?:[.．][0-9０-９]+)?" },
+        { "name": "entity.name.function.csay", "match": "[A-Za-z_\\p{Han}][A-Za-z_0-9\\p{Han}]*(?=[ \\t]*[(（])" }
+      ]
+    },
+    "escape": { "name": "constant.character.escape.csay", "match": "\\\\." },
+    "stringBody": {
+      "patterns": [
+        { "include": "#escape" },
+        {
+          "name": "meta.interpolation.csay", "contentName": "source.csay.embedded", "begin": "\\{", "end": "\\}|$",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.csay" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.csay" } },
+          "patterns": [{ "include": "#brace" }, { "include": "#code" }]
+        }
+      ]
+    },
+    "brace": { "begin": "[{｛「]", "end": "[}｝」]|$", "patterns": [{ "include": "#brace" }, { "include": "#code" }] }
+  }
+}

@@ -1,13 +1,14 @@
 // Csay 递归下降解析器。文法见 docs/EBNF与词法-v1.md。
 
-import { tokenize } from './lexer.ts'
+import { Lexer } from './lexer.ts'
+import { voidType } from './callable-types.ts'
 import type { Token, Diagnostic, SourceEdit } from './token.ts'
 import type {
   CompilationUnit, Decl, Member, Stmt, Expr, TypeRef, Param, Modifier,
   Accessor, CaseClause, CatchClause, EnumItem, ImportDirective, StringSeg,
 } from './ast.ts'
 
-const PRIMITIVE_TYPES = new Set([
+export const PRIMITIVE_TYPES = new Set([
   '字节', '有符号字节', '短整数', '无符号短整数',
   '整数', '无符号整数', '长整数', '无符号长整数',
   '浮点数', '长小数', '文本', '字符', '真假', '无', '任意',
@@ -34,23 +35,34 @@ export class Parser {
   private tokens: Token[]
   private source?: string
   private recover: boolean
+  private readToken?: () => Token
   private pos = 0
   private diags: Diagnostic[]
   /** 嵌套深度：在属性 写 { } 里大于 0，此时「值」代表被赋的新值 */
   private valueDepth = 0
 
-  constructor(tokens: Token[], diags: Diagnostic[] = [], source?: string, recover = false) {
+  constructor(tokens: Token[], diags: Diagnostic[] = [], source?: string, recover = false, readToken?: () => Token) {
     this.tokens = tokens
     this.diags = diags
     this.source = source
     this.recover = recover
+    this.readToken = readToken
   }
 
   // ---------- 基础 ----------
 
   private peek(k = 0): Token {
     const i = this.pos + k
-    return i < this.tokens.length ? this.tokens[i] : EOF
+    return i < this.tokens.length ? this.tokens[i] : this.fillLookahead(i)
+  }
+
+  private fillLookahead(i: number): Token {
+    while (this.readToken && i >= this.tokens.length) {
+      const token = this.readToken()
+      this.tokens.push(token)
+      if (token.kind === 'eof') this.readToken = undefined
+    }
+    return this.tokens[i] ?? EOF
   }
 
   private at(text: string): boolean {
@@ -135,34 +147,36 @@ export class Parser {
     if (this.at(';')) this.next()
   }
 
-  private delimiterFix(text: string, token: Token): Diagnostic['quickFix'] {
-    if (!token.range || (!CLOSING_PAIRS.has(text) && text !== ':' && text !== ';')) return undefined
-    const previous = this.tokens[this.pos - 1]
-    const offset = text === '}' ? token.range.start : previous?.range?.end ?? token.range.start
-    const opener = CLOSING_PAIRS.get(text)
-    let symbol = text
-    if (opener && this.source !== undefined) {
-      let depth = 0
-      for (let i = this.pos - 1; i >= 0; i--) {
-        const candidate = this.tokens[i]
-        if (candidate.kind !== 'op') continue
-        if (candidate.text === text) depth++
-        else if (candidate.text === opener) {
-          if (depth > 0) { depth--; continue }
-          if (candidate.range) symbol = WRITTEN_CLOSERS.get(this.source[candidate.range.start]) ?? text
-          break
-        }
+  private delimiterOpener(close: string): Token | undefined {
+    const open = CLOSING_PAIRS.get(close)
+    if (!open) return undefined
+    let depth = 0
+    for (let i = this.pos - 1; i >= 0; i--) {
+      const candidate = this.tokens[i]
+      if (candidate.kind !== 'op') continue
+      if (candidate.text === close) depth++
+      else if (candidate.text === open) {
+        if (depth === 0) return candidate
+        depth--
       }
     }
-    return { kind: 'insert', start: offset, end: offset, text: symbol }
+    return undefined
   }
 
   private expect(text: string, what?: string): Token {
     if (this.at(text)) return this.next()
     const t = this.peek()
-    const found = t.kind === 'eof' ? '文件结尾' : `「${t.text}」`
-    const quickFix = this.delimiterFix(text, t)
-    const error = this.err(`需要「${text}」，实际读到${found}`, what, quickFix)
+    const written = (token: Token) => token.written ?? token.text
+    const found = t.kind === 'eof' ? '文件结尾' : `「${written(t)}」`
+    const opener = this.delimiterOpener(text)
+    const symbol = opener ? WRITTEN_CLOSERS.get(written(opener)) ?? text : text
+    const hint = opener ? `${what ? what + '。' : ''}与第 ${opener.line} 行、第 ${opener.col} 列的「${written(opener)}」配对` : what
+    let quickFix: Diagnostic['quickFix']
+    if (t.range && (CLOSING_PAIRS.has(text) || text === ':' || text === ';')) {
+      const offset = text === '}' ? t.range.start : this.tokens[this.pos - 1]?.range?.end ?? t.range.start
+      quickFix = { kind: 'insert', start: offset, end: offset, text: symbol }
+    }
+    const error = this.err(`需要「${symbol}」，实际读到${found}`, hint, quickFix)
     if (this.recover && t.kind === 'op' && t.range && quickFix?.kind === 'insert' && CLOSING_PAIRS.has(text) && CLOSING_PAIRS.has(t.text)) {
       error.diag.repairAlternatives = [{ kind: 'replace', ...t.range, text: quickFix.text }]
     }
@@ -307,10 +321,11 @@ export class Parser {
       } while (this.eat(','))
     }
     this.expect(')', '委托参数表少了一个右括号')
-    this.expect(':', '委托声明需要返回类型')
-    const ret = this.parseType()
+    const implicitVoid = this.at(';')
+    if (!implicitVoid) this.expect(':', '委托声明需要返回类型')
+    const ret = implicitVoid ? voidType(kw) : this.parseType()
     this.expect(';', '委托声明末尾需要分号')
-    return { kind: 'delegate', modifiers: mods, name, params, ret, line: kw.line, col: kw.col }
+    return { kind: 'delegate', modifiers: mods, name, params, ret, ...(implicitVoid ? { implicitVoid: true } : {}), line: kw.line, col: kw.col }
   }
 
   private parseClassLike(mods: Modifier[]): Decl {
@@ -386,8 +401,10 @@ export class Parser {
     const t = this.peek()
 
     // 名字后面直接是 (：可能是构造器（名字 = 类名），也可能是省略返回类型的方法
-    if (t.kind === 'ident' && this.peek(1).text === '(') {
-      const isCtor = className !== undefined && t.text === className
+    const typeEnd = this.peek(1).text === '<' ? this.scanType() : -1
+    const genericMethod = typeEnd > 0 && this.peek(typeEnd).text === '('
+    if (t.kind === 'ident' && (this.peek(1).text === '(' || genericMethod)) {
+      const isCtor = !genericMethod && className !== undefined && t.text === className
       const name = this.next().text
       const generics = !isCtor && this.at('<') ? this.parseTypeParams() : null
       const params = this.parseParamList()
@@ -422,7 +439,8 @@ export class Parser {
       // 省略返回类型的方法：返回 无
       return {
         kind: 'method', modifiers: mods,
-        ret: { kind: 'named', name: '无', typeArgs: [] },
+        ret: voidType(t),
+        implicitVoid: true,
         name, params, body, exprBody, line: t.line, col: t.col,
         ...(generics ?? {}),
       }
@@ -479,13 +497,14 @@ export class Parser {
 
   private parseInterfaceMember(): Member {
     const t = this.peek()
-    const type = this.parseType()
+    const implicitVoid = t.kind === 'ident' && this.peek(1).text === '('
+    const type = implicitVoid ? voidType(t) : this.parseType()
     const name = this.expectIdent('接口成员名')
 
     if (this.at('(')) {
       const params = this.parseParamList()
       this.endStmt()
-      return { kind: 'ifaceMethod', ret: type, name, params, line: t.line, col: t.col }
+      return { kind: 'ifaceMethod', ret: type, name, params, ...(implicitVoid ? { implicitVoid: true } : {}), line: t.line, col: t.col }
     }
     this.expect('{', '左花括号「{」')
     let hasGet = false
@@ -703,9 +722,11 @@ export class Parser {
       const mark = this.pos
       const mods = this.parseModifiers()
       if (this.looksLikeLocalFunc()) return this.parseLocalFunc(mods, topLevel)
+      if (topLevel && this.looksLikeVoidFunction(true)) return this.parseLocalFunc(mods, topLevel, true)
       this.pos = mark
     }
     if (this.looksLikeLocalFunc()) return this.parseLocalFunc([], topLevel)
+    if (topLevel && this.looksLikeVoidFunction(false)) return this.parseLocalFunc([], topLevel, true)
     if (this.looksLikeVarDecl()) return this.parseVarDeclStmt()
     const expr = this.parseExpr()
     this.endStmt()
@@ -776,9 +797,41 @@ export class Parser {
     }
   }
 
-  private parseLocalFunc(mods: Modifier[], topLevel: boolean): Stmt {
+  private looksLikeVoidFunction(hasModifier: boolean): boolean {
     const t = this.peek()
-    const ret = this.parseType()
+    if (t.kind !== 'ident' || !['(', '<'].includes(this.peek(1).text)) return false
+    const save = this.pos
+    const diagCount = this.diags.length
+    this.next()
+    try {
+      if (this.at('<')) this.parseTypeParams()
+      if (!this.at('(')) return false
+      let depth = 0
+      let end = 0
+      for (;; end++) {
+        const token = this.peek(end)
+        if (token.kind === 'eof') return false
+        if (token.kind === 'op' && token.text === '(') depth++
+        if (token.kind === 'op' && token.text === ')' && --depth === 0) break
+      }
+      const brace = this.peek(end + 1)
+      if (brace.text !== '{') return false
+      // 无参调用另起一行接普通语句块时，仍按两条语句读取。
+      if (!hasModifier && end === 1 && brace.line !== this.peek(end).line) return false
+      this.parseParamList()
+      return this.at('{')
+    } catch (error) {
+      if (!(error instanceof ParseError)) throw error
+      return false
+    } finally {
+      this.pos = save
+      this.diags.length = diagCount
+    }
+  }
+
+  private parseLocalFunc(mods: Modifier[], topLevel: boolean, implicitVoid = false): Stmt {
+    const t = this.peek()
+    const ret = implicitVoid ? voidType(t) : this.parseType()
     const name = this.expectIdent('函数名')
     let generic
     if (this.at('<')) {
@@ -788,7 +841,8 @@ export class Parser {
     }
     const params = this.parseParamList()
     const body = this.parseBlock()
-    return { kind: 'localFunc', modifiers: mods, ret, name, params, body, line: t.line, col: t.col, ...generic }
+    return { kind: 'localFunc', modifiers: mods, ret, name, params, body, line: t.line, col: t.col,
+      ...(implicitVoid ? { implicitVoid: true } : {}), ...generic }
   }
 
   private parseVarDeclCore(): Stmt {
@@ -1359,7 +1413,7 @@ export class Parser {
       if (s.kind === 'text') {
         segs.push({ kind: 'text', text: s.text })
       } else {
-        const sub = new Parser([...s.tokens, { kind: 'eof', text: '', ...s.end }], this.diags)
+        const sub = new Parser([...s.tokens, { kind: 'eof', text: '', ...s.end }], this.diags, this.source, this.recover)
         const expr = sub.parseExpr()
         if (!sub.atEof()) {
           throw sub.err('插值里的表达式后面还有多余内容')
@@ -1372,13 +1426,18 @@ export class Parser {
 }
 
 export function parse(src: string, withRanges = false, recover = false): { unit: CompilationUnit; diags: Diagnostic[] } {
-  const { tokens, diags } = tokenize(src, withRanges)
+  const lexer = new Lexer(src)
+  const { tokens, diags } = lexer.tokenize(withRanges)
+  return parseTokens(tokens, diags, recover, withRanges ? lexer.sourceText : undefined)
+}
+
+export function parseTokens(tokens: Token[], diags: Diagnostic[], recover: boolean, source?: string): { unit: CompilationUnit; diags: Diagnostic[] } {
   // 词法有错误时停止语法分析，避免生成由不完整词法单元引起的后续诊断。
   if (!recover && diags.some((d) => d.severity === 'error')) {
     return { unit: { usings: [], stmts: [], decls: [] }, diags }
   }
   const lexicalErrors = recover ? new Set(diags.filter((d) => d.severity === 'error').map((d) => d.line)) : null
-  const parser = new Parser(tokens, diags, withRanges ? src.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '') : undefined, recover)
+  const parser = new Parser(tokens, diags, source, recover)
   let unit: CompilationUnit = { usings: [], stmts: [], decls: [] }
   try {
     unit = parser.parseUnit()
@@ -1390,9 +1449,9 @@ export function parse(src: string, withRanges = false, recover = false): { unit:
 
 export function parseEditorImports(src: string): ImportDirective[] {
   const imports: ImportDirective[] = []
-  const { tokens } = tokenize(src)
+  const lexer = new Lexer(src)
   try {
-    new Parser(tokens).parseImportPrefix(imports)
+    new Parser([], [], undefined, false, () => lexer.nextToken()).parseImportPrefix(imports)
   } catch (error) {
     if (!(error instanceof ParseError)) throw error
   }

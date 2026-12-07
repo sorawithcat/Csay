@@ -4,7 +4,10 @@ import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from '
 import { arrangeArguments } from './arguments.ts'
 import { BUILTIN_NAMES, LIST_QUERIES, STDLIB, TEXT_QUERIES } from './stdlib.ts'
 import { collectRegionEffects } from './region-effects.ts'
+import { builtinCallable, callableSignatureKey, callableTypeError } from './callable-types.ts'
+import { ScopedBindings } from './scoped-bindings.ts'
 import type { Diagnostic } from './token.ts'
+import type { ProjectUnityAliases, UnityAliasMember } from './unity-aliases.ts'
 
 type Ty = string
 
@@ -19,6 +22,7 @@ interface MemberSig {
   paramNames?: string[]
   defaults?: (Expr | null)[]
   modes?: ('ref' | 'out' | null)[]
+  unityAlias?: UnityAliasMember
 }
 
 interface Shape {
@@ -35,6 +39,7 @@ interface Shape {
   delegateRet?: Ty
   delegateParams?: Ty[]
   delegateParamNames?: string[]
+  delegateLabel?: string
   /** 仅类/结构：构造器参数 */
   ctor?: { params: Ty[]; modes?: ('ref' | 'out' | null)[]; minArgs: number; maxArgs: number; paramNames?: string[]; defaults?: (Expr | null)[] }
   typeParams?: string[]
@@ -53,25 +58,29 @@ interface FnSig {
 }
 
 interface Ctx {
+  annotate: boolean
   diags: Diagnostic[]
   reported: Set<string>
   unity: boolean
   shapes: Map<string, Shape>
   funcs: Map<string, FnSig[]>
+  sharedFuncs?: ReadonlyMap<string, FnSig[]>
   thisType: Ty | null
   retType: Ty | null
   /** 当前控制流中确定为 空 的局部变量。 */
   nullVars: Set<string>
   /** 当前方法内确定为 空 的 自.字段。 */
   nullFields: Set<string>
+  /** 实参推断期间会影响后续推断的控制流或签名变化。 */
+  inferenceRevision: number
   /** 当前文件顶层函数是否可能返回 空。 */
   nullReturns: Map<string, boolean>
   /** 顶层函数被调用时传入 空 的参数下标。 */
-  nullParams: Map<string, Set<number>>
+  nullParams: ReadonlyMap<string, ReadonlySet<number>>
   /** 当前 区域 块内声明的引用变量。 */
   regionDepth: number
   regionVars: Set<string>
-  regionEffects: Map<string, Set<number>>
+  regionEffects: () => Map<string, Set<number>>
   /** 当前 Lambda 块体的返回值类型；为 null 表示不在 Lambda 块体内。 */
   lambdaReturn: { type: Ty | null; bareAt?: { line: number; col: number } } | null
   /** 循环/切换的跳出状态，用于合并循环结束后的空值状态。 */
@@ -209,10 +218,10 @@ function lambdaRegionNames(e: Extract<Expr, { kind: 'lambda' }>): string[] {
   return [...refs]
 }
 
-function checkRegionCall(e: Extract<Expr, { kind: 'call' }>, ctx: Ctx, env: Map<string, Ty>): void {
+function checkRegionCall(e: Extract<Expr, { kind: 'call' }>, ctx: Ctx, env: ScopedBindings<Ty>): void {
   if (ctx.regionDepth === 0) return
-  if (e.callee.kind === 'name' && ctx.funcs.has(e.callee.name) && !BUILTIN_NAMES.has(e.callee.name)) {
-    const effects = ctx.regionEffects.get(e.callee.name)
+  if (e.callee.kind === 'name' && functionSignatures(ctx, e.callee.name) && !BUILTIN_NAMES.has(e.callee.name)) {
+    const effects = ctx.regionEffects().get(e.callee.name)
     for (const [i, arg] of e.args.entries()) {
       const a = unwrapNamed(arg)
       if (effects !== undefined && !effects.has(i)) continue
@@ -247,7 +256,7 @@ function checkRegionCall(e: Extract<Expr, { kind: 'call' }>, ctx: Ctx, env: Map<
     return
   }
   if (isRegionValue(e.callee.target, ctx)) return
-  const effects = ctx.regionEffects.get(method)
+  const effects = ctx.regionEffects().get(method)
   for (const [i, arg] of e.args.entries()) {
     const a = unwrapNamed(arg)
     if (effects !== undefined && !effects.has(i)) continue
@@ -260,7 +269,7 @@ function checkRegionCall(e: Extract<Expr, { kind: 'call' }>, ctx: Ctx, env: Map<
 
 function checkRegionCtor(name: string, args: Expr[], ctx: Ctx): void {
   if (ctx.regionDepth === 0) return
-  const effects = ctx.regionEffects.get(`构造:${name}`)
+  const effects = ctx.regionEffects().get(`构造:${name}`)
   for (const [i, arg] of args.entries()) {
     const a = unwrapNamed(arg)
     if (effects !== undefined && !effects.has(i)) continue
@@ -294,12 +303,12 @@ function mergeNullStates(a: Set<string>, b: Set<string>): Set<string> {
   return new Set([...a].filter((x) => b.has(x)))
 }
 
-function nullReturnValue(e: Expr, known: Map<string, boolean>): boolean {
+function nullReturnDependencies(e: Expr, onCall: (name: string) => void): boolean {
   if (e.kind === 'null') return true
-  if (e.kind === 'paren' || e.kind === 'cast') return nullReturnValue(e.expr, known)
-  if (e.kind === 'cond') return nullReturnValue(e.then, known) || nullReturnValue(e.else, known)
+  if (e.kind === 'paren' || e.kind === 'cast') return nullReturnDependencies(e.expr, onCall)
+  if (e.kind === 'cond') return nullReturnDependencies(e.then, onCall) || nullReturnDependencies(e.else, onCall)
   if (e.kind === 'call' && (e.callee.kind === 'name' || e.callee.kind === 'member')) {
-    return known.get(e.callee.name) === true
+    onCall(e.callee.name)
   }
   return false
 }
@@ -365,20 +374,27 @@ function collectNullReturns(unit: CompilationUnit): Map<string, boolean> {
     ...methods,
   ]
   const known = new Map<string, boolean>(defs.map((f) => [f.name, false]))
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const f of defs) {
-      if (known.get(f.name) === true) continue
-      let found = false
-      visitReturns(f.body, (value) => {
-        if (value === null || nullReturnValue(value, known)) found = true
-      })
-      if (found) {
-        known.set(f.name, true)
-        changed = true
-      }
+  const callers = new Map<string, Set<string>>()
+  const nullable: string[] = []
+  const mark = (name: string): void => {
+    if (known.get(name) === true) return
+    known.set(name, true)
+    nullable.push(name)
+  }
+  for (const f of defs) {
+    if (known.get(f.name) === true) continue
+    const onCall = (callee: string): void => {
+      if (!known.has(callee)) return
+      const names = callers.get(callee)
+      if (names) names.add(f.name)
+      else callers.set(callee, new Set([f.name]))
     }
+    visitReturns(f.body, (value) => {
+      if (!known.get(f.name) && (value === null || nullReturnDependencies(value, onCall))) mark(f.name)
+    })
+  }
+  for (let i = 0; i < nullable.length; i++) {
+    for (const caller of callers.get(nullable[i]) ?? []) mark(caller)
   }
   return known
 }
@@ -531,11 +547,7 @@ export function collectNullArgs(unit: CompilationUnit): Map<string, Set<number>>
   const scan = (root: Stmt, owner: string | null): void => {
     const scanExpr = (e: Expr, st: NState): void => {
       walkExprs(e, (x) => {
-        if (x.kind !== 'call' || (x.callee.kind !== 'name' && x.callee.kind !== 'member')) return
-        const base = x.callee.kind === 'name' ? x.callee.name : `方法:${x.callee.name}`
-        const names = [base]
-        if (x.callee.kind === 'name' && owner !== null) names.push(`方法:${x.callee.name}`)
-        const keys = owner === null ? names : [...names.map((n) => `${n}@${owner}`), ...names]
+        if (x.kind !== 'call' || x.args.length === 0 || (x.callee.kind !== 'name' && x.callee.kind !== 'member')) return
         const nullArg = (a: Expr): boolean => {
           if (a.kind === 'null') return true
           if (a.kind === 'name') return st.vars.has(a.name)
@@ -545,10 +557,19 @@ export function collectNullArgs(unit: CompilationUnit): Map<string, Set<number>>
           }
           return false
         }
+        let indexes: number[] | undefined
+        for (let i = 0; i < x.args.length; i++) {
+          if (nullArg(x.args[i])) (indexes ??= []).push(i)
+        }
+        if (!indexes) return
+        const base = x.callee.kind === 'name' ? x.callee.name : `方法:${x.callee.name}`
+        const names = [base]
+        if (x.callee.kind === 'name' && owner !== null) names.push(`方法:${x.callee.name}`)
+        const keys = owner === null ? names : [...names.map((n) => `${n}@${owner}`), ...names]
         for (const key of keys) {
           const set = out.get(key) ?? new Set<number>()
-          for (const [i, a] of x.args.entries()) if (nullArg(a)) set.add(i)
-          if (set.size > 0) out.set(key, set)
+          for (const i of indexes) set.add(i)
+          out.set(key, set)
         }
       })
     }
@@ -697,9 +718,21 @@ function memberKey(e: Extract<Expr, { kind: 'member' }>): string | null {
   return null
 }
 
+function setInferredNull(ctx: Ctx, tracked: Set<string>, name: string, isNull: boolean): void {
+  if (isNull) {
+    if (tracked.has(name)) return
+    tracked.add(name)
+  } else if (!tracked.delete(name)) {
+    return
+  }
+  ctx.inferenceRevision++
+}
+
 function forgetFields(ctx: Ctx, name: string): void {
-  for (const key of [...ctx.nullFields]) {
-    if (key.startsWith(name + '.')) ctx.nullFields.delete(key)
+  if (ctx.nullFields.size === 0) return
+  const prefix = name + '.'
+  for (const key of ctx.nullFields) {
+    if (key.startsWith(prefix)) setInferredNull(ctx, ctx.nullFields, key, false)
   }
 }
 
@@ -721,7 +754,7 @@ function restoreScoped(state: Set<string>, before: Set<string>, names: string[])
   }
 }
 
-function refineNull(e: Expr, whenTrue: boolean, set: Set<string>, env: Map<string, Ty>): void {  if (e.kind === 'binary' && e.op === '&&') {
+function refineNull(e: Expr, whenTrue: boolean, set: Set<string>, env: ScopedBindings<Ty>): void {  if (e.kind === 'binary' && e.op === '&&') {
     if (whenTrue) {
       refineNull(e.left, true, set, env)
       refineNull(e.right, true, set, env)
@@ -790,7 +823,7 @@ function refineNullFields(e: Expr, whenTrue: boolean, set: Set<string>): void {
   }
 }
 
-function addNullAfterLoop(cond: Expr, set: Set<string>, env: Map<string, Ty>): void {
+function addNullAfterLoop(cond: Expr, set: Set<string>, env: ScopedBindings<Ty>): void {
   const probe = new Set(set)
   refineNull(cond, false, probe, env)
   for (const n of probe) if (!set.has(n)) set.add(n)
@@ -800,10 +833,18 @@ function sigKey(sig: Pick<FnSig, 'params' | 'modes'>): string {
   return sig.params.map((p, i) => `${sig.modes[i] ?? ''}:${p}`).join(',')
 }
 
+function functionSignatures(ctx: Ctx, name: string): FnSig[] | undefined {
+  return ctx.funcs.get(name) ?? ctx.sharedFuncs?.get(name)
+}
+
 function addFnSig(ctx: Ctx, name: string, sig: FnSig): void {
-  const list = ctx.funcs.get(name) ?? []
-  if (!list.some((s) => sigKey(s) === sigKey(sig))) list.push(sig)
-  ctx.funcs.set(name, list)
+  const list = functionSignatures(ctx, name)
+  if (list) {
+    const key = sigKey(sig)
+    if (list.some((s) => sigKey(s) === key)) return
+  }
+  ctx.funcs.set(name, list ? [...list, sig] : [sig])
+  ctx.inferenceRevision++
 }
 
 function resolveTypeRef(t: TypeRef, shapes: Map<string, Shape>): Ty | null {  if (t.kind === 'array') {
@@ -814,6 +855,21 @@ function resolveTypeRef(t: TypeRef, shapes: Map<string, Shape>): Ty | null {  if
     if (t.typeArgs.length > 0) return null
     const base = resolveTypeRef({ ...t, name: t.name.slice(0, -1) }, shapes)
     return base !== null && isNullableBase(base) ? `可空:${base}` : null
+  }
+  const signature = builtinCallable(t, shapes.has(t.name))
+  if (signature && !callableTypeError(signature)) {
+    const params = signature.params.map((p) => resolveTypeRef(p, shapes))
+    const ret = resolveTypeRef(signature.ret, shapes)
+    if (ret === null || params.some((p) => p === null)) return null
+    const name = callableSignatureKey(params as Ty[], ret)
+    if (!shapes.has(name)) {
+      shapes.set(name, {
+        kind: 'delegate', name, bases: [], fields: new Map(), methods: new Map(), methodOverloads: new Map(), props: new Map(),
+        enumItems: new Set(), delegateParams: params as Ty[], delegateRet: ret,
+        delegateParamNames: params.map((_, i) => `p${i}`), delegateLabel: typeRefLabel(t),
+      })
+    }
+    return `委托:${name}`
   }
   if (t.name === '列表' || t.name === '集合' || t.name === '队列' || t.name === '栈') {
     const e = t.typeArgs[0] ? resolveTypeRef(t.typeArgs[0], shapes) : null
@@ -879,10 +935,10 @@ function addMethod(s: Shape, name: string, sig: MemberSig): void {
   else list.push(sig)
 }
 
-function collectShapes(decls: Decl[]): Map<string, Shape> {
-  const shapes = new Map<string, Shape>()
+function collectShapes(decls: Decl[], unityAliases?: ProjectUnityAliases['types'], base?: ReadonlyMap<string, Shape>): Map<string, Shape> {
+  const shapes = new Map(base)
   const pending: Decl[] = []
-  const seenNames = new Set<string>()
+  const seenNames = new Set(base?.keys())
   const walk = (list: Decl[]): void => {
     for (const d of list) {
       if (d.kind === 'namespace') walk(d.decls)
@@ -903,9 +959,6 @@ function collectShapes(decls: Decl[]): Map<string, Shape> {
         props: new Map(), enumItems: new Set(d.items.map((x) => x.name)),
       })
     } else if (d.kind === 'delegate') {
-    if (d.params.some((p) => p.mode !== undefined)) {
-      err(ctx, '委托类型不能有 引用/输出 参数', d.line, d.col)
-    }
       shapes.set(d.name, {
         kind: 'delegate', name: d.name, bases: [], fields: new Map(), methods: new Map(), methodOverloads: new Map(),
         props: new Map(), enumItems: new Set(),
@@ -950,6 +1003,7 @@ function collectShapes(decls: Decl[]): Map<string, Shape> {
     if (d.kind !== 'class' && d.kind !== 'struct' && d.kind !== 'interface') continue
     const s = shapes.get(d.name)!
     for (const m of d.members) {
+      const unityAlias = unityAliases?.get(d.name)?.members.get(m.name)
       if (m.kind === 'method' && m.name === d.name) {
         const params = m.params.map((p) => resolveTypeInShape(p.type, s, shapes))
         if (params.every((p) => p !== null)) {
@@ -959,7 +1013,7 @@ function collectShapes(decls: Decl[]): Map<string, Shape> {
       }
       if (m.kind === 'field') {
         const t = resolveTypeInShape(m.type, s, shapes)
-        if (t !== null) addMember(s.fields, m.name, { kind: 'field', type: t, params: [], minArgs: 0, maxArgs: 0, isStatic: m.modifiers.includes('静态'), isConst: m.modifiers.includes('常') })
+        if (t !== null) addMember(s.fields, m.name, { kind: 'field', type: t, params: [], minArgs: 0, maxArgs: 0, isStatic: m.modifiers.includes('静态'), isConst: m.modifiers.includes('常'), unityAlias })
       } else if (m.kind === 'prop') {
         const t = resolveTypeInShape(m.type, s, shapes)
         if (t !== null) addMember(s.props, m.name, { kind: 'prop', type: t, params: [], minArgs: 0, maxArgs: 0, isStatic: m.modifiers.includes('静态') })
@@ -973,6 +1027,7 @@ function collectShapes(decls: Decl[]): Map<string, Shape> {
             modes: m.params.map((p) => p.mode ?? null),
             minArgs: m.params.filter((p) => p.def === null).length, maxArgs: m.params.length,
             isStatic: m.kind === 'method' && m.modifiers.includes('静态'),
+            unityAlias,
           })
         }
       } else if (m.kind === 'ifaceProp') {
@@ -1038,6 +1093,19 @@ function findInObject(ctx: Ctx, t: Ty, name: string, seen = new Set<string>()): 
   return null
 }
 
+function bindUnityMember(ctx: Ctx, member: Extract<Expr, { kind: 'member' }>, sig: MemberSig, args: Expr[] = []): void {
+  const alias = sig.unityAlias
+  if (!alias) return
+  member.unityAlias = alias
+  for (const arg of args) {
+    if (arg.kind !== 'named') continue
+    const index = alias.params?.findIndex(param => param.name === arg.name) ?? -1
+    if (index >= 0 && !alias.nativeParams?.[index]) {
+      err(ctx, `中文别名「${member.name}」的参数「${arg.name}」没有设置 C# 参数名`, arg.line, arg.col, '按位置传参，或在中文别名配置中填写 C#参数')
+    }
+  }
+}
+
 function findMethodsInObject(ctx: Ctx, t: Ty, name: string, seen = new Set<string>()): MemberSig[] {
   const p = objParts(t)
   if (p === null || seen.has(p.name)) return []
@@ -1066,15 +1134,13 @@ function chooseOverload<T extends OverloadLike>(
   ctx: Ctx, list: T[], args: Expr[], argTypes: (Ty | null)[], label: string,
   line: number, col: number,
 ): { sig: T; index: number } | null {
-  const known = new Map<Expr, Ty | null>()
-  args.forEach((a, i) => known.set(a.kind === 'named' ? a.value : a, argTypes[i] ?? null))
-  const hasNamed = args.some((a) => a.kind === 'named')
+  const known = args.some((a) => a.kind === 'named') ? argumentTypesByExpression(args, argTypes) : null
   const scored: { sig: T; index: number; score: number; defaults: number }[] = []
   for (let index = 0; index < list.length; index++) {
     const candidate = list[index]
     let arranged: Expr[]
     let usedDefaults = 0
-    if (hasNamed) {
+    if (known !== null) {
       const r = arrangeArguments(args, candidate.paramNames ?? [], candidate.defaults ?? [])
       if (r.error !== undefined) continue
       arranged = r.args
@@ -1087,10 +1153,8 @@ function chooseOverload<T extends OverloadLike>(
     let score = 0
     let ok = true
     for (let i = 0; i < arranged.length; i++) {
-      const a = arranged[i]
-      if (!known.has(a)) continue
-      const actual = known.get(a) ?? null
-      if (actual === null) continue
+      const actual = known === null ? argTypes[i] : known.get(arranged[i])
+      if (actual == null) continue
       if (actual === candidate.params[i]) score += 2
       else if (isSubtype(ctx, actual, candidate.params[i])) score += 1
       else {
@@ -1289,7 +1353,7 @@ function unknownMember(ctx: Ctx, t: Ty, name: string, line: number, col: number)
 
 function checkListQuery(
   e: Extract<Expr, { kind: 'call' }>, recv: Ty, name: string, argTypes: (Ty | null)[],
-  env: Map<string, Ty>, ctx: Ctx,
+  env: ScopedBindings<Ty>, ctx: Ctx,
 ): Ty | null {
   const typeArgs = e.typeArgs ?? []
   const fold = name === '归并'
@@ -1326,7 +1390,7 @@ function checkListQuery(
   }
   let callback = e.args[arity - 1]
   while (callback.kind === 'paren') callback = callback.expr
-  const fn = callback.kind === 'name' && !env.has(callback.name) ? ctx.funcs.get(callback.name)?.[0] : undefined
+  const fn = callback.kind === 'name' && !env.has(callback.name) ? functionSignatures(ctx, callback.name)?.[0] : undefined
   const element = listElem(recv)
   if (element?.endsWith('[]')) {
     err(ctx, `「${name}」暂不支持数组作为列表元素`, e.line, e.col, '可以用 遍历 逐个处理')
@@ -1342,14 +1406,14 @@ function checkListQuery(
     err(ctx, `「${name}」需要接收（${parameters}）并返回「${result}」的 Lambda 或普通函数`, callback.line, callback.col)
     return null
   }
-  e.listQuery = true
+  if (ctx.annotate) e.listQuery = true
   if (name === '映射') return `列表:${result}`
   if (name === '分组') return `表:${result}:${recv}`
   if (fold) return result
   return name === '筛选' ? recv : '真假'
 }
 
-function inferString(e: Expr, env: Map<string, Ty>, ctx: Ctx): void {
+function inferString(e: Expr, env: ScopedBindings<Ty>, ctx: Ctx): void {
   if (e.kind !== 'string') return
   for (const seg of e.segs) if (seg.kind === 'expr') infer(seg.expr, env, ctx)
 }
@@ -1370,7 +1434,7 @@ function castAllowed(from: Ty, to: Ty): boolean {
   return false
 }
 
-function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | null {
+function infer(e: Expr, env: ScopedBindings<Ty>, ctx: Ctx, isCallee = false): Ty | null {
   switch (e.kind) {
     case 'int': return '整数'
     case 'float': return '长小数'
@@ -1385,7 +1449,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
       if (local !== undefined) return local
       const s = ctx.shapes.get(e.name)
       if (s !== undefined) return `类型:${e.name}`
-      const fns = ctx.funcs.get(e.name)
+      const fns = functionSignatures(ctx, e.name)
       if (fns !== undefined && fns.length === 1) return `函数:${fns[0].params.join(',')}->${fns[0].ret}`
       return null
     }
@@ -1475,25 +1539,31 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
     }
     case 'unary': {
       const t = infer(e.operand, env, ctx)
+      if ((e.op === '++' || e.op === '--') && e.operand.kind === 'member' && e.operand.unityAlias?.readonly) {
+        err(ctx, `Unity 成员「${e.operand.name}」是只读的`, e.line, e.col)
+      }
       return e.op === '!' ? '真假' : t
     }
-    case 'postfix': return infer(e.operand, env, ctx)
+    case 'postfix': {
+      const t = infer(e.operand, env, ctx)
+      if (e.operand.kind === 'member' && e.operand.unityAlias?.readonly) err(ctx, `Unity 成员「${e.operand.name}」是只读的`, e.line, e.col)
+      return t
+    }
     case 'assign': {
       const target = infer(e.target, env, ctx)
       const value = infer(e.value, env, ctx)
       const constField = constFieldOf(e.target, env, ctx)
       if (constField !== null) err(ctx, `常字段「${constField}」不能赋值`, e.line, e.col, '常字段的值在声明处固定')
+      if (e.target.kind === 'member' && e.target.unityAlias?.readonly) err(ctx, `Unity 成员「${e.target.name}」是只读的`, e.line, e.col)
       checkValue(ctx, '赋值', target, value, e.line, e.col)
       if (e.target.kind === 'name' && isNullTracked(target)) {
-        if (definitelyNull(e.value, ctx)) ctx.nullVars.add(e.target.name)
-        else ctx.nullVars.delete(e.target.name)
+        setInferredNull(ctx, ctx.nullVars, e.target.name, definitelyNull(e.value, ctx))
       }
       if (e.op === '=' && e.target.kind === 'name') forgetFields(ctx, e.target.name)
       if (e.op === '=' && e.target.kind === 'member') {
         const key = memberKey(e.target)
         if (key !== null && isNullTracked(target)) {
-          if (definitelyNull(e.value, ctx)) ctx.nullFields.add(key)
-          else ctx.nullFields.delete(key)
+          setInferredNull(ctx, ctx.nullFields, key, definitelyNull(e.value, ctx))
         }
       }
       if (ctx.regionDepth > 0 && e.op === '=' && isRegionValue(e.value, ctx) && !value?.startsWith('结构:')) {
@@ -1530,12 +1600,26 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
         return null
       }
       if (e.callee.kind === 'name') {
+        const revision = ctx.inferenceRevision
         const argTypes = e.args.map((a) => infer(a, env, ctx))
         const name = e.callee.name
+        const local = env.get(name)
+        const delegate = local?.startsWith('委托:') ? ctx.shapes.get(local.slice(3)) : undefined
+        if (delegate?.delegateParams !== undefined) {
+          const what = `委托「${name}」`
+          const args = arrange(ctx, what, e.args, delegate.delegateParamNames ?? [], [], e.callee.line, e.callee.col)
+          if (args !== null) {
+            const count = delegate.delegateParams.length
+            checkArgs(ctx, what, count, count, args.length, e.callee.line, e.callee.col)
+            checkArgTypes(ctx, what, delegate.delegateParams, args, env, e.args, argTypes, revision)
+          }
+          return delegate.delegateRet ?? null
+        }
         if (ctx.unity && STDLIB.json.some((builtin) => builtin === name)) {
           err(ctx, `Unity 模式暂不提供「${name}」`, e.line, e.col)
           return null
         }
+        if (name === '打印' && !functionSignatures(ctx, name)) return '无'
         if (e.callee.name === '取可空值') {
           if (e.args.length !== 1) {
             err(ctx, '取可空值 需要正好一个参数', e.line, e.col)
@@ -1548,7 +1632,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           }
           return base
         }
-        const list = ctx.funcs.get(e.callee.name)
+        const list = functionSignatures(ctx, e.callee.name)
         if (list === undefined) {
           const self = ctx.thisType === null ? null : objParts(ctx.thisType)
           const shape = self === null ? undefined : ctx.shapes.get(self.name)
@@ -1557,10 +1641,10 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           if (methods.length > 1) {
             const chosen = chooseMethod(ctx, methods, e.args, argTypes, e.callee.name, e.line, e.col)
             if (chosen === null) return null
-            e.overload = chosen.index
+            if (ctx.annotate) e.overload = chosen.index
             m = chosen.sig
           } else {
-            e.overload = 0
+            if (ctx.annotate) e.overload = 0
             m = methods[0] ?? shape?.methods.get(e.callee.name)
           }
           if (m !== undefined) {
@@ -1568,7 +1652,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
             if (args === null) return m.type
             checkArgs(ctx, `方法「${e.callee.name}」`, m.minArgs, m.maxArgs, args.length, e.line, e.col)
             checkByrefArgs(ctx, `方法「${e.callee.name}」`, args, m.modes ?? [], e.line, e.col)
-            checkArgTypes(ctx, `方法「${e.callee.name}」`, m.params, args, env, e.line, e.col)
+            checkArgTypes(ctx, `方法「${e.callee.name}」`, m.params, args, env, e.args, argTypes, revision)
             return m.type
           }
           if (BUILTIN_NAMES.has(e.callee.name) && e.args.some((a) => a.kind === 'named')) {
@@ -1579,23 +1663,24 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
         let fn: FnSig | undefined
         if (list.length === 1) {
           fn = list[0]
-          e.overload = 0
+          if (ctx.annotate) e.overload = 0
         } else {
           const chosen = chooseOverload(ctx, list, e.args, argTypes, e.callee.name, e.line, e.col)
           if (chosen === null) return null
           fn = chosen.sig
-          e.overload = chosen.index
+          if (ctx.annotate) e.overload = chosen.index
         }
         if (fn === undefined) return null
         const args = arrange(ctx, `函数「${e.callee.name}」`, e.args, fn.paramNames, fn.defaults, e.line, e.col)
         if (args === null) return fn.ret
         checkArgs(ctx, `函数「${e.callee.name}」`, fn.minArgs, fn.maxArgs, args.length, e.line, e.col)
         checkByrefArgs(ctx, `函数「${e.callee.name}」`, args, fn.modes, e.line, e.col)
-        checkArgTypes(ctx, `函数「${e.callee.name}」`, fn.params, args, env, e.line, e.col)
+        checkArgTypes(ctx, `函数「${e.callee.name}」`, fn.params, args, env, e.args, argTypes, revision)
         return fn.ret
       }
       if (e.callee.kind === 'member') {
         const recv = infer(e.callee.target, env, ctx)
+        const revision = ctx.inferenceRevision
         const argTypes = e.args.map((a) => infer(a, env, ctx))
         if (recv === null) return null
         if (e.callee.nullSafe && !recv.startsWith('类:') && !recv.startsWith('接口:') && !recv.startsWith('列表:') && !recv.startsWith('表:')) {
@@ -1617,11 +1702,11 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           checkArgs(ctx, `「${name}」`, b.minArgs, b.maxArgs, e.args.length, e.callee.line, e.callee.col)
           if (recv.endsWith('[]')) {
             const elem = recv.slice(0, -2)
-            if (name === '添加') checkArgTypes(ctx, `「${name}」`, [elem], e.args, env, e.callee.line, e.callee.col)
-            if (name === '插入') checkArgTypes(ctx, `「${name}」`, ['整数', elem], e.args, env, e.callee.line, e.callee.col)
+            if (name === '添加') checkArgTypes(ctx, `「${name}」`, [elem], e.args, env, e.args, argTypes, revision)
+            if (name === '插入') checkArgTypes(ctx, `「${name}」`, ['整数', elem], e.args, env, e.args, argTypes, revision)
           }
-          checkArgTypes(ctx, `「${name}」`, b.params, e.args, env, e.callee.line, e.callee.col)
-          if (recv === '文本' && TEXT_QUERIES.has(name)) e.textQuery = true
+          checkArgTypes(ctx, `「${name}」`, b.params, e.args, env, e.args, argTypes, revision)
+          if (ctx.annotate && recv === '文本' && TEXT_QUERIES.has(name)) e.textQuery = true
           return b.type
         }
         if (recv.startsWith('枚举:')) return null
@@ -1634,10 +1719,10 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           if (methods.length > 1) {
             const chosen = chooseMethod(ctx, methods, e.args, argTypes, name, e.callee.line, e.callee.col)
             if (chosen === null) return null
-            e.overload = chosen.index
+            if (ctx.annotate) e.overload = chosen.index
             m = chosen.sig
           } else {
-            e.overload = 0
+            if (ctx.annotate) e.overload = 0
             m = methods[0] ?? findInObject(ctx, `${s.kind === 'class' ? '类' : '结构'}:${typeName}`, name)
           }
           if (m === null) {
@@ -1652,11 +1737,12 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
             err(ctx, `「${name}」不是方法，不能这样调用`, e.callee.line, e.callee.col)
             return null
           }
+          bindUnityMember(ctx, e.callee, m, e.args)
           const args = arrange(ctx, `「${name}」`, e.args, m.paramNames ?? [], m.defaults ?? [], e.callee.line, e.callee.col)
           if (args === null) return m.type
           checkArgs(ctx, `「${name}」`, m.minArgs, m.maxArgs, args.length, e.callee.line, e.callee.col)
           checkByrefArgs(ctx, `「${name}」`, args, m.modes ?? [], e.callee.line, e.callee.col)
-          checkArgTypes(ctx, `「${name}」`, m.params, args, env, e.callee.line, e.callee.col)
+          checkArgTypes(ctx, `「${name}」`, m.params, args, env, e.args, argTypes, revision)
           return m.type
         }
         const p = objParts(recv)
@@ -1670,10 +1756,10 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           if (methods.length > 1) {
             const chosen = chooseMethod(ctx, methods, e.args, argTypes, name, e.callee.line, e.callee.col)
             if (chosen === null) return null
-            e.overload = chosen.index
+            if (ctx.annotate) e.overload = chosen.index
             m = chosen.sig
           } else {
-            e.overload = 0
+            if (ctx.annotate) e.overload = 0
             m = methods[0] ?? findInObject(ctx, recv, name)
           }
           if (m === null) {
@@ -1691,7 +1777,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
                 const args = arrange(ctx, `委托「${m.type.slice(3)}」`, e.args, d.delegateParamNames ?? [], [], e.callee.line, e.callee.col)
                 if (args === null) return d.delegateRet ?? null
                 checkArgs(ctx, `委托「${m.type.slice(3)}」`, d.delegateParams.length, d.delegateParams.length, args.length, e.callee.line, e.callee.col)
-                checkArgTypes(ctx, `委托「${m.type.slice(3)}」`, d.delegateParams, args, env, e.callee.line, e.callee.col)
+                checkArgTypes(ctx, `委托「${m.type.slice(3)}」`, d.delegateParams, args, env, e.args, argTypes, revision)
               }
               return d?.delegateRet ?? null
             }
@@ -1702,11 +1788,13 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
             err(ctx, `「${name}」的返回值不能为空，不能用 ?.`, e.callee.line, e.callee.col)
             return null
           }
+          if (m.unityAlias?.static) err(ctx, `静态方法「${name}」要通过类型名调用`, e.callee.line, e.callee.col)
+          bindUnityMember(ctx, e.callee, m, e.args)
           const args = arrange(ctx, `「${name}」`, e.args, m.paramNames ?? [], m.defaults ?? [], e.callee.line, e.callee.col)
           if (args === null) return m.type
           checkArgs(ctx, `「${name}」`, m.minArgs, m.maxArgs, args.length, e.callee.line, e.callee.col)
           checkByrefArgs(ctx, `「${name}」`, args, m.modes ?? [], e.callee.line, e.callee.col)
-          checkArgTypes(ctx, `「${name}」`, m.params, args, env, e.callee.line, e.callee.col)
+          checkArgTypes(ctx, `「${name}」`, m.params, args, env, e.args, argTypes, revision)
           return m.type
         }
         return null
@@ -1755,6 +1843,8 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           err(ctx, `「${e.name}」的${m.kind === 'method' ? '返回值' : '类型'}不能为空，不能用 ?.`, e.line, e.col)
           return null
         }
+        if (m.unityAlias?.static) err(ctx, `静态成员「${e.name}」要通过类型名访问`, e.line, e.col)
+        bindUnityMember(ctx, e, m)
         return m.type
       }
       const recv = infer(e.target, env, ctx)
@@ -1800,6 +1890,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           err(ctx, `「${e.name}」是方法，需要写成 ${e.name}(...)`, e.line, e.col, '补上括号并传入参数')
           return null
         }
+        bindUnityMember(ctx, e, m)
         return m.type
       }
       const b = builtinMember(recv, e.name)
@@ -1825,14 +1916,15 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           unknownMember(ctx, recv, e.name, e.line, e.col)
           return null
         }
-        if (m.kind === 'prop' && m.isStatic) {
-          err(ctx, `静态属性「${e.name}」要通过类型名访问`, e.line, e.col)
+        if ((m.kind === 'prop' || m.unityAlias) && m.isStatic) {
+          err(ctx, `静态成员「${e.name}」要通过类型名访问`, e.line, e.col)
           return null
         }
         if (m.kind === 'method' && !isCallee) {
           err(ctx, `「${e.name}」是方法，需要写成 ${e.name}(...)`, e.line, e.col, '补上括号并传入参数')
           return null
         }
+        bindUnityMember(ctx, e, m)
         return m.type
       }
       return null
@@ -1875,7 +1967,8 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
       return t
     }
     case 'new': {
-      for (const a of e.args) infer(a, env, ctx)
+      const revision = ctx.inferenceRevision
+      const argTypes = e.args.map((a) => infer(a, env, ctx))
       const t = resolveTypeRef(e.type, ctx.shapes)
       const p = t === null ? null : objParts(t)
       for (const init of e.inits ?? []) {
@@ -1895,7 +1988,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           if (args === null) return t
           checkArgs(ctx, `构造器「${p.name}」`, s.ctor.minArgs, s.ctor.maxArgs, args.length, e.line, e.col)
           checkByrefArgs(ctx, `构造器「${p.name}」`, args, s.ctor.modes ?? [], e.line, e.col)
-          checkArgTypes(ctx, `构造器「${p.name}」`, s.ctor.params, args, env, e.line, e.col)
+          checkArgTypes(ctx, `构造器「${p.name}」`, s.ctor.params, args, env, e.args, argTypes, revision)
           checkRegionCtor(p.name, e.args, ctx)
         } else if (e.args.length > 0) err(ctx, `类型「${p.name}」没有构造器，不能传参数`, e.line, e.col)
       }
@@ -1914,7 +2007,7 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           }
         }
       }
-      const inner = new Map(env)
+      const inner = env.child()
       const paramTypes = e.params.map((p) => resolveTypeRef(p.type, ctx.shapes))
       if (paramTypes.some((t) => t === null)) return null
       e.params.forEach((p, i) => inner.set(p.name, paramTypes[i] as Ty))
@@ -1931,13 +2024,13 @@ function infer(e: Expr, env: Map<string, Ty>, ctx: Ctx, isCallee = false): Ty | 
           err(ctx, 'Lambda 有返回值时不能使用不带值的 返回', collector.bareAt.line, collector.bareAt.col)
         }
         const ret = collector.type ?? '无'
-        e.retType = ret
+        if (ctx.annotate) e.retType = ret
         return `函数:${(paramTypes as Ty[]).join(',')}->${ret}`
       }
       let bodyType: Ty | null = null
       withNullScope(ctx, () => { bodyType = infer(e.body, inner, ctx) })
       if (bodyType === null) return null
-      e.retType = bodyType
+      if (ctx.annotate) e.retType = bodyType
       return `函数:${(paramTypes as Ty[]).join(',')}->${bodyType}`
     }
     default: return null
@@ -2037,12 +2130,32 @@ function checkValue(ctx: Ctx, what: string, dst: Ty | null, src: Ty | null, line
     return
   }
   if (isSubtype(ctx, src, dst)) return
-  err(ctx, `${what}的类型是「${src}」，不能当成「${dst}」使用`, line, col, '检查类型，或先用转换函数显式转换')
+  const label = (type: Ty): string => type.startsWith('委托:') ? ctx.shapes.get(type.slice(3))?.delegateLabel ?? type : type
+  err(ctx, `${what}的类型是「${label(src)}」，不能当成「${label(dst)}」使用`, line, col, '检查类型，或先用转换函数显式转换')
 }
 
-function checkArgTypes(ctx: Ctx, what: string, params: Ty[], args: Expr[], env: Map<string, Ty>, line: number, col: number): void {
+function argumentTypesByExpression(args: Expr[], types: (Ty | null)[]): Map<Expr, Ty | null> {
+  const known = new Map<Expr, Ty | null>()
+  args.forEach((arg, i) => known.set(unwrapNamed(arg), types[i]))
+  return known
+}
+
+function checkArgTypes(
+  ctx: Ctx, what: string, params: Ty[], args: Expr[], env: ScopedBindings<Ty>,
+  sourceArgs: Expr[], types: (Ty | null)[], revision: number,
+): void {
+  // 默认值仍在原位置推断。流状态发生变化后，后续参数按新状态复查。
+  const byExpression = revision === ctx.inferenceRevision && args !== sourceArgs
+    ? argumentTypesByExpression(sourceArgs, types)
+    : null
   for (let i = 0; i < args.length && i < params.length; i++) {
-    checkValue(ctx, `${what}第 ${i + 1} 个参数`, params[i], infer(args[i], env, ctx), args[i].line, args[i].col)
+    const arg = args[i]
+    let actual: Ty | null | undefined
+    if (revision === ctx.inferenceRevision) {
+      actual = args === sourceArgs ? types[i] : byExpression?.get(arg)
+    }
+    if (actual === undefined) actual = infer(arg, env, ctx)
+    checkValue(ctx, `${what}第 ${i + 1} 个参数`, params[i], actual, arg.line, arg.col)
   }
 }
 
@@ -2111,6 +2224,9 @@ function checkTypeRef(ctx: Ctx, t: TypeRef): void {
     return
   }
   for (const a of t.typeArgs) checkTypeRef(ctx, a)
+  const signature = builtinCallable(t, ctx.shapes.has(t.name))
+  const signatureError = signature && callableTypeError(signature)
+  if (signatureError) err(ctx, signatureError, t.line, t.col)
   const shape = ctx.shapes.get(t.name)
   if (shape?.typeParams !== undefined && t.typeArgs.length > 0) {
     shape.typeParams.forEach((p, i) => {
@@ -2212,7 +2328,7 @@ function paramsOf(params: Param[], ctx: Ctx): { params: Ty[]; paramNames: string
   if (types.some((t) => t === null)) return null
   params.forEach((p, i) => {
     if (p.def === null || types[i] === null) return
-    const actual = infer(p.def, new Map(), ctx)
+    const actual = infer(p.def, new ScopedBindings(), ctx)
     if (actual !== null) checkValue(ctx, `参数「${p.name}」的默认值`, types[i], actual, p.def.line, p.def.col)
   })
   const firstDefault = params.findIndex((p) => p.def !== null)
@@ -2226,7 +2342,7 @@ function paramsOf(params: Param[], ctx: Ctx): { params: Ty[]; paramNames: string
   }
 }
 
-function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
+function checkStmt(s: Stmt, env: ScopedBindings<Ty>, ctx: Ctx): void {
   switch (s.kind) {
     case 'var': {
       checkTypeRef(ctx, s.type)
@@ -2290,7 +2406,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       ctx.nullVars = thenState
       ctx.nullFields = thenFields
       const regionThen = new Set(ctx.regionVars)
-      checkStmt(s.then, new Map(env), ctx)
+      checkStmt(s.then, env.child(), ctx)
       restoreRegionVars(ctx, regionThen)
       const afterThen = new Set(ctx.nullVars)
       const afterThenFields = new Set(ctx.nullFields)
@@ -2298,7 +2414,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       ctx.nullVars = elseState
       ctx.nullFields = elseFields
       const regionElse = new Set(ctx.regionVars)
-      if (s.els !== null) checkStmt(s.els, new Map(env), ctx)
+      if (s.els !== null) checkStmt(s.els, env.child(), ctx)
       restoreRegionVars(ctx, regionElse)
       const afterElse = new Set(ctx.nullVars)
       const afterElseFields = new Set(ctx.nullFields)
@@ -2316,7 +2432,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       const breaks = { loop: true, states: [] as Set<string>[] }
       ctx.breakStack.push(breaks)
       ctx.nullVars = bodyState
-      checkStmt(s.body, new Map(env), ctx)
+      checkStmt(s.body, env.child(), ctx)
       ctx.breakStack.pop()
       restoreRegionVars(ctx, regionBefore)
       let after = new Set(before)
@@ -2330,7 +2446,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       const regionBefore = new Set(ctx.regionVars)
       const breaks = { loop: true, states: [] as Set<string>[] }
       ctx.breakStack.push(breaks)
-      checkStmt(s.body, new Map(env), ctx)
+      checkStmt(s.body, env.child(), ctx)
       ctx.breakStack.pop()
       restoreRegionVars(ctx, regionBefore)
       infer(s.cond, env, ctx)
@@ -2343,7 +2459,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
     case 'for': {
       const before = new Set(ctx.nullVars)
       const regionBefore = new Set(ctx.regionVars)
-      const inner = new Map(env)
+      const inner = env.child()
       if (s.init !== null) checkStmt(s.init, inner, ctx)
       const bodyState = new Set(ctx.nullVars)
       if (s.cond !== null) {
@@ -2354,7 +2470,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       const breaks = { loop: true, states: [] as Set<string>[] }
       ctx.breakStack.push(breaks)
       ctx.nullVars = bodyState
-      checkStmt(s.body, new Map(inner), ctx)
+      checkStmt(s.body, inner.child(), ctx)
       ctx.breakStack.pop()
       restoreRegionVars(ctx, regionBefore)
       let after = new Set(before)
@@ -2367,7 +2483,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
       const before = new Set(ctx.nullVars)
       const regionBefore = new Set(ctx.regionVars)
       const it = infer(s.iter, env, ctx)
-      const inner = new Map(env)
+      const inner = env.child()
       if (s.elemType !== null) checkTypeRef(ctx, s.elemType)
       const declared = s.elemType === null ? null : resolveTypeRef(s.elemType, ctx.shapes)
       const elem = declared === null || declared === '条目' ? listElem(it ?? '') ?? declared : declared
@@ -2406,7 +2522,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
             }
           }
         }
-        checkStmt({ kind: 'block', stmts: c.stmts, line: c.line, col: c.col }, new Map(env), ctx)
+        checkStmt({ kind: 'block', stmts: c.stmts, line: c.line, col: c.col }, env.child(), ctx)
         restoreRegionVars(ctx, regionBefore)
         states.push(new Set(ctx.nullVars))
       }
@@ -2423,11 +2539,11 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
     case 'try': {
       const before = new Set(ctx.nullVars)
       ctx.nullVars = new Set(before)
-      checkStmt(s.body, new Map(env), ctx)
+      checkStmt(s.body, env.child(), ctx)
       const states: Set<string>[] = [new Set(ctx.nullVars)]
       for (const c of s.catches) {
         ctx.nullVars = new Set(before)
-        const inner = new Map(env)
+        const inner = env.child()
         checkTypeRef(ctx, c.type)
         const t = resolveTypeRef(c.type, ctx.shapes)
         if (t !== null) inner.set(c.name, t)
@@ -2440,13 +2556,13 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
         states.push(new Set(ctx.nullVars))
       }
       ctx.nullVars = states.reduce(mergeNullStates)
-      if (s.fin !== null) checkStmt(s.fin, new Map(env), ctx)
+      if (s.fin !== null) checkStmt(s.fin, env.child(), ctx)
       return
     }
     case 'block': {
       const before = new Set(ctx.nullVars)
       const regionBefore = new Set(ctx.regionVars)
-      const inner = new Map(env)
+      const inner = env.child()
       for (const st of s.stmts) checkStmt(st, inner, ctx)
       restoreScoped(ctx.nullVars, before, directVarNames(s))
       restoreRegionVars(ctx, regionBefore)
@@ -2455,7 +2571,7 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
     case 'region': {
       const before = new Set(ctx.regionVars)
       ctx.regionDepth++
-      checkStmt(s.body, new Map(env), ctx)
+      checkStmt(s.body, env.child(), ctx)
       ctx.regionDepth--
       restoreRegionVars(ctx, before)
       return
@@ -2475,14 +2591,15 @@ function checkStmt(s: Stmt, env: Map<string, Ty>, ctx: Ctx): void {
           err(ctx, '关闭 方法不能带参数', s.target.line, s.target.col)
         }
       }
-      checkStmt(s.body, new Map(env), ctx)
+      checkStmt(s.body, env.child(), ctx)
       return
     }
     case 'localFunc': {
+      checkTypeRef(ctx, s.ret)
       const sig = paramsOf(s.params, ctx)
       const ret = resolveTypeRef(s.ret, ctx.shapes) ?? '无'
       if (sig !== null) addFnSig(ctx, s.name, { ...sig, ret })
-      const inner = new Map(env)
+      const inner = env.child()
       if (sig !== null) for (let i = 0; i < s.params.length; i++) inner.set(s.params[i].name, sig.params[i])
       const old = ctx.thisType
       const oldRet = ctx.retType
@@ -2603,7 +2720,7 @@ function checkConstField(m: Extract<Member, { kind: 'field' }>, ctx: Ctx): void 
 }
 
 
-function constFieldOf(target: Expr, env: Map<string, Ty>, ctx: Ctx): string | null {
+function constFieldOf(target: Expr, env: ScopedBindings<Ty>, ctx: Ctx): string | null {
   if (target.kind === 'name') {
     if (ctx.thisType !== null) {
       const p = objParts(ctx.thisType)
@@ -2630,7 +2747,7 @@ function constFieldOf(target: Expr, env: Map<string, Ty>, ctx: Ctx): string | nu
   return f?.isConst === true ? target.name : null
 }
 
-function checkMemberDecl(m: Member, env: Map<string, Ty>, ctx: Ctx): void {
+function checkMemberDecl(m: Member, env: ScopedBindings<Ty>, ctx: Ctx): void {
   checkMemberModifiers(m, ctx)
   if (m.kind === 'field') {
     checkTypeRef(ctx, m.type)
@@ -2640,10 +2757,10 @@ function checkMemberDecl(m: Member, env: Map<string, Ty>, ctx: Ctx): void {
     checkTypeRef(ctx, m.type)
     const oldThis = ctx.thisType
     if (m.modifiers.includes('静态')) ctx.thisType = null
-    for (const a of m.accessors) withNullScope(ctx, () => checkStmt(a.body, new Map(env), ctx))
+    for (const a of m.accessors) withNullScope(ctx, () => checkStmt(a.body, env.child(), ctx))
     ctx.thisType = oldThis
   } else if (m.kind === 'method' || m.kind === 'ctor') {
-    const inner = new Map(env)
+    const inner = env.child()
     const sig = paramsOf(m.params, ctx)
     if (sig !== null) for (let i = 0; i < m.params.length; i++) inner.set(m.params[i].name, sig.params[i])
     const oldRet = ctx.retType
@@ -2702,7 +2819,7 @@ function checkDecl(d: Decl, ctx: Ctx): void {
     if (p === null) return
     const s = ctx.shapes.get(d.name)
     if (s === undefined) return
-    const env = new Map<string, Ty>()
+    const env = new ScopedBindings<Ty>()
     for (const [name, m] of s.fields) if (!m.isStatic) env.set(name, m.type)
     for (const [name, m] of s.props) env.set(name, m.type)
     const old = ctx.thisType
@@ -2717,64 +2834,200 @@ function checkDecl(d: Decl, ctx: Ctx): void {
   } else if (d.kind === 'interface') {
     const old = ctx.thisType
     ctx.thisType = `接口:${d.name}`
-    for (const m of d.members) checkMemberDecl(m, new Map(), ctx)
+    for (const m of d.members) checkMemberDecl(m, new ScopedBindings(), ctx)
     ctx.thisType = old
   } else if (d.kind === 'namespace') {
     for (const inner of d.decls) checkDecl(inner, ctx)
   } else if (d.kind === 'delegate') {
+    if (d.params.some((p) => p.mode !== undefined)) err(ctx, '委托类型不能有 引用/输出 参数', d.line, d.col)
     for (const p of d.params) checkTypeRef(ctx, p.type)
     checkTypeRef(ctx, d.ret)
   }
 }
 
-export function checkSemantics(unit: CompilationUnit, extraDecls: Decl[] = [], extraFuncs: Stmt[] = [], regionUnit: CompilationUnit = unit, externalNullParams: Map<string, Set<number>> = new Map(), options: { nullUnit?: CompilationUnit; unity?: boolean } = {}): Diagnostic[] {
-  const analysisUnit: CompilationUnit = {
-    usings: unit.usings,
-    stmts: [...regionUnit.stmts, ...unit.stmts.filter((s) => !regionUnit.stmts.includes(s))],
-    decls: [...regionUnit.decls, ...unit.decls.filter((d) => !regionUnit.decls.includes(d))],
+function includeMissing<T>(base: T[], additions: T[]): T[] {
+  if (base === additions || additions.length === 0) return base
+  if (base.length === 0) return additions
+  const present = new Set(base)
+  return [...base, ...additions.filter(item => !present.has(item))]
+}
+
+interface SemanticProject {
+  unit: CompilationUnit
+  statements: Set<Stmt>
+  declarations: Set<Decl>
+  nullParams: ReadonlyMap<string, ReadonlySet<number>>
+  nullReturns: Map<string, boolean>
+  typeIndexes: Map<ProjectUnityAliases['types'] | undefined, SemanticTypeIndex>
+  typeBase?: { declarations: number; shapes: ReadonlyMap<string, Shape> }
+  regionEffects?: Map<string, Set<number>>
+}
+
+interface SemanticTypeIndex {
+  shapes: Map<string, Shape>
+  functions?: Map<string, FnSig[]>
+  publicFunctions?: Map<string, FnSig[]> | null
+}
+
+export interface SemanticFunctionScope {
+  publicFunctions: Stmt[]
+  privateFunctions: Stmt[]
+  visible: () => Stmt[]
+}
+
+const preludeShapes = new WeakMap<CompilationUnit, ReadonlyMap<string, Shape>>()
+
+export function prepareSemanticProject(unit: CompilationUnit, prelude?: CompilationUnit): SemanticProject {
+  let typeBase: SemanticProject['typeBase']
+  if (prelude) {
+    let shapes = preludeShapes.get(prelude)
+    if (!shapes) {
+      shapes = collectShapes(prelude.decls)
+      preludeShapes.set(prelude, shapes)
+    }
+    typeBase = { declarations: prelude.decls.length, shapes }
   }
-  const nullParams = collectNullArgs(analysisUnit)
-  for (const [key, indexes] of externalNullParams) {
-    const set = nullParams.get(key) ?? new Set<number>()
-    for (const i of indexes) set.add(i)
-    nullParams.set(key, set)
+  return {
+    unit,
+    statements: new Set(unit.stmts),
+    declarations: new Set(unit.decls),
+    nullParams: collectNullArgs(unit),
+    nullReturns: collectNullReturns(unit),
+    typeIndexes: new Map(),
+    typeBase,
   }
+}
+
+function semanticNullParams(unit: CompilationUnit, region: () => CompilationUnit, project?: SemanticProject): ReadonlyMap<string, ReadonlySet<number>> {
+  if (!project) {
+    const regionUnit = region()
+    return collectNullArgs({
+      usings: unit.usings,
+      stmts: includeMissing(regionUnit.stmts, unit.stmts),
+      decls: includeMissing(regionUnit.decls, unit.decls),
+    })
+  }
+  // 每个顶层语句和成员分别开始空值分析，只需补算项目汇总未包含的节点。
+  const stmts = unit.stmts.filter(stmt => !project.statements.has(stmt))
+  const decls = unit.decls.filter(decl => !project.declarations.has(decl))
+  if (stmts.length === 0 && decls.length === 0) return project.nullParams
+  const local = collectNullArgs({ usings: unit.usings, stmts, decls })
+  if (local.size === 0) return project.nullParams
+  const merged = new Map(project.nullParams)
+  for (const [key, indexes] of local) {
+    for (const index of project.nullParams.get(key) ?? []) indexes.add(index)
+    merged.set(key, indexes)
+  }
+  return merged
+}
+
+function registerFunctions(stmts: Stmt[], ctx: Ctx): boolean {
+  const seenFuncs = new Map<string, Set<string>>()
+  let hasDefaults = false
+  for (const s of stmts) {
+    if (s.kind !== 'localFunc') continue
+    const sig = paramsOf(s.params, ctx)
+    if (sig === null) continue
+    hasDefaults ||= sig.minArgs !== sig.maxArgs
+    const key = sigKey(sig)
+    const keys = seenFuncs.get(s.name)
+    if (keys?.has(key)) {
+      err(ctx, `函数「${s.name}」重复定义`, s.line, s.col, '参数类型和参数个数都相同')
+      continue
+    }
+    if (keys) keys.add(key)
+    else seenFuncs.set(s.name, new Set([key]))
+    addFnSig(ctx, s.name, { ...sig, ret: resolveTypeRef(s.ret, ctx.shapes) ?? '无' })
+  }
+  return !hasDefaults && ctx.diags.length === 0
+}
+
+function hasContextualDefaults(stmts: Stmt[], shapes: Map<string, Shape>): boolean {
+  return stmts.some(s => s.kind === 'localFunc' && s.params.some(p => p.def !== null && !isConstDefault(p.def, shapes)))
+}
+
+function registerScopedFunctions(scope: SemanticFunctionScope, index: SemanticTypeIndex, ctx: Ctx): boolean {
+  if (index.publicFunctions === undefined) {
+    index.publicFunctions = null
+    if (!hasContextualDefaults(scope.publicFunctions, ctx.shapes)) {
+      const common: Ctx = { ...ctx, diags: [], reported: new Set(), shapes: new Map(ctx.shapes), funcs: new Map() }
+      registerFunctions(scope.publicFunctions, common)
+      // 新建委托类型可能改变随后诊断采用的类型名称，沿用源码出现顺序。
+      if (common.diags.length === 0 && common.shapes.size === ctx.shapes.size) index.publicFunctions = common.funcs
+    }
+  }
+  const shared = index.publicFunctions
+  if (shared === null || hasContextualDefaults(scope.privateFunctions, ctx.shapes) ||
+      scope.privateFunctions.some(s => s.kind === 'localFunc' && shared.has(s.name))) return false
+  ctx.sharedFuncs = shared
+  registerFunctions(scope.privateFunctions, ctx)
+  return true
+}
+
+export function checkSemantics(
+  unit: CompilationUnit, extraDecls: Decl[] = [], extraFuncs: Stmt[] | SemanticFunctionScope = [],
+  regionUnit: CompilationUnit | (() => CompilationUnit) = unit,
+  options: { project?: SemanticProject; unity?: boolean; unityAliases?: ProjectUnityAliases['types']; annotate?: boolean } = {},
+): Diagnostic[] {
+  const project = options.project
+  let sharedTypes: SemanticTypeIndex | undefined
+  if (project && extraDecls === project.unit.decls && unit.decls.every(decl => project.declarations.has(decl))) {
+    const aliases = options.unityAliases
+    sharedTypes = project.typeIndexes.get(aliases)
+    if (!sharedTypes) {
+      let base = project.typeBase
+      if (base && aliases) {
+        // 旧别名配置可能和预置类型重名，沿用完整索引的成员映射顺序。
+        for (const name of aliases.keys()) {
+          if (!base.shapes.has(name)) continue
+          base = undefined
+          break
+        }
+      }
+      sharedTypes = { shapes: collectShapes(base ? extraDecls.slice(base.declarations) : extraDecls, aliases, base?.shapes) }
+      project.typeIndexes.set(aliases, sharedTypes)
+    }
+  }
+  const missingFunctions = project && unit.stmts.some(stmt => stmt.kind === 'localFunc' && !project.statements.has(stmt))
+  const shareFunctions = sharedTypes !== undefined && project?.unit === regionUnit && !missingFunctions
+  const region = typeof regionUnit === 'function' ? regionUnit : () => regionUnit
+  let regionEffects: Map<string, Set<number>> | undefined
   const ctx: Ctx = {
+    annotate: options.annotate !== false,
     diags: [], reported: new Set(), unity: options.unity === true,
-    shapes: collectShapes([...extraDecls, ...unit.decls]),
+    shapes: sharedTypes?.shapes ?? collectShapes([...extraDecls, ...unit.decls], options.unityAliases),
     funcs: new Map(),
+    sharedFuncs: shareFunctions ? sharedTypes?.functions : undefined,
     thisType: null,
     retType: null,
     nullVars: new Set(),
     nullFields: new Set(),
-    nullReturns: collectNullReturns(options.nullUnit ?? regionUnit),
-    nullParams,
+    inferenceRevision: 0,
+    nullReturns: project?.nullReturns ?? collectNullReturns(region()),
+    nullParams: semanticNullParams(unit, region, project),
     regionDepth: 0,
     regionVars: new Set(),
-    regionEffects: collectRegionEffects(regionUnit),
+    regionEffects: () => {
+      if (regionEffects) return regionEffects
+      const source = region()
+      regionEffects = project && project.unit === source
+        ? (project.regionEffects ??= collectRegionEffects(source))
+        : collectRegionEffects(source)
+      return regionEffects
+    },
     lambdaReturn: null,
     breakStack: [],
   }
-  const seenFuncs = new Map<string, { line: number; col: number; keys: string[]; hasDefaults: boolean }>()
-  const allStmts = [...extraFuncs, ...unit.stmts.filter((s) => !extraFuncs.includes(s))]
-  for (const s of allStmts) {
-    if (s.kind !== 'localFunc') continue
-    const sig = paramsOf(s.params, ctx)
-    if (sig === null) continue
-    const key = sigKey(sig)
-    const prev = seenFuncs.get(s.name)
-    if (prev !== undefined && prev.keys.includes(key)) {
-      err(ctx, `函数「${s.name}」重复定义`, s.line, s.col, '参数类型和参数个数都相同')
-      continue
+  if (!shareFunctions || !sharedTypes?.functions) {
+    const scoped = !Array.isArray(extraFuncs) && sharedTypes && !missingFunctions && registerScopedFunctions(extraFuncs, sharedTypes, ctx)
+    if (!scoped) {
+      const visible = Array.isArray(extraFuncs) ? extraFuncs : extraFuncs.visible()
+      const reusable = registerFunctions(shareFunctions ? visible : includeMissing(visible, unit.stmts), ctx)
+      // 默认值检查可能依赖调用方语境，含诊断的索引也逐文件重新核对。
+      if (shareFunctions && sharedTypes && reusable) sharedTypes.functions = new Map(ctx.funcs)
     }
-    if (prev !== undefined) {
-      prev.keys.push(key)
-    } else {
-      seenFuncs.set(s.name, { line: s.line, col: s.col, keys: [key], hasDefaults: sig.defaults.some((d) => d !== null) })
-    }
-    addFnSig(ctx, s.name, { ...sig, ret: resolveTypeRef(s.ret, ctx.shapes) ?? '无' })
   }
-  const top = new Map<string, Ty>()
+  const top = new ScopedBindings<Ty>()
   for (const s of unit.stmts) checkStmt(s, top, ctx)
   for (const d of unit.decls) checkDecl(d, ctx)
   return ctx.diags

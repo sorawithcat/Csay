@@ -1,13 +1,16 @@
 export const RUNTIME_REGEX_C = String.raw`
 /* 轻量正则：字面量、.、*、+、?、{m,n}、^、$、分组、分支、转义、字符类和前后查找。
-   字符类支持码点范围、\d、\w、\s 和常用 Unicode 属性类；分组只用于组合，不保存捕获结果。 */
+   字符类支持码点范围、\d、\w、\s 和常用 Unicode 属性类。捕获组使用单独的匹配状态。 */
 #define CSAY_RE_POS_MAX 2048
 #define CSAY_RE_CAP_MAX 16
+#define CSAY_RE_INLINE_POSITIONS 4
 
 typedef struct CsayReNode CsayReNode;
 typedef struct {
     int* a;
     int n;
+    int cap;
+    int small[CSAY_RE_INLINE_POSITIONS];
 } CsayRePos;
 
 struct CsayReNode {
@@ -451,15 +454,27 @@ static CsayReNode* csay_re_parse_alt(const char* p, int n, int* pi) {
     return left;
 }
 
+static const int* csay_re_pos_data(const CsayRePos* r) {
+    return r->a == NULL ? r->small : r->a;
+}
+
 static void csay_re_pos_push(CsayRePos* r, int v) {
     if (r->n >= CSAY_RE_POS_MAX) return;
-    for (int i = 0; i < r->n; i++) if (r->a[i] == v) return;
-    r->a[r->n++] = v;
+    int* data = r->a == NULL ? r->small : r->a;
+    for (int i = 0; i < r->n; i++) if (data[i] == v) return;
+    if (r->n == r->cap) {
+        r->cap *= 2;
+        int* expanded = (int*)csay_alloc(sizeof(int) * r->cap);
+        memcpy(expanded, data, sizeof(int) * r->n);
+        r->a = data = expanded;
+    }
+    data[r->n++] = v;
 }
 
 static void csay_re_pos_init(CsayRePos* r) {
-    r->a = (int*)csay_alloc(sizeof(int) * CSAY_RE_POS_MAX);
+    r->a = NULL;
     r->n = 0;
+    r->cap = CSAY_RE_INLINE_POSITIONS;
 }
 
 static void csay_re_positions(CsayReNode* node, const char* t, int tn, int ti, CsayRePos* out);
@@ -479,29 +494,31 @@ static void csay_re_positions_repeat(CsayReNode* node, const char* t, int tn, in
             for (int i = 0; i < levels[last].n; i++) {
                 CsayRePos tmp;
                 csay_re_pos_init(&tmp);
-                csay_re_positions(node->a, t, tn, levels[last].a[i], &tmp);
-                for (int j = 0; j < tmp.n; j++) csay_re_pos_push(&next, tmp.a[j]);
+                csay_re_positions(node->a, t, tn, csay_re_pos_data(&levels[last])[i], &tmp);
+                for (int j = 0; j < tmp.n; j++) csay_re_pos_push(&next, csay_re_pos_data(&tmp)[j]);
             }
             if (next.n == 0) break;
             levels[k] = next;
             last = k;
             /* 空匹配的重复不再产生新位置。 */
             int same = next.n == levels[k - 1].n;
-            for (int i = 0; same && i < next.n; i++) if (next.a[i] != levels[k - 1].a[i]) same = 0;
+            for (int i = 0; same && i < next.n; i++) {
+                if (csay_re_pos_data(&next)[i] != csay_re_pos_data(&levels[k - 1])[i]) same = 0;
+            }
             if (same) {
                 if (node->min > last) {
-                    for (int i = 0; i < levels[last].n; i++) csay_re_pos_push(out, levels[last].a[i]);
+                    for (int i = 0; i < levels[last].n; i++) csay_re_pos_push(out, csay_re_pos_data(&levels[last])[i]);
                 }
                 break;
             }
         }
         if (node->lazy) {
             for (int k = node->min; k <= last; k++) {
-                for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+                for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, csay_re_pos_data(&levels[k])[i]);
             }
         } else {
             for (int k = last; k >= node->min; k--) {
-                for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+                for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, csay_re_pos_data(&levels[k])[i]);
             }
             if (node->min == 0) csay_re_pos_push(out, ti);
         }
@@ -519,8 +536,8 @@ static void csay_re_positions_repeat(CsayReNode* node, const char* t, int tn, in
         for (int i = 0; i < levels[last].n; i++) {
             CsayRePos tmp;
             csay_re_pos_init(&tmp);
-            csay_re_positions(node->a, t, tn, levels[last].a[i], &tmp);
-            for (int j = 0; j < tmp.n; j++) csay_re_pos_push(&next, tmp.a[j]);
+            csay_re_positions(node->a, t, tn, csay_re_pos_data(&levels[last])[i], &tmp);
+            for (int j = 0; j < tmp.n; j++) csay_re_pos_push(&next, csay_re_pos_data(&tmp)[j]);
         }
         if (next.n == 0) break;
         levels[k] = next;
@@ -528,11 +545,11 @@ static void csay_re_positions_repeat(CsayReNode* node, const char* t, int tn, in
     }
     if (node->lazy) {
         for (int k = node->min; k <= last; k++) {
-            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, csay_re_pos_data(&levels[k])[i]);
         }
     } else {
         for (int k = last; k >= node->min; k--) {
-            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, levels[k].a[i]);
+            for (int i = 0; i < levels[k].n; i++) csay_re_pos_push(out, csay_re_pos_data(&levels[k])[i]);
         }
         if (node->min == 0) csay_re_pos_push(out, ti);
     }
@@ -551,8 +568,8 @@ static void csay_re_positions(CsayReNode* node, const char* t, int tn, int ti, C
         for (int i = 0; i < mid.n; i++) {
             CsayRePos tmp;
             csay_re_pos_init(&tmp);
-            csay_re_positions(node->b, t, tn, mid.a[i], &tmp);
-            for (int j = 0; j < tmp.n; j++) csay_re_pos_push(out, tmp.a[j]);
+            csay_re_positions(node->b, t, tn, csay_re_pos_data(&mid)[i], &tmp);
+            for (int j = 0; j < tmp.n; j++) csay_re_pos_push(out, csay_re_pos_data(&tmp)[j]);
         }
         return;
     }
@@ -608,7 +625,7 @@ static void csay_re_positions(CsayReNode* node, const char* t, int tn, int ti, C
             CsayRePos tmp;
             csay_re_pos_init(&tmp);
             csay_re_positions(node->a, t, tn, s, &tmp);
-            for (int i = 0; i < tmp.n; i++) if (tmp.a[i] == ti) { found = 1; break; }
+            for (int i = 0; i < tmp.n; i++) if (csay_re_pos_data(&tmp)[i] == ti) { found = 1; break; }
             if (found || s == ti) break;
             int l = csay_re_seq(t, tn, s);
             s += l > 0 ? l : 1;
@@ -633,6 +650,7 @@ typedef struct {
 typedef struct {
     CsayReState* a;
     int n;
+    int cap;
 } CsayReStates;
 
 #define CSAY_RE_STATE_MAX 4096
@@ -645,12 +663,19 @@ static void csay_re_caps_init(CsayReCaps* c) {
 }
 
 static void csay_re_states_init(CsayReStates* s) {
-    s->a = (CsayReState*)csay_alloc(sizeof(CsayReState) * CSAY_RE_STATE_MAX);
+    s->a = NULL;
     s->n = 0;
+    s->cap = 0;
 }
 
 static void csay_re_states_push(CsayReStates* s, int end, CsayReCaps* caps) {
     if (s->n >= CSAY_RE_STATE_MAX) return;
+    if (s->n == s->cap) {
+        s->cap = s->cap == 0 ? 1 : s->cap * 2;
+        CsayReState* expanded = (CsayReState*)csay_alloc(sizeof(CsayReState) * s->cap);
+        if (s->n > 0) memcpy(expanded, s->a, sizeof(CsayReState) * s->n);
+        s->a = expanded;
+    }
     s->a[s->n].end = end;
     s->a[s->n].caps = *caps;
     s->n++;
@@ -746,7 +771,7 @@ static void csay_re_match_node(CsayReNode* node, const char* t, int tn, CsayReSt
             CsayRePos tmp;
             csay_re_pos_init(&tmp);
             csay_re_positions(node->a, t, tn, s, &tmp);
-            for (int i = 0; i < tmp.n; i++) if (tmp.a[i] == in.end) { found = 1; break; }
+            for (int i = 0; i < tmp.n; i++) if (csay_re_pos_data(&tmp)[i] == in.end) { found = 1; break; }
             if (found || s == in.end) break;
             int l = csay_re_seq(t, tn, s);
             s += l > 0 ? l : 1;
@@ -759,27 +784,45 @@ static void csay_re_match_node(CsayReNode* node, const char* t, int tn, CsayReSt
     }
 }
 
-static CsayInt csay_regex_search(CsayStr text, CsayStr pat, CsayInt* endOut) {
-    CsayRegion* region = csay_region_begin();
-    int pi = 0;
-    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
-    int start = 0;
-    int found = -1;
-    while (start <= text.n) {
+typedef struct { int start; int end; } CsayReSpan;
+
+static int csay_re_next(CsayReNode* root, CsayStr text, int* cursor, CsayReSpan* span) {
+    int start = *cursor;
+    CsayRegion* region = csay_region_top;
+    CsayRegionMark mark = csay_region_mark(region);
+    while (start >= 0 && start <= text.n) {
         CsayRePos out;
         csay_re_pos_init(&out);
         csay_re_positions(root, text.p, (int)text.n, start, &out);
         if (out.n > 0) {
-            *endOut = out.a[0];
-            found = start;
-            break;
+            span->start = start;
+            span->end = csay_re_pos_data(&out)[0];
+            if (span->end > start) *cursor = span->end;
+            else if (start == text.n) *cursor = -1;
+            else *cursor = start + csay_re_seq(text.p, (int)text.n, start);
+            csay_region_rewind(region, mark);
+            return 1;
         }
+        csay_region_rewind(region, mark);
         if (start == text.n) break;
         int l = csay_re_seq(text.p, (int)text.n, start);
         start += l > 0 ? l : 1;
     }
+    *cursor = -1;
+    return 0;
+}
+
+static CsayInt csay_regex_search(CsayStr text, CsayStr pat, CsayInt* endOut) {
+    CsayRegion* region = csay_region_begin();
+    int pi = 0;
+    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
+    int cursor = 0;
+    CsayReSpan span;
+    int found = csay_re_next(root, text, &cursor, &span);
     csay_region_end(region);
-    return found;
+    if (!found) return -1;
+    *endOut = span.end;
+    return span.start;
 }
 
 static CsayBool csay_regex_match(CsayStr text, CsayStr pat) {
@@ -791,11 +834,7 @@ static CsayInt csay_regex_find(CsayStr text, CsayStr pat) {
     CsayInt end = 0;
     CsayInt at = csay_regex_search(text, pat, &end);
     if (at < 0) return -1;
-    CsayInt n = 0;
-    for (CsayInt i = 0; i < at; i++) {
-        if (((unsigned char)text.p[i] & 0xC0) != 0x80) n++;
-    }
-    return n;
+    return csay_utf8_len(csay_str(text.p, at));
 }
 
 static CsayStr csay_regex_match_text(CsayStr text, CsayStr pat) {
@@ -844,6 +883,7 @@ static CsayList* csay_regex_captures(CsayStr text, CsayStr pat) {
     CsayReCaps caps;
     csay_re_caps_init(&caps);
     int start = 0;
+    CsayRegionMark mark = csay_region_mark(region);
     while (start <= text.n) {
         CsayReState in;
         in.end = start;
@@ -857,6 +897,7 @@ static CsayList* csay_regex_captures(CsayStr text, CsayStr pat) {
             caps = out.a[0].caps;
             break;
         }
+        csay_region_rewind(region, mark);
         if (start == text.n) break;
         int l = csay_re_seq(text.p, (int)text.n, start);
         start += l > 0 ? l : 1;
@@ -874,112 +915,60 @@ static CsayList* csay_regex_captures(CsayStr text, CsayStr pat) {
     return list;
 }
 
-static CsayList* csay_regex_split(CsayStr text, CsayStr pat) {
-    CsayList* list = csay_list_new(sizeof(CsayStr));
-    CsayInt* spans = (CsayInt*)csay_alloc(sizeof(CsayInt) * 2 * (text.n + 1));
-    CsayInt count = 0;
-    CsayRegion* region = csay_region_begin();
+static CsayList* csay_re_all_spans(CsayStr text, CsayStr pat) {
     int pi = 0;
     CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
-    int start = 0;
-    while (start <= text.n) {
-        CsayRePos pos;
-        csay_re_pos_init(&pos);
-        csay_re_positions(root, text.p, (int)text.n, start, &pos);
-        if (pos.n > 0) {
-            int end = pos.a[0];
-            spans[count * 2] = start;
-            spans[count * 2 + 1] = end;
-            count++;
-            if (end > start) start = end;
-            else if (start == text.n) break;
-            else start += csay_re_seq(text.p, (int)text.n, start);
-        } else {
-            if (start == text.n) break;
-            int l = csay_re_seq(text.p, (int)text.n, start);
-            start += l > 0 ? l : 1;
-        }
-    }
-    csay_region_end(region);
+    CsayList* matches = csay_list_new(sizeof(CsayReSpan));
+    int cursor = 0;
+    CsayReSpan span;
+    while (csay_re_next(root, text, &cursor, &span)) csay_list_add(matches, &span);
+    return matches;
+}
+
+static CsayList* csay_regex_split(CsayStr text, CsayStr pat) {
+    CsayRegion* region = csay_region_begin();
+    CsayList* matches = csay_re_all_spans(text, pat);
+    const CsayReSpan* spans = (const CsayReSpan*)matches->data;
+    csay_region_top = region->prev;
+    CsayList* list = csay_list_new_with_capacity(sizeof(CsayStr), matches->len + 1);
     int last = 0;
-    for (CsayInt i = 0; i < count; i++) {
-        int at = spans[i * 2];
-        int end = spans[i * 2 + 1];
-        csay_list_push_str(list, csay_regex_slice(text, last, at));
-        last = end;
+    for (CsayInt i = 0; i < matches->len; i++) {
+        csay_list_push_str(list, csay_regex_slice(text, last, spans[i].start));
+        last = spans[i].end;
     }
     csay_list_push_str(list, csay_regex_slice(text, last, (int)text.n));
+    csay_region_end(region);
     return list;
 }
 
 static CsayList* csay_regex_match_all_text(CsayStr text, CsayStr pat) {
-    CsayList* list = csay_list_new(sizeof(CsayStr));
-    CsayInt* spans = (CsayInt*)csay_alloc(sizeof(CsayInt) * 2 * (text.n + 1));
-    CsayInt count = 0;
     CsayRegion* region = csay_region_begin();
-    int pi = 0;
-    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
-    int start = 0;
-    while (start <= text.n) {
-        CsayRePos pos;
-        csay_re_pos_init(&pos);
-        csay_re_positions(root, text.p, (int)text.n, start, &pos);
-        if (pos.n > 0) {
-            int end = pos.a[0];
-            spans[count * 2] = start;
-            spans[count * 2 + 1] = end;
-            count++;
-            if (end > start) start = end;
-            else if (start == text.n) break;
-            else start += csay_re_seq(text.p, (int)text.n, start);
-        } else {
-            if (start == text.n) break;
-            int l = csay_re_seq(text.p, (int)text.n, start);
-            start += l > 0 ? l : 1;
-        }
+    CsayList* matches = csay_re_all_spans(text, pat);
+    const CsayReSpan* spans = (const CsayReSpan*)matches->data;
+    csay_region_top = region->prev;
+    CsayList* list = csay_list_new_with_capacity(sizeof(CsayStr), matches->len);
+    for (CsayInt i = 0; i < matches->len; i++) {
+        csay_list_push_str(list, csay_regex_slice(text, spans[i].start, spans[i].end));
     }
     csay_region_end(region);
-    for (CsayInt i = 0; i < count; i++) {
-        CsayInt at = spans[i * 2];
-        CsayInt n = spans[i * 2 + 1] - at;
-        char* p = (char*)csay_alloc(n + 1);
-        memcpy(p, text.p + at, (size_t)n);
-        p[n] = 0;
-        csay_list_push_str(list, csay_str(p, n));
-    }
     return list;
 }
 
 static CsayList* csay_regex_find_all(CsayStr text, CsayStr pat) {
-    CsayList* list = csay_list_new(sizeof(CsayInt));
-    CsayInt* hits = (CsayInt*)csay_alloc(sizeof(CsayInt) * (text.n + 1));
-    CsayInt count = 0;
     CsayRegion* region = csay_region_begin();
-    int pi = 0;
-    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
-    int start = 0;
-    while (start <= text.n) {
-        CsayRePos pos;
-        csay_re_pos_init(&pos);
-        csay_re_positions(root, text.p, (int)text.n, start, &pos);
-        if (pos.n > 0) {
-            CsayInt n = 0;
-            for (CsayInt i = 0; i < start; i++) {
-                if (((unsigned char)text.p[i] & 0xC0) != 0x80) n++;
-            }
-            hits[count++] = n;
-            int end = pos.a[0];
-            if (end > start) start = end;
-            else if (start == text.n) break;
-            else start += csay_re_seq(text.p, (int)text.n, start);
-        } else {
-            if (start == text.n) break;
-            int l = csay_re_seq(text.p, (int)text.n, start);
-            start += l > 0 ? l : 1;
-        }
+    CsayList* matches = csay_re_all_spans(text, pat);
+    const CsayReSpan* spans = (const CsayReSpan*)matches->data;
+    csay_region_top = region->prev;
+    CsayList* list = csay_list_new_with_capacity(sizeof(CsayInt), matches->len);
+    int previous = 0;
+    CsayInt index = 0;
+    for (CsayInt i = 0; i < matches->len; i++) {
+        int start = spans[i].start;
+        index += csay_utf8_len(csay_str(text.p + previous, start - previous));
+        csay_list_push_int(list, index);
+        previous = start;
     }
     csay_region_end(region);
-    for (CsayInt i = 0; i < count; i++) csay_list_push_int(list, hits[i]);
     return list;
 }
 
@@ -1002,53 +991,29 @@ static CsayStr csay_regex_replace(CsayStr text, CsayStr pat, CsayStr rep) {
 }
 
 static CsayStr csay_regex_replace_all(CsayStr text, CsayStr pat, CsayStr rep) {
-    CsayInt* starts = (CsayInt*)csay_alloc(sizeof(CsayInt) * (text.n + 1));
-    CsayInt* ends = (CsayInt*)csay_alloc(sizeof(CsayInt) * (text.n + 1));
-    CsayInt count = 0;
-    CsayInt total = text.n;
     CsayRegion* region = csay_region_begin();
-    int pi = 0;
-    CsayReNode* root = csay_re_parse_alt(pat.p, (int)pat.n, &pi);
-    int start = 0;
-    while (start <= text.n) {
-        int ms = start;
-        CsayRePos pos;
-        int found = 0;
-        while (ms <= text.n) {
-            csay_re_pos_init(&pos);
-            csay_re_positions(root, text.p, (int)text.n, ms, &pos);
-            if (pos.n > 0) {
-                found = 1;
-                break;
-            }
-            if (ms == text.n) break;
-            int step = csay_re_seq(text.p, (int)text.n, ms);
-            ms += step > 0 ? step : 1;
-        }
-        if (!found) break;
-        starts[count] = ms;
-        ends[count] = pos.a[0];
-        count++;
-        total += rep.n - (pos.a[0] - ms);
-        if (pos.a[0] > ms) start = pos.a[0];
-        else if (ms == text.n) break;
-        else start = ms + csay_re_seq(text.p, (int)text.n, ms);
+    CsayList* matches = csay_re_all_spans(text, pat);
+    const CsayReSpan* spans = (const CsayReSpan*)matches->data;
+    CsayInt total = text.n;
+    for (CsayInt i = 0; i < matches->len; i++) {
+        total += rep.n - (spans[i].end - spans[i].start);
     }
-    csay_region_end(region);
+    csay_region_top = region->prev;
     char* out = (char*)csay_alloc(total + 1);
     CsayInt ci = 0;
     CsayInt oi = 0;
-    for (CsayInt i = 0; i < count; i++) {
-        CsayInt len = starts[i] - ci;
+    for (CsayInt i = 0; i < matches->len; i++) {
+        CsayInt len = spans[i].start - ci;
         memcpy(out + oi, text.p + ci, (size_t)len);
         oi += len;
         memcpy(out + oi, rep.p, (size_t)rep.n);
         oi += rep.n;
-        ci = ends[i];
+        ci = spans[i].end;
     }
     memcpy(out + oi, text.p + ci, (size_t)(text.n - ci));
     oi += text.n - ci;
     out[oi] = 0;
+    csay_region_end(region);
     return csay_str(out, oi);
 }
 `;

@@ -485,17 +485,15 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 34px 0; }
 .code::-webkit-scrollbar-corner { background: var(--bg-gutter); }
 
 /* 语法着色 */
-.hl .kw-t { color: #4ec9b0; }
-.hl .kw-d { color: #d2a8ff; }
-.hl .kw-m { color: #ff7b72; }
-.hl .kw-c { color: #ff7b72; }
-.hl .kw-x { color: #d2a8ff; }
-.hl .lit  { color: #79c0ff; }
-.hl .str  { color: #a5d6ff; }
-.hl .num  { color: #79c0ff; }
-.hl .com  { color: #6e7781; font-style: italic; }
-.hl .fn   { color: #dcdcaa; }
-.hl .id   { color: #c9d1d9; }
+.cm-s-csay .cm-type { color: #4ec9b0; }
+.cm-s-csay :is(.cm-def, .cm-atom) { color: #d2a8ff; }
+.cm-s-csay :is(.cm-modifier, .cm-keyword) { color: #ff7b72; }
+.cm-s-csay .cm-string { color: #a5d6ff; }
+.cm-s-csay .cm-number { color: #79c0ff; }
+.cm-s-csay .cm-comment { color: #6e7781; font-style: italic; }
+.cm-s-csay .cm-function { color: #dcdcaa; }
+.cm-s-csay .cm-variable { color: #c9d1d9; }
+.cm-s-csay .cm-interpolation { color: #e3b341; }
 
 .output {
   background: #0b1016;
@@ -518,6 +516,16 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 34px 0; }
 }
 .output.bad .output-body { color: #ff9b91; }
 .output.bad .output-head { color: #c98680; }
+.output-input:not([hidden]) { display: flex; gap: 6px; padding: 0 16px 12px; }
+.output-input input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-code);
+  color: var(--text);
+  font: inherit;
+}
 
 /* ---------- 静态代码 ---------- */
 
@@ -541,6 +549,9 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 34px 0; }
   font: var(--code-size)/var(--code-line) var(--code-font);
   overflow-x: auto;
 }
+
+.doc-prompt > .code-static { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.doc-prompt > .tool { padding: 0 10px; }
 
 
 /* ---------- 翻页 / 侧箭头 / 页脚 ---------- */

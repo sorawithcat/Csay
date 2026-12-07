@@ -1,16 +1,18 @@
 // Csay 文档页：把 docs/手册/ 下的 Markdown 渲染成带分类、编号和可编辑示例的文档。
 // 只处理本站用到的 Markdown 子集，不引第三方依赖。
 
-import { readFileSync, readdirSync } from 'node:fs'
+import { watch } from 'node:fs'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import csayHighlight from './editor/csay-highlight.cjs'
+
+const { highlightCsay } = csayHighlight
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DOCS_DIR = join(ROOT, 'docs', '手册')
 const CONTENTS_PATH = join(DOCS_DIR, '00-导读.md')
 const REFERENCE_FILES = ['语言规范.md', 'EBNF与词法-v1.md', '未来计划.md']
-const CSS_PATH = join(ROOT, 'tools', 'docs.css')
-const JS_PATH = join(ROOT, 'tools', 'docs.js')
 
 const escapeHtml = (s) =>
   String(s)
@@ -43,7 +45,13 @@ function inline(text, resolveHref) {
     const target = resolveHref ? resolveHref(href) : href
     return '<a href="' + target + '">' + label + '</a>'
   })
-  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => '<code>' + escapeHtml(codes[Number(i)]) + '</code>')
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => {
+    const code = codes[Number(i)]
+    const escaped = escapeHtml(code)
+    const highlighted = code.includes('{') && /["“＂]/.test(code) ? highlightCsay(code, true) : escaped
+    const style = highlighted !== escaped ? ' class="cm-s-csay"' : ''
+    return '<code' + style + '>' + highlighted + '</code>'
+  })
   return s
 }
 
@@ -72,20 +80,26 @@ function demoBlock(code, title, number) {
     '<div class="editor">' +
     '<div class="gutter" aria-hidden="true">' + gutterNumbers(lineCount) + '</div>' +
     '<div class="codewrap">' +
-    '<pre class="hl" aria-hidden="true"></pre>' +
+    '<pre class="hl cm-s-csay" aria-hidden="true"></pre>' +
     '<textarea class="code" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" rows="' + lineCount + '">' +
     escapeHtml(body) +
     '</textarea>' +
     '</div>' +
     '</div>' +
-    '<div class="output" hidden><div class="output-head">输出</div><pre class="output-body"></pre></div>' +
+    '<div class="output" hidden><div class="output-head">输出</div><pre class="output-body"></pre>' +
+    '<form class="output-input" hidden><input type="text" aria-label="程序输入" placeholder="程序输入" autocomplete="off">' +
+    '<button type="submit" class="tool">发送</button><button type="button" class="tool eof">结束输入</button>' +
+    '<button type="button" class="tool stop">停止</button></form></div>' +
     '</div>'
   )
 }
 
 function staticBlock(code, lang) {
-  return '<pre class="code-static' + (lang ? ' lang-' + escapeHtml(lang) : '') + '"><code>' +
-    escapeHtml(code.replace(/\n+$/, '')) + '</code></pre>'
+  const body = code.replace(/\n+$/, '')
+  const language = lang ? ' lang-' + escapeHtml(lang) : ''
+  const style = lang === 'csay' ? ' cm-s-csay' : ''
+  return '<pre class="code-static' + language + style + '"><code>' +
+    (style ? highlightCsay(body) : escapeHtml(body)) + '</code></pre>'
 }
 
 function splitRow(row) {
@@ -192,6 +206,9 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true, p
         out.push(staticBlock(text, 'csay'))
       } else if (lang === 'csay-static') {
         out.push(staticBlock(text, 'csay'))
+      } else if (lang === 'prompt') {
+        out.push('<div class="doc-prompt"><button class="tool" type="button" data-copy-prompt>复制提示词</button>' +
+          staticBlock(text, 'prompt') + '</div>')
       } else if (lang === 'text') {
         // 运行结果由演示的输出面板展示，不再重复渲染静态结果块
       } else {
@@ -297,8 +314,7 @@ export function renderMarkdownPreview(source, file) {
   return renderMarkdown(source, '', resolveHref, false, true).html
 }
 
-function parseDoc(path, groupFallback, kind) {
-  const raw = readFileSync(path, 'utf8')
+function parseDoc(raw, path, groupFallback, kind) {
   const groupMatch = raw.match(/^<!--\s*(?:分类|分组)[:：]\s*(.*?)\s*-->/m)
   const titleMatch = raw.match(/^#\s+(.+)$/m)
   const body = raw
@@ -346,39 +362,96 @@ function orderChapters(docs) {
   return [...ordered.values(), ...unlisted]
 }
 
+let docsSnapshot
+let lastDocsScan = 0
+let docsChanged = true
+let docsWatcher
+let docsScan
 function loadChapters() {
+  if (docsScan) return docsScan
+  const now = Date.now()
+  if (docsSnapshot && !docsChanged && now - lastDocsScan < (docsWatcher ? 30_000 : 1000)) return docsSnapshot
+  if (!docsWatcher) {
+    try {
+      docsWatcher = watch(join(ROOT, 'docs'), { recursive: true, persistent: false }, () => { docsChanged = true })
+      docsWatcher.on('error', () => {
+        docsWatcher.close()
+        docsWatcher = undefined
+        docsChanged = true
+      })
+    } catch {
+      // 文件系统不支持通知时，沿用定时复查。
+    }
+  }
+  docsChanged = false
+  docsScan = scanChapters(now).catch((error) => {
+    docsChanged = true
+    throw error
+  }).finally(() => { docsScan = undefined })
+  return docsScan
+}
+
+async function scanChapters(now) {
   let paths
   try {
-    paths = readdirSync(DOCS_DIR, { recursive: true, withFileTypes: true })
+    paths = (await readdir(DOCS_DIR, { recursive: true, withFileTypes: true }))
       .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
       .map((entry) => join(entry.parentPath, entry.name))
-  } catch {
-    return []
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    paths = []
   }
-  const docs = paths.map((path) => parseDoc(path, '其他', path === CONTENTS_PATH ? 'reference' : 'tutorial'))
+  const files = paths.map((path) => ({ path, group: '其他', kind: path === CONTENTS_PATH ? 'reference' : 'tutorial' }))
   for (const file of REFERENCE_FILES) {
-    const path = join(ROOT, 'docs', file)
-    try {
-      docs.push(parseDoc(path, '参考', 'reference'))
-    } catch {}
+    files.push({ path: join(ROOT, 'docs', file), group: '参考', kind: 'reference' })
   }
-
-  const ordered = orderChapters(docs)
-  const byPath = new Map(docs.map((doc) => [doc.path, doc]))
-  const tutorialOrder = new Map(ordered.filter((doc) => doc.kind === 'tutorial').map((doc, i) => [doc, i + 1]))
-  return ordered.map((doc) => {
-    const directory = dirname(doc.path)
-    const resolveHref = (href) => {
-      if (/^(https?:|mailto:|#|\/)/.test(href)) return href
-      const [rawPath, hash] = href.split('#')
-      const target = byPath.get(resolve(directory, decodeURIComponent(rawPath)))
-      if (!target) return href
-      return chapterHref(target) + (hash ? '#' + hash : '')
+  const docs = []
+  for (let offset = 0; offset < files.length; offset += 16) {
+    const batch = await Promise.all(files.slice(offset, offset + 16).map(async ({ path, group, kind }) => {
+      try {
+        const metadata = await stat(path)
+        if (!metadata.isFile()) return
+        const sourceStamp = `${metadata.mtimeMs}:${metadata.ctimeMs}:${metadata.size}`
+        const previous = docsSnapshot?.byPath.get(path)
+        if (previous?.sourceStamp === sourceStamp) return previous
+        return { ...parseDoc(await readFile(path, 'utf8'), path, group, kind), sourceStamp }
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
+    }))
+    for (const doc of batch) if (doc) docs.push(doc)
+  }
+  const stamp = JSON.stringify(docs.map(({ path, sourceStamp }) => [path, sourceStamp]))
+  if (docsSnapshot?.stamp !== stamp) {
+    const chapters = orderChapters(docs)
+    let tutorialNumber = 0
+    for (const chapter of chapters) {
+      chapter.number = chapter.kind === 'tutorial' ? String(++tutorialNumber) : ''
+      chapter.rendered = undefined
+      chapter.page = undefined
     }
-    const number = doc.kind === 'tutorial' ? String(tutorialOrder.get(doc)) : ''
-    const rendered = renderMarkdown(doc.body, number, resolveHref, doc.kind === 'tutorial')
-    return { ...doc, number, html: rendered.html, sections: rendered.sections }
-  })
+    docsSnapshot = { stamp, revision: now, chapters, byPath: new Map(docs.map((doc) => [doc.path, doc])) }
+  }
+  lastDocsScan = now
+  return docsSnapshot
+}
+
+function renderChapter(chapter, byPath) {
+  const directory = dirname(chapter.path)
+  const resolveHref = (href) => {
+    if (/^(https?:|mailto:|#|\/)/.test(href)) return href
+    const [rawPath, hash] = href.split('#')
+    const target = byPath.get(resolve(directory, decodeURIComponent(rawPath)))
+    if (!target) return href
+    return chapterHref(target) + (hash ? '#' + hash : '')
+  }
+  return renderMarkdown(chapter.body, chapter.number, resolveHref, chapter.kind === 'tutorial')
+}
+
+export async function docsSearchIndex() {
+  const snapshot = await loadChapters()
+  return snapshot.searchIndex ??= JSON.stringify(snapshot.chapters.map((chapter) =>
+    [chapterHref(chapter), (chapter.title + ' ' + chapter.body).toLowerCase()]))
 }
 
 function chapterHref(chapter) {
@@ -390,8 +463,8 @@ function sectionLink(section) {
     (section.num ? '<span class="sec-no">' + section.num + '</span>' : '') + escapeHtml(section.title) + '</a>'
 }
 
-export function renderDocsPage(chapterId) {
-  const chapters = loadChapters()
+export async function renderDocsPage(chapterId) {
+  const { chapters, byPath, revision } = await loadChapters()
   if (!chapters.length) {
     return '<!doctype html><meta charset="utf-8"><title>Csay 文档</title>' +
       '<body style="font-family:sans-serif;padding:40px"><h1>文档还没有内容</h1>' +
@@ -404,18 +477,17 @@ export function renderDocsPage(chapterId) {
     if (index < 0) return null
   }
   const chapter = chapters[index]
+  if (chapter.page) return chapter.page
+  const rendered = chapter.rendered ??= renderChapter(chapter, byPath)
   const prev = index > 0 ? chapters[index - 1] : null
   const next = index < chapters.length - 1 ? chapters[index + 1] : null
   const docLabel = (c) => c.number ? c.number + '. ' + c.title : c.title
 
   const side = chapters.map((c, i) => {
-    const searchText = escapeHtml(
-      c.title + ' ' + c.sections.map((s) => s.title).join(' ') + ' ' + c.body
-    )
-    let html = '<a class="side-link' + (i === index ? ' on' : '') + '" href="' + chapterHref(c) + '" data-search="' + searchText + '">' +
+    let html = '<a class="side-link' + (i === index ? ' on' : '') + '" href="' + chapterHref(c) + '">' +
       (c.number ? '<span class="side-no">' + c.number + '.</span>' : '') + escapeHtml(c.title) + '</a>'
-    if (i === index && c.path !== CONTENTS_PATH && c.sections.length) {
-      html += '<div class="side-sections">' + c.sections.map(sectionLink).join('') + '</div>'
+    if (i === index && c.path !== CONTENTS_PATH && rendered.sections.length) {
+      html += '<div class="side-sections">' + rendered.sections.map(sectionLink).join('') + '</div>'
     }
     return html
   }).reduce((acc, html, i) => {
@@ -425,9 +497,6 @@ export function renderDocsPage(chapterId) {
     }
     return acc + html
   }, '')
-
-  const css = readFileSync(CSS_PATH, 'utf8')
-  const js = readFileSync(JS_PATH, 'utf8')
 
   const pager = '<nav class="pager">' +
     (prev
@@ -440,10 +509,10 @@ export function renderDocsPage(chapterId) {
       : '<span class="empty"></span>') +
     '</nav>'
 
-  return '<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n' +
+  return chapter.page = '<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n' +
     '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
     '<title>' + escapeHtml(docLabel(chapter)) + ' - Csay 文档</title>\n' +
-    '<style>\n' + css + '\n</style>\n</head>\n<body>\n' +
+    '<link rel="stylesheet" href="/docs-assets/docs.css">\n</head>\n<body>\n' +
     '<header class="topbar">' +
     '<button class="menu-btn" id="menu-btn" type="button" aria-label="打开目录">☰</button>' +
     '<a class="brand" href="/docs">Csay<span>文档</span></a>' +
@@ -451,16 +520,18 @@ export function renderDocsPage(chapterId) {
     '<nav class="topnav"><a href="/" target="_blank" rel="noopener">编辑器</a></nav>' +
     '</header>' +
     '<div class="layout">' +
-    '<aside class="sidebar" id="sidebar"><div class="side-title">文档目录</div>' +
+    '<aside class="sidebar" id="sidebar" data-docs-revision="' + revision + '"><div class="side-title">文档目录</div>' +
     '<div class="side-search"><input id="doc-search" type="search" placeholder="搜索页面或小节…" autocomplete="off"></div>' + side + '</aside>' +
     '<div class="side-mask" id="side-mask"></div>' +
     '<main class="doc-main">' +
     '<div class="doc-crumb">Csay 文档 <span>/</span> ' + escapeHtml(chapter.group) + '</div>' +
     '<h1>' + (chapter.number ? '<span class="h1-no">' + chapter.number + '.</span>' : '') + escapeHtml(chapter.title) + '</h1>' +
-    '<div class="doc-body">' + chapter.html + '</div>' +
+    '<div class="doc-body">' + rendered.html + '</div>' +
     pager +
     '</main>' +
     '</div>' +
-    '<script>\n' + js + '\n</script>\n' +
+    '<script src="/editor/lexical-rules.cjs"></script>\n' +
+    '<script src="/editor/csay-highlight.cjs"></script>\n' +
+    '<script src="/docs-assets/docs.js"></script>\n' +
     '</body>\n</html>'
 }

@@ -5,14 +5,16 @@
 //   所有函数并入语句区，顶层变量和主文件一样提升为全局变量
 // 重复引用会去重；同名类型不做冲突检查（教学规模用不上）。
 
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, statSync, type BigIntStats } from 'node:fs'
 import { resolve, dirname, basename, relative } from 'node:path'
 import { parse } from './parser.ts'
-import { checkNames, collectNames, checkTypeVisibility } from './checker.ts'
-import { checkSemantics, collectNullArgs } from './semantics.ts'
+import { createDependencyCache } from './source-cache.ts'
+import { checkNames, collectNames, checkTypeVisibility, type NameLookup } from './checker.ts'
+import { checkSemantics, prepareSemanticProject } from './semantics.ts'
 import { inferGenericArgs } from './generic-infer.ts'
 import { expandMethodGenerics, MethodGenericError } from './method-generics.ts'
 import { UNITY_PRELUDE } from './unity-prelude.ts'
+import { readUnityAliases, UnityAliasError, type ProjectUnityAliases } from './unity-aliases.ts'
 import { BUILTIN_FUNCTION_NAMES } from './stdlib.ts'
 import type { CompilationUnit, Decl, Stmt } from './ast.ts'
 import type { Diagnostic } from './token.ts'
@@ -28,17 +30,22 @@ export interface Loaded {
   diags: Diagnostic[]
   /** Unity 预置声明；未启用 Unity 时为空 */
   preludeUnit?: CompilationUnit
+  unityAliases?: ProjectUnityAliases['types']
 }
 
 export interface LoadOptions {
   /** 注入 Unity 常用对象声明；仅 C# Unity 后端使用。 */
   unity?: boolean
-  /** 在读取每个源文件前记录编译所用的输入。 */
-  beforeRead?: (path: string) => void
+  /** 批量生成时复用只读的 Unity 内置预置声明。 */
+  unityPrelude?: CompilationUnit
+  /** 在读取输入文件前记录编译所用的输入。 */
+  beforeRead?: (path: string, kind: 'source' | 'unity-aliases') => void
   trackSources?: boolean
   quickFixes?: boolean
   /** 编辑器中的依赖缓冲区。未提供的路径仍从磁盘读取。 */
   sourceOverride?: (path: string) => string | undefined
+  /** 批量构建可复用依赖的解析结果，每次返回独立的语法树和诊断。 */
+  parseDependency?: (path: string, source: string) => ReturnType<typeof parse>
 }
 
 function trackSource(node: unknown, file: string): void {
@@ -59,10 +66,7 @@ function withoutBom(src: string): string {
 
 /** 引 的路径相对当前文件；不带扩展名时补 .csay。 */
 export function resolveImport(from: string, name: string): string {
-  const dir = dirname(from)
-  if (name.endsWith('.csay')) return resolve(dir, name)
-  if (name.includes('/') || name.includes('\\')) return resolve(dir, name + '.csay')
-  return resolve(dir, name + '.csay')
+  return resolve(dirname(from), name.endsWith('.csay') ? name : name + '.csay')
 }
 
 export function loadProgram(entryPath: string, options: LoadOptions = {}): Loaded {
@@ -72,6 +76,14 @@ export function loadProgram(entryPath: string, options: LoadOptions = {}): Loade
 /** 与 loadProgram 相同，但入口文件用调用方提供的文本（用于编辑器的未保存缓冲区）。 */
 export function loadProgramSource(entryPath: string, source: string, options: LoadOptions = {}): Loaded {
   return loadProgramInternal(entryPath, source, options)
+}
+
+let editorUnityPrelude: CompilationUnit | undefined
+const editorDependencies = createDependencyCache(1024, true)
+
+function dependencyStamp(path: string): BigIntStats | undefined {
+  try { return statSync(path, { bigint: true, throwIfNoEntry: false }) }
+  catch { return undefined }
 }
 
 function loadProgramInternal(entryPath: string, entrySource?: string, options: LoadOptions = {}): Loaded {
@@ -85,17 +97,32 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
   const extDecls: Decl[] = []
   const extFuncs: Stmt[] = []
   const depTop: Stmt[] = []
-  const prelude = options.unity === true ? parse(UNITY_PRELUDE).unit : null
+  const prelude = options.unity !== true ? null : options.unityPrelude ?? (entrySource !== undefined && options.quickFixes
+    ? (editorUnityPrelude ??= parse(UNITY_PRELUDE).unit)
+    : parse(UNITY_PRELUDE).unit)
+  let aliases: ProjectUnityAliases | undefined
+  if (options.unity) {
+    try { aliases = readUnityAliases(entry, path => options.beforeRead?.(path, 'unity-aliases')) }
+    catch (error) {
+      if (!(error instanceof UnityAliasError)) throw error
+      diags.push({ severity: 'error', line: 1, col: 1, file: basename(error.file), filePath: error.file, message: error.message })
+    }
+  }
 
-  function loadOne(path: string, isEntry: boolean): CompilationUnit | null {
+  function loadOne(path: string, isEntry: boolean, diskStamp?: BigIntStats): CompilationUnit | null {
     if (seen.has(path)) return cache.get(path) ?? null
     seen.add(path)
     files.push(path)
 
     let src: string
+    let cachedDiskSource = false
     try {
-      options.beforeRead?.(path)
-      src = withoutBom(isEntry && entrySource !== undefined ? entrySource : options.sourceOverride?.(path) ?? readFileSync(path, 'utf8'))
+      options.beforeRead?.(path, 'source')
+      const supplied = isEntry && entrySource !== undefined ? entrySource : options.sourceOverride?.(path)
+      cachedDiskSource = supplied === undefined && diskStamp !== undefined
+      src = withoutBom(supplied ?? (cachedDiskSource
+        ? editorDependencies.read(path, diskStamp).source
+        : readFileSync(path, 'utf8')))
     } catch {
       diags.push({
         severity: 'error', line: 1, col: 1, file: isEntry ? undefined : basename(path), filePath: path,
@@ -106,7 +133,18 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     }
 
     diagnosticSources?.set(path, src)
-    const { unit, diags: d } = parse(src, options.quickFixes, options.quickFixes)
+    const parseDependency = cachedDiskSource ? editorDependencies.parseDependency : options.parseDependency
+    const { unit, diags: d } = !isEntry && parseDependency && (cachedDiskSource || !options.quickFixes)
+      ? parseDependency(path, src) : parse(src, options.quickFixes, options.quickFixes)
+    function checkAliasConflicts(decls: Decl[]): void {
+      for (const decl of decls) {
+        if (decl.kind === 'namespace') checkAliasConflicts(decl.decls)
+        else if (aliases?.types.has(decl.name)) {
+          d.push({ severity: 'error', line: decl.line, col: decl.col, message: `类型「${decl.name}」与 Unity 中文别名同名` })
+        }
+      }
+    }
+    if (aliases?.types.size) checkAliasConflicts(unit.decls)
     cache.set(path, unit)
     if (d.length > 0) {      for (const x of d) {
         diags.push({ ...x, file: isEntry ? undefined : basename(path), filePath: path })
@@ -122,7 +160,9 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     // 先递归处理依赖，保证被引文件排在被引者前面
     for (const directive of unit.usings) {
       const dep = resolveImport(path, directive.path)
-      if (!existsSync(dep)) {
+      if (seen.has(dep)) continue
+      const diskStamp = options.quickFixes ? dependencyStamp(dep) : undefined
+      if (options.quickFixes ? diskStamp === undefined : !existsSync(dep)) {
         diags.push({
           severity: 'error', line: directive.line, col: directive.col, file: basename(path), filePath: path,
           message: `引「${directive.path}」找不到对应文件`,
@@ -131,12 +171,12 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
         })
         continue
       }
-      loadOne(dep, false)
+      loadOne(dep, false, diskStamp)
     }
 
     if (!isEntry) {
       // 后序压入：依赖的顶层语句先于引用者执行。
-      depTop.push(...unit.stmts.filter((s) => !isFunc(s)))
+      for (const stmt of unit.stmts) if (!isFunc(stmt)) depTop.push(stmt)
     }
     return unit
   }
@@ -154,69 +194,84 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
       const allDecls: Decl[] = []
       const allFuncs: Stmt[] = []
       const allTop: Stmt[] = []
-      const declOwner = new Map<Decl, string>()
-      const funcOwner = new Map<Stmt, string>()
-      const privateNames = new Map<string, Set<string>>()
+      const privateDeclOwners = new Map<Decl, string>()
+      const privateFuncOwners = new Map<Stmt, string>()
+      const privateNames = new Map<string, string | null>()
+      const privateTypeNames = new Map<string, string | null>()
       const publicNames = new Set<string>()
+      const markPrivate = (owners: Map<string, string | null>, file: string, name: string): void => {
+        const owner = owners.get(name)
+        // null 表示多个文件声明了同名的私有符号。
+        if (owner !== file) owners.set(name, owner === undefined ? file : null)
+      }
+      const privateElsewhere = (owners: Map<string, string | null>, file: string, name: string): boolean => {
+        const owner = owners.get(name)
+        return owner !== undefined && owner !== file
+      }
       const isPrivateFunc = (s: Stmt): boolean =>
         s.kind === 'localFunc' && (s.modifiers ?? []).includes('私有')
       const isPrivateDecl = (d: Decl): boolean =>
         'modifiers' in d && d.modifiers.includes('私有')
+      const registerDecl = (file: string, decl: Decl): void => {
+        allDecls.push(decl)
+        if (isPrivateDecl(decl)) {
+          privateDeclOwners.set(decl, file)
+          markPrivate(privateTypeNames, file, decl.name)
+        }
+      }
       const registerFunc = (file: string, f: Extract<Stmt, { kind: 'localFunc' }>): void => {
         allFuncs.push(f)
-        funcOwner.set(f, file)
         allNames.add(f.name)
         if (isPrivateFunc(f)) {
-          const names = privateNames.get(file) ?? new Set<string>()
-          names.add(f.name)
-          privateNames.set(file, names)
+          privateFuncOwners.set(f, file)
+          markPrivate(privateNames, file, f.name)
         } else publicNames.add(f.name)
       }
       if (prelude !== null) {
         collectNames(prelude.stmts, allNames)
-        for (const d of prelude.decls) {
-          allDecls.push(d)
-          declOwner.set(d, '<prelude>')
+        for (const d of [...prelude.decls, ...(aliases?.declarations ?? [])]) {
+          registerDecl('<prelude>', d)
           allNames.add(d.name)
           publicNames.add(d.name)
         }
         for (const f of prelude.stmts.filter(isFunc)) {
           allFuncs.push(f)
-          funcOwner.set(f, '<prelude>')
+          if (isPrivateFunc(f)) privateFuncOwners.set(f, '<prelude>')
           publicNames.add(f.name)
         }
       }
       for (const [file, u] of cache) {
         collectNames(u.stmts.filter((s) => !isFunc(s) || !s.typeParams?.length), allNames)
         for (const ud of u.decls) {
-          allDecls.push(ud)
-          declOwner.set(ud, file)
+          registerDecl(file, ud)
           if (ud.kind === 'class' || ud.kind === 'struct' || ud.kind === 'interface' || ud.kind === 'enum') allNames.add(ud.name)
-          if (isPrivateDecl(ud)) {
-            const set = privateNames.get(file) ?? new Set<string>()
-            set.add(ud.name)
-            privateNames.set(file, set)
+          if (privateDeclOwners.has(ud)) {
+            markPrivate(privateNames, file, ud.name)
           } else {
             publicNames.add(ud.name)
           }
         }
-        for (const f of u.stmts.filter(isFunc)) {
-          if (!f.typeParams?.length) registerFunc(file, f)
+        for (const stmt of u.stmts) {
+          if (!isFunc(stmt)) allTop.push(stmt)
+          else if (!stmt.typeParams?.length) registerFunc(file, stmt)
         }
-        allTop.push(...u.stmts.filter((s) => !isFunc(s)))
       }
-      const namesFor = (file: string): Set<string> => {
-        const out = new Set(allNames)
-        for (const [owner, names] of privateNames) {
-          if (owner === file) continue
-          for (const name of names) if (!publicNames.has(name)) out.delete(name)
+      const namesFor = (file: string): NameLookup => {
+        if (privateNames.size === 0) return allNames
+        const visible = (name: string): boolean => !privateElsewhere(privateNames, file, name) || publicNames.has(name)
+        return {
+          has: (name) => allNames.has(name) && visible(name),
+          *[Symbol.iterator]() {
+            for (const name of allNames) if (visible(name)) yield name
+          },
         }
-        return out
       }
       const declsFor = (file: string): Decl[] =>
-        allDecls.filter((d) => !isPrivateDecl(d) || declOwner.get(d) === file)
+        privateNames.size === 0 || privateDeclOwners.size === 0 ? allDecls
+          : allDecls.filter((decl) => !privateDeclOwners.has(decl) || privateDeclOwners.get(decl) === file)
       const funcsFor = (file: string): Stmt[] =>
-        allFuncs.filter((f) => !isPrivateFunc(f) || funcOwner.get(f) === file)
+        privateNames.size === 0 || privateFuncOwners.size === 0 ? allFuncs
+          : allFuncs.filter((fn) => !privateFuncOwners.has(fn) || privateFuncOwners.get(fn) === file)
       if (syntaxErr) {
         for (const file of brokenSources) {
           const unit = cache.get(file)
@@ -241,8 +296,6 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
         }
         return { unit: main, entry, files, diags, preludeUnit: prelude ?? undefined }
       }
-      let globalNullParams = collectNullArgs({ usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls })
-      const nullUnit: CompilationUnit = { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }
       try {
         expandMethodGenerics([...cache.values()])
       } catch (e) {
@@ -257,36 +310,80 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
           return { unit: main, entry, files, diags, preludeUnit: prelude ?? undefined }
         }
       }
-      const countBeforeExpansion = allFuncs.length
       for (const [file, u] of cache) {
-        for (const f of u.stmts.filter(isFunc)) if (f.genericInstance) registerFunc(file, f)
+        for (const stmt of u.stmts) if (isFunc(stmt) && stmt.genericInstance) registerFunc(file, stmt)
       }
-      if (allFuncs.length !== countBeforeExpansion) {
-        nullUnit.stmts = [...allFuncs, ...allTop]
-        globalNullParams = collectNullArgs(nullUnit)
+      const programUnit: CompilationUnit = { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }
+      const project = prepareSemanticProject(programUnit, prelude === options.unityPrelude ? prelude : undefined)
+      const scopedFunctions = privateNames.size > 0 && privateFuncOwners.size > 0
+      const publicFunctions: Stmt[] = scopedFunctions ? [] : allFuncs
+      const privateFunctions = new Map<string, Stmt[]>()
+      const noFunctions: Stmt[] = []
+      if (scopedFunctions) {
+        for (const fn of allFuncs) {
+          const owner = privateFuncOwners.get(fn)
+          if (owner === undefined) publicFunctions.push(fn)
+          else {
+            let own = privateFunctions.get(owner)
+            if (!own) privateFunctions.set(owner, own = [])
+            own.push(fn)
+          }
+        }
+      }
+      const callableNames = (functions: Stmt[]): Set<string> => {
+        const names = new Set<string>()
+        for (const fn of functions) if (isFunc(fn) && !fn.genericInstance) names.add(fn.name)
+        return names
+      }
+      const publicCallableNames = diagnosticSources ? callableNames(publicFunctions) : undefined
+      const callableScope = (file: string): NameLookup | undefined => {
+        if (!publicCallableNames) return undefined
+        const own = privateFunctions.get(file)
+        if (!own) return publicCallableNames
+        const localNames = callableNames(own)
+        let ordered: Set<string> | undefined
+        return {
+          has: name => publicCallableNames.has(name) || localNames.has(name),
+          *[Symbol.iterator]() { yield* (ordered ??= callableNames(funcsFor(file))) },
+        }
       }
       for (const [file, u] of cache) {
-        const functions = diagnosticSources ? funcsFor(file).filter(isFunc).filter((f) => !f.genericInstance).map((f) => f.name) : undefined
+        const functions = callableScope(file)
         for (const nd of checkNames(u, namesFor(file), diagnosticSources?.get(file), functions)) {
           diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
         }
-        const hiddenTypes = new Set(
-          allDecls.filter((d) => isPrivateDecl(d) && declOwner.get(d) !== file).map((d) => d.name),
-        )
-        for (const nd of checkTypeVisibility(u, hiddenTypes)) {
-          diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
+        if (privateNames.size > 0 && privateTypeNames.size > 0) {
+          const hiddenTypes = { has: (name: string) => privateElsewhere(privateTypeNames, file, name) }
+          for (const nd of checkTypeVisibility(u, hiddenTypes)) {
+            diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
+          }
         }
       }
       for (const [file, u] of cache) {
         const decls = declsFor(file)
-        const funcs = funcsFor(file)
-        const regionUnit: CompilationUnit = { usings: [], stmts: [...funcs, ...allTop], decls }
-        for (const nd of checkSemantics(u, decls, funcs, regionUnit, globalNullParams, { nullUnit, unity: options.unity })) {
+        let visible: Stmt[] | undefined
+        const visibleFunctions = () => visible ??= funcsFor(file)
+        const funcs = scopedFunctions
+          ? { publicFunctions, privateFunctions: privateFunctions.get(file) ?? noFunctions, visible: visibleFunctions }
+          : allFuncs
+        let regionView: CompilationUnit | undefined
+        const regionUnit = !scopedFunctions && decls.length === allDecls.length ? programUnit : () => {
+          const functions = visibleFunctions()
+          if (decls.length === allDecls.length && functions.length === allFuncs.length) return programUnit
+          return regionView ??= { usings: [], stmts: [...functions, ...allTop], decls }
+        }
+        for (const nd of checkSemantics(u, decls, funcs, regionUnit, { project, unity: options.unity, unityAliases: aliases?.types })) {
           diags.push({ ...nd, file: file === entry ? undefined : basename(file), filePath: file })
         }
       }
       if (prelude !== null) {
-        for (const nd of checkSemantics(prelude, allDecls, allFuncs, { usings: [], stmts: [...allFuncs, ...allTop], decls: allDecls }, globalNullParams)) diags.push(nd)
+        for (const nd of checkSemantics(prelude, allDecls, allFuncs, programUnit, { project, annotate: prelude !== options.unityPrelude })) diags.push(nd)
+      }
+      if (aliases?.types.size) {
+        const aliasUnit = { usings: [], stmts: [], decls: aliases.declarations }
+        for (const nd of checkSemantics(aliasUnit, allDecls)) {
+          diags.push({ ...nd, line: 1, col: 1, file: basename(aliases.path), filePath: aliases.path, message: 'Unity 中文别名：' + nd.message })
+        }
       }
     }
   }
@@ -298,22 +395,25 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     if (f === entry) continue
     const dep = cache.get(f)
     if (dep === undefined) continue
-    extDecls.push(...dep.decls)
-    for (const fn of dep.stmts.filter(isFunc)) {
+    for (const decl of dep.decls) extDecls.push(decl)
+    for (const fn of dep.stmts) {
+      if (!isFunc(fn)) continue
       extFuncs.push(fn)
       if (options.unity && fn.genericInstance) {
         unityInstances.push({ ...fn, genericOrigin: relative(dirname(entry), f).replace(/\\/g, '/') })
       }
     }
   }
-  extFuncs.push(...main.stmts.filter(isFunc))
+  for (const stmt of main.stmts) if (isFunc(stmt)) extFuncs.push(stmt)
 
   const preludeDecls = prelude === null ? [] : prelude.decls
   const preludeFuncs = prelude === null ? [] : prelude.stmts.filter(isFunc)
+  const statements = [...preludeFuncs, ...extFuncs, ...depTop]
+  for (const stmt of main.stmts) if (!isFunc(stmt)) statements.push(stmt)
   return {
     unit: {
       usings: [],
-      stmts: [...preludeFuncs, ...extFuncs, ...depTop, ...main.stmts.filter((s) => !isFunc(s))],
+      stmts: statements,
       decls: [...preludeDecls, ...extDecls, ...main.decls],
     },
     entry,
@@ -321,5 +421,6 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     diags,
     entryUnit: unityInstances.length === 0 ? main : { ...main, stmts: [...main.stmts, ...unityInstances] },
     preludeUnit: prelude ?? undefined,
+    unityAliases: aliases?.types,
   }
 }
