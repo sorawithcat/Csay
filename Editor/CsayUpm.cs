@@ -27,7 +27,7 @@ internal static class CsayUpm
     private static readonly Lazy<PackageInfo> PackageMetadata = new Lazy<PackageInfo>(() =>
         PackageInfo.FindForAssembly(typeof(CsayUpm).Assembly) ??
         throw new InvalidOperationException("Unity 无法识别 Csay 包，请通过 Package Manager 安装。"));
-    private static PackageInfo Package => PackageMetadata.Value;
+    internal static PackageInfo Package => PackageMetadata.Value;
     private static string Toolchain => Path.Combine(Package.resolvedPath, "Toolchain~");
     internal static string CompilerFile => Path.Combine(Toolchain, "src", "cli.ts");
     internal static string Quote(string path) => "\"" + path + "\"";
