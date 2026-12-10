@@ -1139,6 +1139,9 @@ internal static class CsayScript
                 if (useUnityEditor != useExternal) EditorPrefs.SetBool(UseExternalEditorPreference, useUnityEditor);
                 if (useUnityEditor)
                     EditorGUILayout.HelpBox("从 External Tools → External Script Editor 选择编辑器。", MessageType.Info);
+#if CSAY_UPM
+                CsayUpmUpdate.DrawPreferences();
+#endif
             }
         };
     }

@@ -2,7 +2,7 @@
   "name": "csay-language",
   "displayName": "Csay 语言支持",
   "description": "Csay 语法高亮、跨文件补全、诊断和定义跳转",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "publisher": "Csay",
   "license": "MIT",
   "engines": { "vscode": "^1.82.0" },
