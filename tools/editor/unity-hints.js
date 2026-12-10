@@ -9335,18 +9335,6 @@ var UNITY_TYPE_MEMBERS = {
     },
     {
       "kind": "method",
-      "name": "取单元格锚点",
-      "ret": "向量3",
-      "params": ""
-    },
-    {
-      "kind": "method",
-      "name": "设单元格锚点",
-      "ret": "无",
-      "params": "向量3 值"
-    },
-    {
-      "kind": "method",
       "name": "世界转单元格",
       "ret": "向量3整数",
       "params": "向量3 位置"

@@ -44,7 +44,7 @@ export type Expr =
   | (Base & { kind: 'call'; callee: Expr; args: Expr[]; overload?: number; typeArgs?: TypeRef[]; listQuery?: true; textQuery?: true })
   | (Base & { kind: 'named'; name: string; value: Expr })
   | (Base & { kind: 'byref'; mode: 'ref' | 'out'; expr: Expr })
-  | (Base & { kind: 'member'; target: Expr; name: string; nullSafe?: boolean; unityAlias?: UnityAliasMember })
+  | (Base & { kind: 'member'; target: Expr; name: string; nullSafe?: boolean; unityAlias?: UnityAliasMember; csayMethod?: boolean })
   | (Base & { kind: 'index'; target: Expr; index: Expr })
   | (Base & { kind: 'new'; type: TypeRef; args: Expr[]; inits?: { name: string; value: Expr; line: number; col: number }[] })
   | (Base & { kind: 'copy'; target: Expr; inits: { name: string; value: Expr; line: number; col: number }[] })

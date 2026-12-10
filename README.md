@@ -4,9 +4,9 @@ Csay 是一门使用中文关键字的静态类型编程语言，语法接近 C#
 
 ## 安装
 
-[下载 Csay 0.6.0（Windows 10/11，64 位）](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.0-win64/Csay-0.6.0-win64.zip)
+[下载 Csay 0.6.1（Windows 10/11，64 位）](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.1-win64/Csay-0.6.1-win64.zip)
 
-解压后双击 `安装Csay.bat`。安装包自带 C 编译器。安装完成后打开新终端，运行 `csay --version`，应显示 `Csay 0.6.0`。升级时可在安装器中选择原安装目录并覆盖安装。[安装、升级与恢复](docs/手册/01-安装.md)
+解压后双击 `安装Csay.bat`。安装包自带 C 编译器。安装完成后打开新终端，运行 `csay --version`，应显示 `Csay 0.6.1`。升级时可在安装器中选择原安装目录并覆盖安装。[安装、升级与恢复](docs/手册/01-安装.md)
 
 ## 第一个程序
 
@@ -45,10 +45,10 @@ csay 你好.csay
 在 Unity Package Manager 中选择 **+ → Install package from git URL**，粘贴下方地址。包内提供 Windows x64 编译器和编辑器。
 
 ```text
-https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.0
+https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.1
 ```
 
-也可[下载 Unity 离线包](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.0-win64/com.sorawithcat.csay-0.6.0.tgz)，通过 **Install package from tarball** 安装。以前用 `接入Unity.bat` 接入过的项目会自动备份并迁移旧导入器。使用 Windows 安装版时，也可以继续通过 `接入Unity.bat` 选择项目。
+也可[下载 Unity 离线包](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.1-win64/com.sorawithcat.csay-0.6.1.tgz)，通过 **Install package from tarball** 安装。以前用 `接入Unity.bat` 接入过的项目会自动备份并迁移旧导入器。使用 Windows 安装版时，也可以继续通过 `接入Unity.bat` 选择项目。
 
 保存 `Assets` 内的 `.csay` 后，导入器会在原目录生成 C#。Unity 编译完成后，可把包含组件类的 `.csay` 拖到场景对象上。
 
@@ -59,4 +59,4 @@ https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.0
 - 学习语言，从[阅读目录](docs/手册/00-导读.md)或[语言基础](docs/手册/00-导读.md#语言基础)开始。
 - 按任务查找[终端与数据处理示例](docs/手册/示例/终端与数据处理.md)、[Unity 组件示例](docs/手册/示例/Unity组件示例.md)及[示例源码](examples/)。
 - 查语法和接口，见[语言规范](docs/语言规范.md)和[标准库索引](docs/手册/36-标准库索引.md)。
-- 0.6.0 增加 Unity Package Manager 安装和旧工程自动迁移，适配 Unity 7 的对象标识与 MSBuild，并支持 Unity 脚本读写 JSON 存档。[0.6.0 更新日志](docs/手册/38-更新日志.md) · [未来计划](docs/未来计划.md)
+- 0.6.1 修复 Unity 包的 `PackageInfo` 编译冲突，以及部分同名方法和地形接口的 C# 生成错误。[0.6.1 更新日志](docs/手册/38-更新日志.md) · [未来计划](docs/未来计划.md)

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -8,7 +8,7 @@ const args = process.argv.slice(2)
 const target = resolve(args.find((a) => !a.startsWith('--')) ?? join(root, 'build', 'Unity验证工程'))
 
 if (args.includes('--help')) {
-  console.log('用法：node tools/验证Unity工程.mjs [工程目录] [--unity-version=完整版本] [--assemblies] [--legacy-compilation]')
+  console.log('用法：node tools/验证Unity工程.mjs [工程目录] [--unity-version=完整版本] [--package=Csay离线包.tgz] [--assemblies] [--legacy-compilation]')
   console.log('可用 UNITY_PATH 指定同版本 Unity。--assemblies 生成跨程序集示例，--legacy-compilation 使用 Unity 7 的旧编译管线。')
   process.exit(0)
 }
@@ -23,8 +23,25 @@ const assemblies = args.includes('--assemblies')
 const compilation = args.includes('--legacy-compilation') ? ['-disable-msbuild'] : []
 if (compilation.length && Number(version.split('.')[0]) < 7000) throw new Error('--legacy-compilation 用于验证 Unity 7 的旧编译管线。')
 
-if (!existsSync(join(target, 'Assets', 'Editor', 'CsayImporter.cs'))) {
+const packageArgument = args.find(arg => arg.startsWith('--package='))
+const archive = packageArgument === undefined ? undefined : resolve(packageArgument.slice('--package='.length))
+if (archive !== undefined && (!archive.endsWith('.tgz') || !statSync(archive, { throwIfNoEntry: false })?.isFile())) {
+  throw new Error('请用 --package 指向要验证的 Csay Unity .tgz 文件。')
+}
+const manifestFile = join(target, 'Packages', 'manifest.json')
+const manifest = existsSync(manifestFile) ? JSON.parse(readFileSync(manifestFile, 'utf8')) : {}
+const installedPackage = manifest.dependencies?.['com.sorawithcat.csay']
+const importer = join(target, 'Assets', 'Editor', 'CsayImporter.cs')
+const referenceFixture = join(target, 'Csay引用验证.cs.txt')
+const packageMode = archive !== undefined || !!installedPackage
+if (installedProjectVersion && !existsSync(referenceFixture)) throw new Error('所选目录已有 Unity 工程，请使用独立的验证目录。')
+if (packageMode && (existsSync(importer) || (archive !== undefined && installedPackage &&
+    installedPackage !== 'file:' + archive.replaceAll('\\', '/')))) {
+  throw new Error('请为不同的 Csay 接入方式或包文件使用新的验证目录。')
+}
+if (!(packageMode ? installedPackage : existsSync(importer))) {
   const options = assemblies ? ['--assemblies'] : []
+  if (archive !== undefined) options.push('--package=' + archive)
   execFileSync(process.execPath, [join(root, 'tools', '初始化Unity验证工程.mjs'), target, '--unity-version=' + version, ...options], { stdio: 'inherit' })
 }
 const library = existsSync(join(target, 'Assets', 'CsayLibrary', 'Csay.Validation.Library.asmdef')) ? 'CsayLibrary' : 'Scripts'
@@ -51,7 +68,7 @@ if (!unity) {
 }
 
 const env = { ...process.env }
-if (process.platform === 'win32' && !env.CSAY_CLI) env.CSAY_CLI = join(root, 'csay.bat')
+if (!packageMode && process.platform === 'win32' && !env.CSAY_CLI) env.CSAY_CLI = join(root, 'csay.bat')
 function runUnity(logName, extraArgs) {
   const log = join(target, logName)
   const result = spawnSync(unity, [
@@ -68,7 +85,8 @@ function runUnity(logName, extraArgs) {
   return log
 }
 
-const generationLog = runUnity('unity-生成.log', ['-executeMethod', 'CsayEditor.GenerateAll'])
+const generate = packageMode ? 'Csay.UnityIntegration.CsayEditor.GenerateAll' : 'CsayEditor.GenerateAll'
+const generationLog = runUnity('unity-生成.log', ['-executeMethod', generate])
 const expected = ['CsayGenerated/CsayUnity运行时.cs', library + '/共享.Csay全局.cs', library + '/工具.cs', 'Scripts/主脚本.cs']
 if (library === 'CsayLibrary') expected.push('CsayGenerated/Csay.Unity.Runtime.asmdef')
 const missing = expected.filter((name) => !existsSync(join(target, 'Assets', name)))
@@ -78,7 +96,6 @@ if (missing.length > 0) {
   process.exit(1)
 }
 
-const referenceFixture = join(target, 'Csay引用验证.cs.txt')
 const referenceScript = join(target, 'Assets', 'Scripts', 'Csay引用验证.cs')
 if (existsSync(referenceFixture) && !existsSync(referenceScript)) copyFileSync(referenceFixture, referenceScript)
 const buildLog = runUnity('unity-编译.log', [])

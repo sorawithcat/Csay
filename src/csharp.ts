@@ -878,7 +878,7 @@ export class CSharpGen {
 
   private emitDecl(d: Decl): void {
     this.sourceLine(d.line)
-    if (this.unity && UNITY_PRELUDE_TYPES.has(d.name)) return
+    if (this.unity && (Object.hasOwn(UNITY_TYPES, d.name) || Object.hasOwn(UNITY_ENUM_MEMBERS, d.name))) return
     if (d.kind === 'enum') {
       this.push(`${this.typeModifiers(d.modifiers)}enum ${d.name}`)
       this.push('{')
@@ -2053,6 +2053,7 @@ export class CSharpGen {
       this.open('public static partial class Unity运行时')
       this.emitUnityVersionedMembers()
       this.emitUnityPhysicsMembers()
+      this.push('public static float 取宽高比(Camera 相机) => 相机.aspect;')
       this.open('public static int 随机整数(int 最小, int 最大)')
       this.push('return UnityEngine.Random.Range(Math.Min(最小, 最大), Math.Max(最小, 最大) + 1);')
       this.close()
@@ -2224,6 +2225,11 @@ export class CSharpGen {
       this.close()
       this.open('public static void 设纹理像素(UnityEngine.Texture2D 纹理, List<UnityEngine.Color> 值)')
       this.push('纹理.SetPixels(值.ToArray());')
+      this.close()
+      this.open('public static void 设高度图点(UnityEngine.TerrainData 数据, int x, int z, double 值)')
+      this.push('var 高度范围 = 数据.size.y;')
+      this.push('if (!(高度范围 > 0 && 值 >= 0 && 值 <= 高度范围)) throw new ArgumentOutOfRangeException(nameof(值), "高度必须在 0 到地形高度之间");')
+      this.push('数据.SetHeights(x, z, new float[,] { { (float)(值 / 高度范围) } });')
       this.close()
       this.open('public static List<float> 取地形高度图(UnityEngine.TerrainData 数据)')
       this.push('int 分辨率 = 数据.heightmapResolution;')
@@ -2821,9 +2827,18 @@ export class CSharpGen {
     damping('PointEffector2D', 'drag', 'angularDrag')
     this.push('public static Vector3 取速度(CharacterController 对象) => 对象.velocity;')
     this.push('public static Vector3 取速度(UnityEngine.AI.NavMeshAgent 对象) => 对象.velocity;')
+    for (const body of ['Rigidbody', 'ArticulationBody']) {
+      this.push(`public static Vector3 取角速度(${body} 对象) => 对象.angularVelocity;`)
+      this.push(`public static void 设角速度(${body} 对象, Vector3 值) => 对象.angularVelocity = 值;`)
+    }
+    this.push('public static float 取角速度(Rigidbody2D 对象) => 对象.angularVelocity;')
+    this.push('public static void 设角速度(Rigidbody2D 对象, double 值) => 对象.angularVelocity = (float)值;')
+    this.push('public static float 取角速度(UnityEngine.AI.NavMeshAgent 对象) => 对象.angularSpeed;')
+    this.push('public static void 设角速度(UnityEngine.AI.NavMeshAgent 对象, double 值) => 对象.angularSpeed = (float)值;')
   }
 
   private emitUnityUiMethods(): void {
+    this.push('public static float 取宽高比(UnityEngine.UI.AspectRatioFitter 控件) => 控件.aspectRatio;')
     this.open('public static UnityEngine.Color 取选择颜色(UnityEngine.UI.Selectable 控件, int 状态)')
     this.push('var 颜色块 = 控件.colors;')
     this.push('if (状态 == 0) return 颜色块.normalColor;')
@@ -3322,7 +3337,7 @@ export class CSharpGen {
         const target = this.expr(e.target)
         if (e.name === '长度') return `Csay运行时.长度(${target})`
         if (e.name === '数量') return `Csay运行时.数量(${target})`
-        const name = this.memberName(e.name)
+        const name = e.csayMethod ? e.name : this.memberName(e.name)
         const structType = this.exprType(e.target) ?? ''
         if (e.name === '类型' && /Exception$/.test(structType)) return `Csay运行时.异常类型(${target})`
         if (e.name === '信息' && /Exception$/.test(structType)) return `Csay运行时.异常信息(${target})`
@@ -3628,6 +3643,7 @@ export class CSharpGen {
           return `Csay运行时.${e.callee.name}(${[target, ...args].join(', ')})`
         }
       }
+      if (e.callee.csayMethod) return this.emitMemberCall(e.callee, target, args, typedArgs)
       if (this.unity && e.callee.name === '设为激活') return `${target}.SetActive(${args.join(', ')})`
       if (this.unity && e.callee.name === '取变换') return `${target}.transform`
       if (this.unity && e.callee.name === '取名称') return `${target}.name`
@@ -4034,7 +4050,7 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设近裁剪') return `${target}.nearClipPlane = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取远裁剪') return `${target}.farClipPlane`
       if (this.unity && e.callee.name === '设远裁剪') return `${target}.farClipPlane = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取宽高比') return `${target}.aspect`
+      if (this.unity && e.callee.name === '取宽高比') return `Unity运行时.取宽高比(${target})`
       if (this.unity && e.callee.name === '设相机宽高比') return `${target}.aspect = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取相机目标显示') return `${target}.targetDisplay`
       if (this.unity && e.callee.name === '设相机目标显示') return `${target}.targetDisplay = ${args[0]}`
@@ -4251,7 +4267,6 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '停止滚动') return `${target}.StopMovement()`
       if (this.unity && e.callee.name === '取模式') return `${target}.aspectMode`
       if (this.unity && e.callee.name === '设模式') return `${target}.aspectMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取宽高比') return `${target}.aspectRatio`
       if (this.unity && e.callee.name === '设宽高比') return `${target}.aspectRatio = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取可交互') return `${target}.interactable`
       if (this.unity && e.callee.name === '设可交互') return `${target}.interactable = ${args[0]}`
@@ -4368,8 +4383,8 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设阻力') return `Unity运行时.设阻力(${target}, (float)(${args[0]}))`
       if (this.unity && e.callee.name === '取角阻力') return `Unity运行时.取角阻力(${target})`
       if (this.unity && e.callee.name === '设角阻力') return `Unity运行时.设角阻力(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角速度') return `${target}.angularVelocity`
-      if (this.unity && e.callee.name === '设角速度') return `${target}.angularVelocity = ${args[0]}`
+      if (this.unity && e.callee.name === '取角速度') return `Unity运行时.取角速度(${target})`
+      if (this.unity && e.callee.name === '设角速度') return `Unity运行时.设角速度(${target}, ${args[0]})`
       if (this.unity && e.callee.name === '取最大角速度') return `${target}.maxAngularVelocity`
       if (this.unity && e.callee.name === '设最大角速度') return `${target}.maxAngularVelocity = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取最大线性速度') return `${target}.maxLinearVelocity`
@@ -5005,8 +5020,6 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设停止距离') return `${target}.stoppingDistance = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取加速度') return `${target}.acceleration`
       if (this.unity && e.callee.name === '设加速度') return `${target}.acceleration = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取角速度') return `${target}.angularSpeed`
-      if (this.unity && e.callee.name === '设角速度') return `${target}.angularSpeed = (float)(${args[0]})`
       if (this.unity && e.callee.name === '停止导航') return `${target}.isStopped = true`
       if (this.unity && e.callee.name === '恢复导航') return `${target}.isStopped = false`
       if (this.unity && e.callee.name === '取路径待定') return `${target}.pathPending`
@@ -5038,12 +5051,10 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设细节对象密度') return `${target}.detailObjectDensity = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取地形尺寸') return `${target}.size`
       if (this.unity && e.callee.name === '设地形尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取高度图宽度') return `${target}.heightmapWidth`
-      if (this.unity && e.callee.name === '取高度图高度') return `${target}.heightmapHeight`
-      if (this.unity && e.callee.name === '取高度图分辨率') return `${target}.heightmapResolution`
+      if (this.unity && ['取高度图宽度', '取高度图高度', '取高度图分辨率'].includes(e.callee.name)) return `${target}.heightmapResolution`
       if (this.unity && e.callee.name === '设高度图分辨率') return `${target}.heightmapResolution = ${args[0]}`
       if (this.unity && e.callee.name === '取高度图点') return `${target}.GetHeight(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设高度图点') return `${target}.SetHeight(${args[0]}, ${args[1]}, (float)(${args[2]}))`
+      if (this.unity && e.callee.name === '设高度图点') return `Unity运行时.设高度图点(${target}, ${args.join(', ')})`
       if (this.unity && e.callee.name === '取高度图数据') return `Unity运行时.取地形高度图(${target})`
       if (this.unity && e.callee.name === '设高度图数据') return `Unity运行时.设地形高度图(${target}, ${args[0]})`
       if (this.unity && e.callee.name === '取路径') return `Unity运行时.取导航路径(${target})`
@@ -5476,8 +5487,6 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设单元格布局') return `${target}.cellLayout = ${args[0]}`
       if (this.unity && e.callee.name === '取单元格透视') return `${target}.cellSwizzle`
       if (this.unity && e.callee.name === '设单元格透视') return `${target}.cellSwizzle = ${args[0]}`
-      if (this.unity && e.callee.name === '取单元格锚点') return `${target}.cellAnchor`
-      if (this.unity && e.callee.name === '设单元格锚点') return `${target}.cellAnchor = ${args[0]}`
       if (this.unity && e.callee.name === '世界转单元格') return `${target}.WorldToCell(${args[0]})`
       if (this.unity && e.callee.name === '单元格转世界') return `${target}.CellToWorld(${args[0]})`
       if (this.unity && e.callee.name === '取单元格中心世界') return `${target}.GetCellCenterWorld(${args[0]})`
@@ -5523,20 +5532,23 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设水平适配') return `${target}.horizontalFit = ${args[0]}`
       if (this.unity && e.callee.name === '取垂直适配') return `${target}.verticalFit`
       if (this.unity && e.callee.name === '设垂直适配') return `${target}.verticalFit = ${args[0]}`
-      let owner = this.exprType(e.callee.target)
-      if (owner === undefined && e.callee.target.kind === 'name' && this.typeKind.has(e.callee.target.name)) {
-        owner = e.callee.target.name
-      }
-      if (owner !== undefined) {
-        const signatures = this.methodParams.get(owner)?.get(e.callee.name)
-        const signature = signatures?.find((x) => x.length === e.args.length)
-        if (signature !== undefined) args = typedArgs(signature)
-      }
-      const name = this.memberName(e.callee.name)
-      const raw = `${target}${e.callee.nullSafe === true ? '?.' : '.'}${name}(${args.join(', ')})`
-      return e.callee.nullSafe === true ? this.nullSafe(raw, e.callee.name) : raw
+      return this.emitMemberCall(e.callee, target, args, typedArgs)
     }
     return `${this.expr(e.callee)}(${args.join(', ')})`
+  }
+
+  private emitMemberCall(callee: Extract<Expr, { kind: 'member' }>, target: string, args: string[],
+    typedArgs: (types: TypeRef[]) => string[]): string {
+    let owner = this.exprType(callee.target)
+    if (owner === undefined && callee.target.kind === 'name' && this.typeKind.has(callee.target.name)) {
+      owner = callee.target.name
+    }
+    const signatures = owner === undefined ? undefined : this.methodParams.get(owner)?.get(callee.name)
+    const signature = signatures?.find((parameters) => parameters.length === args.length)
+    if (signature !== undefined) args = typedArgs(signature)
+    const name = callee.csayMethod ? callee.name : this.memberName(callee.name)
+    const raw = `${target}${callee.nullSafe === true ? '?.' : '.'}${name}(${args.join(', ')})`
+    return callee.nullSafe === true ? this.nullSafe(raw, callee.name) : raw
   }
 
   private builtin(name: string, args: string[], argExprs?: Expr[], rendered?: string[]): string | null {

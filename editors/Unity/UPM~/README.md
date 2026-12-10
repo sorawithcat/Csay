@@ -2,7 +2,7 @@
 
 在 Windows x64 上用 Csay 编写 Unity 组件。包内提供导入器、Csay 编译器、便携 Node.js 和自带编辑器。Unity 版本目标为 2021.3 及以上。
 
-1. 在 Unity Package Manager 中选择 **Install package from git URL**，输入 `https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.0`。也可以选择 **Install package from tarball** 安装 `.tgz`。
+1. 在 Unity Package Manager 中选择 **Install package from git URL**，输入 `https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.1`。也可以选择 **Install package from tarball** 安装 `.tgz`。
 2. 通过 `接入Unity.bat` 接入过的项目会自动备份并移除旧导入器，再由包接管。备份位于工程的 `UserSettings/CsayUpmBackups/`。
 3. 在 `Assets` 中保存 `.csay`，等待脚本生成和 Unity 编译。直接双击源码可打开 Csay 编辑器，拖到场景对象上可以挂载同名组件。
 
