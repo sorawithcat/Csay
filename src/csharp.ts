@@ -3,7 +3,7 @@
 
 import { UNITY_PRELUDE_FUNCS, UNITY_PRELUDE_TYPES } from './unity-prelude.ts'
 import type { ProjectUnityAliases, UnityAliasMember } from './unity-aliases.ts'
-import { STDLIB } from './stdlib.ts'
+import { UNITY_JSON } from './unity-json.ts'
 import { builtinCallable, callableTypeError } from './callable-types.ts'
 import type {
   CompilationUnit, Decl, Expr, Member, Modifier, Param, Stmt, TypeRef,
@@ -455,7 +455,7 @@ const UNITY_ENUM_MEMBERS: Record<string, [string, Record<string, string>]> = {
     '单行': 'SingleLine', '多行提交': 'MultiLineSubmit', '多行新行': 'MultiLineNewline',
   }],
   '动画更新': ['AnimatorUpdateMode', {
-    '普通': 'Normal', '物理': 'AnimatePhysics', '非缩放': 'UnscaledTime',
+    '普通': 'Normal', '非缩放': 'UnscaledTime',
   }],
   '动画剔除': ['AnimatorCullingMode', {
     '始终': 'AlwaysAnimate', '仅可见': 'CullUpdateTransforms', '不更新': 'CullCompletely',
@@ -623,10 +623,10 @@ export class CSharpGen {
     this.push('using System.IO;')
     this.push('using System.Collections.Generic;')
     this.push('using System.Collections;')
-    if (this.unity) this.push('#if !UNITY_5_3_OR_NEWER')
-    this.push('using System.Text.Json;')
-    this.push('using System.Text.Json.Nodes;')
-    if (this.unity) this.push('#endif')
+    if (!this.unity) {
+      this.push('using System.Text.Json;')
+      this.push('using System.Text.Json.Nodes;')
+    }
     this.push('using System.Text.RegularExpressions;')
     if (this.unity) this.push('#if !UNITY_WEBGL || UNITY_EDITOR')
     this.push('using System.Diagnostics;')
@@ -1035,6 +1035,145 @@ export class CSharpGen {
     this.close()
   }
 
+  private emitDotNetJson(): void {
+    this.open('private static JsonNode JSON根(string json)')
+    this.push('try')
+    this.push('{')
+    this.indent++
+    this.push('var root = JsonNode.Parse(json);')
+    this.push('if (root is JsonObject || root is JsonArray) return root;')
+    this.push('throw new FormatException();')
+    this.indent--
+    this.push('}')
+    this.push('catch (JsonException) { throw new FormatException(); }')
+    this.close()
+    this.open('private static JsonNode JSON取节点(JsonNode node, List<object> tokens)')
+    this.push('foreach (var token in tokens)')
+    this.push('{')
+    this.indent++
+    this.push('if (token is int index)')
+    this.push('{')
+    this.indent++
+    this.push('if (!(node is JsonArray array) || index < 0 || index >= array.Count) throw new FormatException();')
+    this.push('node = array[index];')
+    this.indent--
+    this.push('}')
+    this.push('else')
+    this.push('{')
+    this.indent++
+    this.push('if (!(node is JsonObject obj) || !obj.TryGetPropertyValue((string)token, out node)) throw new FormatException();')
+    this.indent--
+    this.push('}')
+    this.indent--
+    this.push('}')
+    this.push('return node;')
+    this.close()
+    this.open('private static string JSON字段值(JsonElement value)')
+    this.push('if (value.ValueKind == JsonValueKind.String) return value.GetString() ?? "";')
+    this.push('if (value.ValueKind == JsonValueKind.True) return "真";')
+    this.push('if (value.ValueKind == JsonValueKind.False) return "假";')
+    this.push('return value.GetRawText();')
+    this.close()
+    this.open('public static Dictionary<string, string> JSON解析(string json)')
+    this.push('var map = new Dictionary<string, string>();')
+    this.push('try')
+    this.push('{')
+    this.indent++
+    this.push('using var doc = JsonDocument.Parse(json);')
+    this.push('var root = doc.RootElement;')
+    this.push('if (root.ValueKind == JsonValueKind.Object)')
+    this.push('{')
+    this.indent++
+    this.push('foreach (var prop in root.EnumerateObject())')
+    this.push('{')
+    this.indent++
+    this.push('map[prop.Name] = JSON字段值(prop.Value);')
+    this.indent--
+    this.push('}')
+    this.indent--
+    this.push('}')
+    this.push('else if (root.ValueKind == JsonValueKind.Array)')
+    this.push('{')
+    this.indent++
+    this.push('int index = 0;')
+    this.push('foreach (var item in root.EnumerateArray())')
+    this.push('{')
+    this.indent++
+    this.push('map["[" + index + "]"] = JSON字段值(item);')
+    this.push('index++;')
+    this.indent--
+    this.push('}')
+    this.indent--
+    this.push('}')
+    this.push('else throw new FormatException();')
+    this.indent--
+    this.push('}')
+    this.push('catch (JsonException) { throw new FormatException(); }')
+    this.push('return map;')
+    this.close()
+    this.open('public static string JSON取值(string json, string path)')
+    this.push('try')
+    this.push('{')
+    this.indent++
+    this.push('using var doc = JsonDocument.Parse(json);')
+    this.push('var node = doc.RootElement;')
+    this.push('if (node.ValueKind != JsonValueKind.Object && node.ValueKind != JsonValueKind.Array) throw new FormatException();')
+    this.push('foreach (var token in JSON标记(path))')
+    this.push('{')
+    this.indent++
+    this.push('if (token is int index)')
+    this.push('{')
+    this.indent++
+    this.push('if (node.ValueKind != JsonValueKind.Array || index < 0 || index >= node.GetArrayLength()) throw new FormatException();')
+    this.push('node = node[index];')
+    this.indent--
+    this.push('}')
+    this.push('else')
+    this.push('{')
+    this.indent++
+    this.push('if (node.ValueKind != JsonValueKind.Object || !node.TryGetProperty((string)token, out node)) throw new FormatException();')
+    this.indent--
+    this.push('}')
+    this.indent--
+    this.push('}')
+    this.push('if (node.ValueKind == JsonValueKind.String) return node.GetString() ?? "";')
+    this.push('return node.GetRawText();')
+    this.indent--
+    this.push('}')
+    this.push('catch (JsonException) { throw new FormatException(); }')
+    this.close()
+    this.open('public static string JSON设置(string json, string path, string value)')
+    this.push('var root = JSON根(json);')
+    this.push('var tokens = JSON标记(path);')
+    this.push('JsonNode replacement;')
+    this.push('try')
+    this.push('{')
+    this.indent++
+    this.push('using var doc = JsonDocument.Parse(value);')
+    this.push('replacement = JsonNode.Parse(value);')
+    this.indent--
+    this.push('}')
+    this.push('catch (JsonException) { throw new FormatException(); }')
+    this.push('var parent = JSON取节点(root, tokens.GetRange(0, tokens.Count - 1));')
+    this.push('var last = tokens[tokens.Count - 1];')
+    this.push('if (last is int index)')
+    this.push('{')
+    this.indent++
+    this.push('if (!(parent is JsonArray array) || index < 0 || index >= array.Count) throw new FormatException();')
+    this.push('array[index] = replacement;')
+    this.indent--
+    this.push('}')
+    this.push('else')
+    this.push('{')
+    this.indent++
+    this.push('if (!(parent is JsonObject obj) || !obj.ContainsKey((string)last)) throw new FormatException();')
+    this.push('obj[(string)last] = replacement;')
+    this.indent--
+    this.push('}')
+    this.push('return root.ToJsonString(JSON选项);')
+    this.close()
+  }
+
   private emitRuntime(): void {
     this.emitDecimal()
     this.open('public static class Csay运行时')
@@ -1042,9 +1181,9 @@ export class CSharpGen {
     this.push('private static readonly Dictionary<int, StreamWriter> 写文件句柄 = new Dictionary<int, StreamWriter>();')
     this.push('private static readonly Dictionary<int, bool> 读文件末尾 = new Dictionary<int, bool>();')
     this.push('private static int 下一个文件句柄 = 0;')
-    if (this.unity) this.push('#if !UNITY_5_3_OR_NEWER')
-    this.push('private static readonly System.Text.Json.JsonSerializerOptions JSON选项 = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };')
-    if (this.unity) this.push('#endif')
+    if (!this.unity) {
+      this.push('private static readonly System.Text.Json.JsonSerializerOptions JSON选项 = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };')
+    }
     this.open('public static int 打开文件(string path, string mode)')
     this.push('try')
     this.push('{')
@@ -1381,10 +1520,13 @@ export class CSharpGen {
     this.open('public static bool 含(this string text, string value)')
     this.push('return text.Contains(value);')
     this.close()
-    if (this.unity) this.push('#if !UNITY_5_3_OR_NEWER')
-    this.open('public static string JSON字符串(string s)')
-    this.push('return JsonSerializer.Serialize(s, JSON选项);')
-    this.close()
+    if (this.unity) {
+      for (const line of UNITY_JSON.split('\n')) this.push(line)
+    } else {
+      this.open('public static string JSON字符串(string s)')
+      this.push('return JsonSerializer.Serialize(s, JSON选项);')
+      this.close()
+    }
     this.open('public static string JSON序列化(object value)')
     this.push('return JSON值(value);')
     this.close()
@@ -1426,165 +1568,46 @@ export class CSharpGen {
     this.push('}')
     this.push('return JSON字符串(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture));')
     this.close()
-    this.open('private static JsonNode JSON根(string json)')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('var root = JsonNode.Parse(json);')
-    this.push('if (root is JsonObject || root is JsonArray) return root;')
-    this.push('throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.close()
     this.open('private static List<object> JSON标记(string path)')
+    this.push('if (string.IsNullOrEmpty(path)) throw new FormatException();')
     this.push('var tokens = new List<object>();')
     this.push('int i = 0;')
     this.push('while (i < path.Length)')
     this.push('{')
     this.indent++
-    this.push('if (path[i] == \'.\') { i++; continue; }')
     this.push('if (path[i] == \'[\')')
     this.push('{')
     this.indent++
     this.push('int end = path.IndexOf(\']\', i + 1);')
     this.push('if (end < 0) throw new FormatException();')
     this.push('int index;')
-    this.push('if (!int.TryParse(path.Substring(i + 1, end - i - 1), out index) || index < 0) throw new FormatException();')
+    this.push('if (!int.TryParse(path.AsSpan(i + 1, end - i - 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index)) throw new FormatException();')
     this.push('tokens.Add(index);')
     this.push('i = end + 1;')
-    this.push('continue;')
     this.indent--
     this.push('}')
+    this.push('else')
+    this.push('{')
+    this.indent++
     this.push('int start = i;')
     this.push('while (i < path.Length && path[i] != \'.\' && path[i] != \'[\') i++;')
     this.push('if (i == start) throw new FormatException();')
     this.push('tokens.Add(path.Substring(start, i - start));')
     this.indent--
     this.push('}')
-    this.push('if (tokens.Count == 0) throw new FormatException();')
+    this.push('if (i == path.Length) break;')
+    this.push('if (path[i] == \'.\')')
+    this.push('{')
+    this.indent++
+    this.push('if (++i == path.Length) throw new FormatException();')
+    this.indent--
+    this.push('}')
+    this.push('else if (path[i] != \'[\') throw new FormatException();')
+    this.indent--
+    this.push('}')
     this.push('return tokens;')
     this.close()
-    this.open('private static JsonNode JSON取节点(JsonNode node, List<object> tokens)')
-    this.push('foreach (var token in tokens)')
-    this.push('{')
-    this.indent++
-    this.push('if (token is int index)')
-    this.push('{')
-    this.indent++
-    this.push('if (!(node is JsonArray array) || index < 0 || index >= array.Count) throw new FormatException();')
-    this.push('node = array[index];')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('if (!(node is JsonObject obj) || !obj.TryGetPropertyValue((string)token, out node)) throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('return node;')
-    this.close()
-    this.open('public static Dictionary<string, string> JSON解析(string json)')
-    this.push('var map = new Dictionary<string, string>();')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('using var doc = JsonDocument.Parse(json);')
-    this.push('var root = doc.RootElement;')
-    this.push('if (root.ValueKind == JsonValueKind.Object)')
-    this.push('{')
-    this.indent++
-    this.push('foreach (var prop in root.EnumerateObject())')
-    this.push('{')
-    this.indent++
-    this.push('map[prop.Name] = prop.Value.ValueKind == JsonValueKind.String ? (prop.Value.GetString() ?? "") : prop.Value.GetRawText();')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('else if (root.ValueKind == JsonValueKind.Array)')
-    this.push('{')
-    this.indent++
-    this.push('int index = 0;')
-    this.push('foreach (var item in root.EnumerateArray())')
-    this.push('{')
-    this.indent++
-    this.push('map["[" + index + "]"] = item.ValueKind == JsonValueKind.String ? (item.GetString() ?? "") : item.GetRawText();')
-    this.push('index++;')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('else throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.push('return map;')
-    this.close()
-    this.open('public static string JSON取值(string json, string path)')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('using var doc = JsonDocument.Parse(json);')
-    this.push('var node = doc.RootElement;')
-    this.push('if (node.ValueKind != JsonValueKind.Object && node.ValueKind != JsonValueKind.Array) throw new FormatException();')
-    this.push('foreach (var token in JSON标记(path))')
-    this.push('{')
-    this.indent++
-    this.push('if (token is int index)')
-    this.push('{')
-    this.indent++
-    this.push('if (node.ValueKind != JsonValueKind.Array || index < 0 || index >= node.GetArrayLength()) throw new FormatException();')
-    this.push('node = node[index];')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('if (node.ValueKind != JsonValueKind.Object || !node.TryGetProperty((string)token, out node)) throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('if (node.ValueKind == JsonValueKind.String) return node.GetString() ?? "";')
-    this.push('return node.GetRawText();')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.close()
-    this.open('public static string JSON设置(string json, string path, string value)')
-    this.push('var root = JSON根(json);')
-    this.push('var tokens = JSON标记(path);')
-    this.push('JsonNode replacement;')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('using var doc = JsonDocument.Parse(value);')
-    this.push('replacement = JsonNode.Parse(value);')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.push('var parent = JSON取节点(root, tokens.GetRange(0, tokens.Count - 1));')
-    this.push('var last = tokens[tokens.Count - 1];')
-    this.push('if (last is int index)')
-    this.push('{')
-    this.indent++
-    this.push('if (!(parent is JsonArray array) || index < 0 || index >= array.Count) throw new FormatException();')
-    this.push('array[index] = replacement;')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('if (!(parent is JsonObject obj) || !obj.ContainsKey((string)last)) throw new FormatException();')
-    this.push('obj[(string)last] = replacement;')
-    this.indent--
-    this.push('}')
-    this.push('return root.ToJsonString(JSON选项);')
-    this.close()
-    if (this.unity) this.push('#endif')
+    if (!this.unity) this.emitDotNetJson()
     this.open('public static string 系统平台()')
     this.push('return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows" : "Linux";')
     this.close()
@@ -2028,6 +2051,7 @@ export class CSharpGen {
     }
     if (this.unity) {
       this.open('public static partial class Unity运行时')
+      this.emitUnityVersionedMembers()
       this.emitUnityPhysicsMembers()
       this.open('public static int 随机整数(int 最小, int 最大)')
       this.push('return UnityEngine.Random.Range(Math.Min(最小, 最大), Math.Max(最小, 最大) + 1);')
@@ -2716,6 +2740,64 @@ export class CSharpGen {
     }
   }
 
+  private emitUnityVersionedMembers(): void {
+    this.push('#if UNITY_6000_0_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('public const AnimatorUpdateMode 固定动画更新 = AnimatorUpdateMode.Fixed;')
+    this.push('#else')
+    this.push('public const AnimatorUpdateMode 固定动画更新 = AnimatorUpdateMode.AnimatePhysics;')
+    this.push('#endif')
+    this.open('public static void 设更新模式(Animator 动画器, AnimatorUpdateMode 值)')
+    this.push('动画器.updateMode = 值;')
+    this.push('#if UNITY_6000_0_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('动画器.animatePhysics = 值 == 固定动画更新;')
+    this.push('#endif')
+    this.close()
+    this.push('#if UNITY_6000_5_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('private static readonly Dictionary<UnityEngine.EntityId, int> 实例编号 = new Dictionary<UnityEngine.EntityId, int>();')
+    this.push('private static int 最后实例编号;')
+    this.push('#endif')
+    this.open('public static int 取实例ID(UnityEngine.Object 对象)')
+    this.push('#if UNITY_6000_5_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('var 实体 = 对象.GetEntityId();')
+    this.open('if (!实例编号.TryGetValue(实体, out int 编号))')
+    this.push('编号 = checked(++最后实例编号);')
+    this.push('实例编号.Add(实体, 编号);')
+    this.close()
+    this.push('return 编号;')
+    this.push('#else')
+    this.push('return 对象.GetInstanceID();')
+    this.push('#endif')
+    this.close()
+    this.open('public static ulong 取实体ID(UnityEngine.Object 对象)')
+    this.push('#if UNITY_6000_5_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('return UnityEngine.EntityId.ToULong(对象.GetEntityId());')
+    this.push('#else')
+    this.push('return unchecked((uint)对象.GetInstanceID());')
+    this.push('#endif')
+    this.close()
+    this.open('public static int 取刷新率(Resolution 分辨率)')
+    this.push('#if UNITY_2022_3_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('return (int)Math.Round(分辨率.refreshRateRatio.value);')
+    this.push('#else')
+    this.push('return 分辨率.refreshRate;')
+    this.push('#endif')
+    this.close()
+    this.open('public static int 取纹理质量()')
+    this.push('#if UNITY_2022_3_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('return QualitySettings.globalTextureMipmapLimit;')
+    this.push('#else')
+    this.push('return QualitySettings.masterTextureLimit;')
+    this.push('#endif')
+    this.close()
+    this.open('public static void 设纹理质量(int 值)')
+    this.push('#if UNITY_2022_3_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('QualitySettings.globalTextureMipmapLimit = 值;')
+    this.push('#else')
+    this.push('QualitySettings.masterTextureLimit = 值;')
+    this.push('#endif')
+    this.close()
+  }
+
   private emitUnityPhysicsMembers(): void {
     const bodyProperties = (velocity: string, drag: string, angularDrag: string) => {
       for (const [body, vector] of [['Rigidbody', 'Vector3'], ['Rigidbody2D', 'Vector2']]) {
@@ -3227,17 +3309,11 @@ export class CSharpGen {
         if (e.unityAlias) return this.unityMember(e, e.unityAlias)
         const constant = this.constFields.get(e.name)
         if (constant !== undefined) return this.expr(constant)
-        if (this.unity && e.target.kind === 'name') {
-          const enumType = UNITY_ENUM_MEMBERS[e.target.name]
-          if (enumType !== undefined) {
-            const member = enumType[1][e.name]
-            if (member !== undefined) return `${enumType[0]}.${member}`
-          }
-        }
         const path = this.memberPath(e.target)
         if (path !== null) {
           const enumName = path.split('.').pop() ?? path
           if (this.unity && UNITY_ENUM_MEMBERS[enumName] !== undefined) {
+            if (enumName === '动画更新' && e.name === '物理') return 'Unity运行时.固定动画更新'
             const member = UNITY_ENUM_MEMBERS[enumName][1][e.name]
             if (member !== undefined) return `${UNITY_ENUM_MEMBERS[enumName][0]}.${member}`
           }
@@ -3503,10 +3579,6 @@ export class CSharpGen {
       return e.args.map((a, i) => this.arg(a, this.resolveType(types[i]), reuse ? args[i] : undefined))
     }
     if (e.callee.kind === 'name') {
-      const name = e.callee.name
-      if (this.unity && STDLIB.json.some((fn) => fn === name)) {
-        throw new CSharpUnsupported(`第 ${e.line} 行，第 ${e.col} 列 — Unity 模式暂不提供「${name}」`)
-      }
       if (e.callee.name === '取可空值') return `Csay运行时.取可空值(${args[0]})`
       const signatures = this.funcParams.get(e.callee.name)
       if (signatures !== undefined && signatures.length === 1 && signatures[0].length === e.args.length &&
@@ -3571,7 +3643,8 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设层') return `${target}.layer = ${args[0]}`
       if (this.unity && e.callee.name === '取静态') return `${target}.isStatic`
       if (this.unity && e.callee.name === '设静态') return `${target}.isStatic = ${args[0]}`
-      if (this.unity && e.callee.name === '取实例ID') return `${target}.GetInstanceID()`
+      if (this.unity && e.callee.name === '取实例ID') return `Unity运行时.取实例ID(${target})`
+      if (this.unity && e.callee.name === '取实体ID') return `Unity运行时.取实体ID(${target})`
       if (this.unity && e.callee.name === '按名称查找子对象') return `${target}.transform.Find(${args[0]})?.gameObject`
       if (this.unity && e.callee.name === '比较标签') return `${target}.CompareTag(${args[0]})`
       if (this.unity && e.callee.name === '销毁') return `UnityEngine.Object.Destroy(${target})`
@@ -4439,7 +4512,7 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '取矩形') return `${target}.rect`
       if (this.unity && e.callee.name === '取宽') return `${target}.width`
       if (this.unity && e.callee.name === '取高') return `${target}.height`
-      if (this.unity && e.callee.name === '取刷新率') return `${target}.refreshRate`
+      if (this.unity && e.callee.name === '取刷新率') return `Unity运行时.取刷新率(${target})`
       if (this.unity && e.callee.name === '设宽') return `${target}.width = (float)(${args[0]})`
       if (this.unity && e.callee.name === '设高') return `${target}.height = (float)(${args[0]})`
       if (this.unity && e.callee.name === '设X') return `${target}.x = (float)(${args[0]})`
@@ -4643,30 +4716,24 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '设布料弯曲刚度') return `${target}.bendingStiffness = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料拉伸刚度') return `${target}.stretchingStiffness`
       if (this.unity && e.callee.name === '设布料拉伸刚度') return `${target}.stretchingStiffness = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料剪切刚度') return `${target}.shearStiffness`
-      if (this.unity && e.callee.name === '设布料剪切刚度') return `${target}.shearStiffness = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料摩擦力') return `${target}.friction`
       if (this.unity && e.callee.name === '设布料摩擦力') return `${target}.friction = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料碰撞质量') return `${target}.collisionMassScale`
       if (this.unity && e.callee.name === '设布料碰撞质量') return `${target}.collisionMassScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料压力') return `${target}.pressure`
-      if (this.unity && e.callee.name === '设布料压力') return `${target}.pressure = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料外部加速度') return `${target}.externalAcceleration`
       if (this.unity && e.callee.name === '设布料外部加速度') return `${target}.externalAcceleration = ${args[0]}`
       if (this.unity && e.callee.name === '取布料随机加速度') return `${target}.randomAcceleration`
       if (this.unity && e.callee.name === '设布料随机加速度') return `${target}.randomAcceleration = ${args[0]}`
       if (this.unity && e.callee.name === '取布料使用重力') return `${target}.useGravity`
       if (this.unity && e.callee.name === '设布料使用重力') return `${target}.useGravity = ${args[0]}`
-      if (this.unity && e.callee.name === '取布料自碰撞') return `${target}.selfCollision`
-      if (this.unity && e.callee.name === '设布料自碰撞') return `${target}.selfCollision = ${args[0]}`
       if (this.unity && e.callee.name === '取布料自碰撞距离') return `${target}.selfCollisionDistance`
       if (this.unity && e.callee.name === '设布料自碰撞距离') return `${target}.selfCollisionDistance = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料自碰撞刚度') return `${target}.selfCollisionStiffness`
       if (this.unity && e.callee.name === '设布料自碰撞刚度') return `${target}.selfCollisionStiffness = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料睡眠阈值') return `${target}.sleepThreshold`
       if (this.unity && e.callee.name === '设布料睡眠阈值') return `${target}.sleepThreshold = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料求解器频率') return `${target}.solverFrequency`
-      if (this.unity && e.callee.name === '设布料求解器频率') return `${target}.solverFrequency = (float)(${args[0]})`
+      if (this.unity && e.callee.name === '取布料求解器频率') return `${target}.clothSolverFrequency`
+      if (this.unity && e.callee.name === '设布料求解器频率') return `${target}.clothSolverFrequency = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料世界速度') return `${target}.worldVelocityScale`
       if (this.unity && e.callee.name === '设布料世界速度') return `${target}.worldVelocityScale = (float)(${args[0]})`
       if (this.unity && e.callee.name === '取布料世界加速度') return `${target}.worldAccelerationScale`
@@ -4854,7 +4921,7 @@ export class CSharpGen {
       if (this.unity && e.callee.name === '取应用根运动') return `${target}.applyRootMotion`
       if (this.unity && e.callee.name === '设应用根运动') return `${target}.applyRootMotion = ${args[0]}`
       if (this.unity && e.callee.name === '取更新模式') return `${target}.updateMode`
-      if (this.unity && e.callee.name === '设更新模式') return `${target}.updateMode = ${args[0]}`
+      if (this.unity && e.callee.name === '设更新模式') return `Unity运行时.设更新模式(${target}, ${args[0]})`
       if (this.unity && e.callee.name === '取剔除模式') return `${target}.cullingMode`
       if (this.unity && e.callee.name === '设剔除模式') return `${target}.cullingMode = ${args[0]}`
       if (this.unity && e.callee.name === '取动画速度') return `${target}.speed`
@@ -6348,9 +6415,9 @@ export class CSharpGen {
       case '设最大LOD等级':
         return this.unity ? `QualitySettings.maximumLODLevel = ${args[0]}` : null
       case '取纹理质量':
-        return this.unity ? 'QualitySettings.masterTextureLimit' : null
+        return this.unity ? 'Unity运行时.取纹理质量()' : null
       case '设纹理质量':
-        return this.unity ? `QualitySettings.masterTextureLimit = ${args[0]}` : null
+        return this.unity ? `Unity运行时.设纹理质量(${args[0]})` : null
       case '取实时反射探针':
         return this.unity ? 'QualitySettings.realtimeReflectionProbes' : null
       case '设实时反射探针':

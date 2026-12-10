@@ -2,7 +2,7 @@
 // 名称是否存在由 checker.ts 负责；这里不重复报未定义名字。
 import type { CompilationUnit, Decl, Expr, Stmt, Member, Param, TypeRef } from './ast.ts'
 import { arrangeArguments } from './arguments.ts'
-import { BUILTIN_NAMES, LIST_QUERIES, STDLIB, TEXT_QUERIES } from './stdlib.ts'
+import { BUILTIN_NAMES, LIST_QUERIES, TEXT_QUERIES } from './stdlib.ts'
 import { collectRegionEffects } from './region-effects.ts'
 import { builtinCallable, callableSignatureKey, callableTypeError } from './callable-types.ts'
 import { ScopedBindings } from './scoped-bindings.ts'
@@ -1614,10 +1614,6 @@ function infer(e: Expr, env: ScopedBindings<Ty>, ctx: Ctx, isCallee = false): Ty
             checkArgTypes(ctx, what, delegate.delegateParams, args, env, e.args, argTypes, revision)
           }
           return delegate.delegateRet ?? null
-        }
-        if (ctx.unity && STDLIB.json.some((builtin) => builtin === name)) {
-          err(ctx, `Unity 模式暂不提供「${name}」`, e.line, e.col)
-          return null
         }
         if (name === '打印' && !functionSignatures(ctx, name)) return '无'
         if (e.callee.name === '取可空值') {

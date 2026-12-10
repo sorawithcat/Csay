@@ -147,13 +147,14 @@ static CsayStr csay_json_read_scalar(int keep) {
     }
     const char* start = csay_json_p;
     if (c == '-') csay_json_p++;
-    int digits = 0;
-    while (csay_json_p < csay_json_end &&
-           *csay_json_p >= '0' && *csay_json_p <= '9') {
+    const char* whole = csay_json_p;
+    if (csay_json_p < csay_json_end && *csay_json_p == '0') {
         csay_json_p++;
-        digits++;
+    } else {
+        while (csay_json_p < csay_json_end &&
+               *csay_json_p >= '0' && *csay_json_p <= '9') csay_json_p++;
     }
-    if (digits == 0) { csay_json_fail(); return csay_lit(""); }
+    if (csay_json_p == whole) { csay_json_fail(); return csay_lit(""); }
     if (csay_json_p < csay_json_end && *csay_json_p == '.') {
         csay_json_p++;
         int frac = 0;
@@ -509,9 +510,24 @@ static CsayStr csay_json_splice(CsayStr s, const char* a, const char* b, CsayStr
     return csay_str(q, n);
 }
 
+static void csay_json_validate_value(CsayStr value, int container) {
+    csay_json_p = value.p;
+    csay_json_end = value.p + value.n;
+    csay_json_ws();
+    if (container && (csay_json_p == csay_json_end || (*csay_json_p != '[' && *csay_json_p != '{'))) {
+        csay_json_fail();
+        return;
+    }
+    csay_json_skip_value();
+    csay_json_ws();
+    if (csay_json_p != csay_json_end) csay_json_fail();
+}
+
 /* 替换路径上的值；新值必须是合法 JSON 文本，例如 文本 要带引号。 */
 static CsayStr csay_json_set(CsayStr s, CsayStr path, CsayStr value) {
+    csay_json_validate_value(value, 0);
     if (path.n == 0) return value;
+    csay_json_validate_value(s, 1);
     int64_t at = 0;
     CsayStr cur = s;
     const char* a = NULL;

@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 $Source = [IO.Path]::GetFullPath($PSScriptRoot)
 $Prefix = [IO.Path]::GetFullPath($Prefix)
 . (Join-Path $Source 'tools\csay-backups.ps1')
+. (Join-Path $Source 'tools\unity-project.ps1')
 $NodeVersion = 'v24.19.0'
 $NodeUrl = "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip"
 
@@ -99,6 +100,12 @@ function Undo-ProgramChange([string]$Backup, $Failure) {
 }
 
 Write-Step "安装目录：$Prefix"
+if (-not $ConfigureBackups -and (Find-CsayUnityAssetsAncestor $Prefix)) {
+    throw '不能将 Csay Windows 工具安装在 Unity 的 Assets 下。请选择工程外的安装目录，或在 Unity Package Manager 安装 Csay Unity 包。'
+}
+if (-not $ConfigureBackups -and -not $RestoreBackup -and (Find-CsayUnityAssetsAncestor $Source)) {
+    throw '安装包当前位于 Unity 的 Assets 下。请把解压得到的工具包目录移出 Assets，再运行安装程序。'
+}
 Assert-ProgramBackupDirectory
 
 if ($ConfigureBackups) {

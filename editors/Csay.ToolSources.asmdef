@@ -1,0 +1,6 @@
+{
+  "name": "Csay.ToolSources",
+  "includePlatforms": ["Editor"],
+  "defineConstraints": ["!UNITY_EDITOR"],
+  "autoReferenced": false
+}

@@ -81,6 +81,12 @@ var UNITY_TYPE_MEMBERS = {
     },
     {
       "kind": "method",
+      "name": "取实体ID",
+      "ret": "无符号长整数",
+      "params": ""
+    },
+    {
+      "kind": "method",
       "name": "按名称查找子对象",
       "ret": "游戏对象",
       "params": "文本 名称"
@@ -14006,18 +14012,6 @@ var UNITY_TYPE_MEMBERS = {
     },
     {
       "kind": "method",
-      "name": "取布料剪切刚度",
-      "ret": "浮点数",
-      "params": ""
-    },
-    {
-      "kind": "method",
-      "name": "设布料剪切刚度",
-      "ret": "无",
-      "params": "浮点数 值"
-    },
-    {
-      "kind": "method",
       "name": "取布料摩擦力",
       "ret": "浮点数",
       "params": ""
@@ -14037,18 +14031,6 @@ var UNITY_TYPE_MEMBERS = {
     {
       "kind": "method",
       "name": "设布料碰撞质量",
-      "ret": "无",
-      "params": "浮点数 值"
-    },
-    {
-      "kind": "method",
-      "name": "取布料压力",
-      "ret": "浮点数",
-      "params": ""
-    },
-    {
-      "kind": "method",
-      "name": "设布料压力",
       "ret": "无",
       "params": "浮点数 值"
     },
@@ -14085,18 +14067,6 @@ var UNITY_TYPE_MEMBERS = {
     {
       "kind": "method",
       "name": "设布料使用重力",
-      "ret": "无",
-      "params": "真假 值"
-    },
-    {
-      "kind": "method",
-      "name": "取布料自碰撞",
-      "ret": "真假",
-      "params": ""
-    },
-    {
-      "kind": "method",
-      "name": "设布料自碰撞",
       "ret": "无",
       "params": "真假 值"
     },

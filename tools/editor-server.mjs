@@ -25,8 +25,9 @@ import { deleteTimelineVersion, getTimelineLimit, listTimeline, moveTimeline, pr
 import { defaultPort, editorPortOccupied, editorPortShared, editorPosition, editorUrl, fallbackPorts, findRunningEditor, openEditorUrl, readEditorStartupBuild, rememberEditor, reuseEditor } from './editor-startup.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const BUILD = join(ROOT, 'build')
-const DIST = join(ROOT, 'dist')
+const stateDirectory = process.env.CSAY_EDITOR_STATE_DIR || ROOT
+const BUILD = join(stateDirectory, 'build')
+const DIST = join(stateDirectory, 'dist')
 const PROJECT_FILE = '项目.csayproj'
 const editorExtensions = {
   vscode: ['Csay.VSCode.vsix', ['Csay.VSCode.vsix']],

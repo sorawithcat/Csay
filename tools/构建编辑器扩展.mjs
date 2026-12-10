@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,7 +34,18 @@ if (!targets.length || targets.includes('visualstudio')) {
     '-find', 'MSBuild\\Current\\Bin\\MSBuild.exe'], { encoding: 'utf8' }).trim()
   if (!msbuild) throw new Error('找不到 Visual Studio 2022 17.14 的 MSBuild。')
   const project = join(root, 'editors', 'VisualStudio', 'Csay.VisualStudio.csproj')
-  const buildArgs = [project, '/nologo', '/t:Build', '/v:minimal']
-  execFileSync(msbuild, buildArgs, { stdio: 'inherit' })
-  execFileSync(msbuild, [...buildArgs, '/restore', '/p:LegacyVisualStudio=true'], { stdio: 'inherit' })
+  const staging = mkdtempSync(join(output, 'vsix-'))
+  for (const [directory, artifact, args] of [
+    ['VisualStudio', 'Csay.VisualStudio.vsix', []],
+    ['VisualStudioLegacy', 'Csay.VisualStudio.Legacy.vsix', ['/restore', '/p:LegacyVisualStudio=true']],
+  ]) {
+    const target = join(staging, directory)
+    const intermediate = join(target, 'obj')
+    execFileSync(msbuild, [project, '/nologo', '/t:Build', '/v:minimal',
+      `/p:OutputPath=${target}\\`, `/p:IntermediateOutputPath=${intermediate}\\`,
+      `/p:BaseIntermediateOutputPath=${intermediate}\\`, ...args], { stdio: 'inherit' })
+    const destination = join(output, directory)
+    mkdirSync(destination, { recursive: true })
+    cpSync(join(target, artifact), join(destination, artifact))
+  }
 }

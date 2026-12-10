@@ -383,11 +383,22 @@ function Update-SetupState {
     $unityAction.Text = '接入 Unity'
     try {
         $engine = Get-UnityCsayRoot
+        $project = $null
         if ($projectPath.Text.Trim()) {
             $inspectionRoot = if ($engine) { $engine } else { $root }
             $project = Get-CsayUnityProject ($projectPath.Text.Trim()) $inspectionRoot
             $hasImporterBackups = @(Get-CsayBackupItems $project.Path 'Unity').Count -gt 0
             $unityControls.Clear.Enabled = $hasImporterBackups
+        }
+        if ($project -and $project.Action -eq 'Package') {
+            if ($project.HasLegacyImporter) {
+                $unityInfo.Text = "Unity $($project.Version) · Csay Unity 包将在 Unity 中自动迁移旧导入器。若 Unity 无法完成脚本编译，可关闭工程后在这里备份并移除旧导入器。"
+                $unityAction.Text = '备份并移除旧导入器'
+                $unityAction.Enabled = $true
+            } else {
+                $unityInfo.Text = "Unity $($project.Version) · Csay 由 Package Manager 管理。请在 Unity 中更新。"
+            }
+            return
         }
         if (-not $engine) {
             $unityInfo.Text = "请先在「安装或更新」中安装 Csay $packageVersion。"
@@ -432,6 +443,8 @@ $worker = {
                 -BackupDirectory $directories.BackupDirectory @backupOptions
         } elseif ($env:CSAY_SETUP_OPERATION -eq 'RestoreImporter') {
             & $env:CSAY_SETUP_ENTRY -ProjectPath $env:CSAY_SETUP_TARGET -RestoreBackup $env:CSAY_SETUP_BACKUP @backupOptions
+        } elseif ($env:CSAY_SETUP_OPERATION -eq 'RemoveLegacyImporter') {
+            & $env:CSAY_SETUP_ENTRY -ProjectPath $env:CSAY_SETUP_TARGET -RemoveLegacyImporter
         } elseif ($env:CSAY_SETUP_OPERATION -in @('ClearProgramBackups', 'ClearUnityBackups')) {
             . $env:CSAY_SETUP_ENTRY
             $kind = if ($env:CSAY_SETUP_OPERATION -eq 'ClearProgramBackups') { 'Program' } else { 'Unity' }
@@ -542,6 +555,8 @@ $timer.Add_Tick({
             $status.Text = '程序文件已恢复。'
         } elseif ($op.Action -eq 'RestoreImporter') {
             $status.Text = '导入器已恢复。回到 Unity 等待脚本编译。'
+        } elseif ($op.Action -eq 'RemoveLegacyImporter') {
+            $status.Text = '旧导入器已移除。重新打开 Unity 工程以完成迁移。'
         } elseif ($op.Action -in @('ClearProgramBackups', 'ClearUnityBackups')) {
             $status.Text = '备份清理完成。'
         } else {
@@ -629,7 +644,14 @@ $restoreImporter.Add_Click({
 $unityAction.Add_Click({
     try {
         $engine = Get-UnityCsayRoot
-        $project = Get-CsayUnityProject ($projectPath.Text.Trim()) $engine
+        $inspectionRoot = if ($engine) { $engine } else { $root }
+        $project = Get-CsayUnityProject ($projectPath.Text.Trim()) $inspectionRoot
+        if ($project.Action -eq 'Package') {
+            if ($project.HasLegacyImporter) {
+                Start-SetupOperation 'RemoveLegacyImporter' (Join-Path $PSScriptRoot 'unity-setup.ps1') $project.Path
+            }
+            return
+        }
         Start-SetupOperation $project.Action (Join-Path $engine 'tools\unity-setup.ps1') $project.Path -CreateBackup $unityControls.Backup.Checked
     } catch {
         $status.Text = $_.Exception.Message

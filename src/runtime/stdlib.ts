@@ -300,9 +300,9 @@ static CsayBool csay_write_file(CsayStr path, CsayStr content) {
     FILE* f = csay_fopen_utf8(name, "wb");
     free(name);
     if (f == NULL) return false;
-    if (content.n > 0) fwrite(content.p, 1, (size_t)content.n, f);
-    fclose(f);
-    return true;
+    CsayBool complete = content.n == 0 || fwrite(content.p, 1, (size_t)content.n, f) == (size_t)content.n;
+    int closed = fclose(f);
+    return complete && closed == 0;
 }
 
 /* 流式文件句柄：最多同时打开 32 个，-1 表示失败 */

@@ -1,5 +1,11 @@
 ﻿[CmdletBinding()]
-param([Parameter(Position = 0)][string]$ProjectPath, [switch]$UpdateImporter, [string]$RestoreBackup, [switch]$SkipBackup)
+param(
+    [Parameter(Position = 0)][string]$ProjectPath,
+    [switch]$UpdateImporter,
+    [string]$RestoreBackup,
+    [switch]$SkipBackup,
+    [switch]$RemoveLegacyImporter
+)
 
 $ErrorActionPreference = 'Stop'
 $CsayRoot = Split-Path -Parent $PSScriptRoot
@@ -16,6 +22,43 @@ $project = $projectInfo.Path
 $unityVersion = $projectInfo.Version
 $target = $projectInfo.Target
 $settings = Join-Path $project 'UserSettings'
+
+if ($RemoveLegacyImporter) {
+    if ($projectInfo.Action -ne 'Package') { throw '请先为这个工程安装 Csay Unity 包。' }
+    if (-not $projectInfo.HasLegacyImporter) {
+        Write-Host '此项目的旧导入器已移除。'
+        return
+    }
+    if (Test-Path -LiteralPath (Join-Path $project 'Temp\UnityLockfile')) {
+        throw '请关闭此 Unity 工程后再移除旧导入器，或在 Unity 中选择「Csay → 迁移到 Package Manager」。'
+    }
+    $source = [IO.File]::ReadAllText($target)
+    if (-not ($source.Contains('class CsayAssetPostprocessor : AssetPostprocessor') -and
+        $source.Contains('class CsayEditor') -and $source.Contains('UserSettings/CsayCli.txt'))) {
+        throw "无法识别此 Csay 导入器：$target"
+    }
+    $folder = Join-Path $settings ('CsayUpmBackups\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
+    $backup = Join-Path $folder 'CsayImporter.cs'
+    $hasMeta = [IO.File]::Exists("$target.meta")
+    [IO.File]::Copy($target, $backup)
+    if ($hasMeta) { [IO.File]::Copy("$target.meta", "$backup.meta") }
+    try {
+        [IO.File]::Delete($target)
+        if ($hasMeta) { [IO.File]::Delete("$target.meta") }
+    } catch {
+        if (-not [IO.File]::Exists($target)) { [IO.File]::Copy($backup, $target) }
+        if ($hasMeta -and -not [IO.File]::Exists("$target.meta")) { [IO.File]::Copy("$backup.meta", "$target.meta") }
+        throw
+    }
+    Write-Host "旧导入器及其元数据已备份到：$folder"
+    Write-Host '重新打开工程后由 Package Manager 中的 Csay 接管。'
+    return
+}
+
+if ($projectInfo.Action -eq 'Package') {
+    throw '此工程由 Unity Package Manager 管理 Csay。请在 Unity 中安装、更新或迁移导入器。'
+}
 
 function Backup-Importer {
     $backup = Join-Path $settings ('CsayImporter-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.cs.bak')

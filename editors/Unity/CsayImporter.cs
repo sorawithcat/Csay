@@ -18,6 +18,10 @@ using UnityEngine;
 using Debug = UnityEngine.Debug;
 using Object = UnityEngine.Object;
 
+#if CSAY_UPM
+namespace Csay.UnityIntegration
+{
+#endif
 public static class CsayEditor
 {
     private const string OutputDirectory = "Assets/CsayGenerated";
@@ -36,6 +40,7 @@ public static class CsayEditor
     private static readonly Regex DiagnosticPattern = new Regex(
         @"^(?:(?:错误|提示)：(?:(?<source>.+?)：)?|C# 后端暂时不支持：)?第\s*(?<line>\d+)\s*行，第\s*(?<column>\d+)\s*列\s*—\s*(?<message>.+)");
     private static readonly HashSet<string> ChangedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> ReportedToolchains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private static bool regenerate;
     private static bool forceNext;
     private static readonly List<EditorDiagnostic> CompilerFeedback = new List<EditorDiagnostic>();
@@ -146,6 +151,13 @@ public static class CsayEditor
     [InitializeOnLoadMethod]
     private static void GenerateAfterSetup()
     {
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter)
+        {
+            CsayUpm.QueueMigration();
+            return;
+        }
+#endif
         CompilationPipeline.compilationStarted += _ =>
         {
             CompilerFeedback.Clear();
@@ -159,7 +171,11 @@ public static class CsayEditor
         {
             if (args.added.Concat(args.removed).Any(package => package.name == "com.unity.ugui")) QueueGeneration();
         };
+#if CSAY_UPM
+        if (CsayUpm.InitializeGeneration() || File.Exists(Path.Combine(ProjectRoot, InitialGeneration))) QueueGeneration();
+#else
         if (File.Exists(Path.Combine(ProjectRoot, InitialGeneration))) QueueGeneration();
+#endif
     }
 
     private static void WriteFeedback(string relativePath, string state, string message,
@@ -219,8 +235,44 @@ public static class CsayEditor
 
     internal static string AssetPath(string file) => Path.GetRelativePath(ProjectRoot, file).Replace('\\', '/');
 
+    private static bool IsWindowsToolchain(string directory)
+    {
+        return File.Exists(Path.Combine(directory, "接入Unity.bat")) &&
+            File.Exists(Path.Combine(directory, "package.json")) &&
+            File.Exists(Path.Combine(directory, "src", "cli.ts")) &&
+            File.Exists(Path.Combine(directory, "tools", "editor.mjs"));
+    }
+
+    private static IEnumerable<string> EnumerateProjectFiles(DirectoryInfo directory, string extension)
+    {
+        foreach (var entry in directory.EnumerateFileSystemInfos())
+        {
+            if (entry.Name.StartsWith(".", StringComparison.Ordinal) ||
+                entry.Name.EndsWith("~", StringComparison.Ordinal) ||
+                string.Equals(entry.Name, "cvs", StringComparison.OrdinalIgnoreCase) ||
+                (entry.Attributes & FileAttributes.Hidden) != 0) continue;
+
+            if (!(entry is DirectoryInfo child))
+            {
+                if (string.Equals(entry.Extension, extension, StringComparison.OrdinalIgnoreCase))
+                    yield return entry.FullName;
+                continue;
+            }
+            if (IsWindowsToolchain(child.FullName))
+            {
+                if (ReportedToolchains.Add(child.FullName))
+                    Debug.LogWarning($"Csay 导入器已跳过 {AssetPath(child.FullName)} 中的 Windows 工具包。请把整个工具包移到 Assets 外。项目的 .csay 文件继续放在 Assets 下。");
+                continue;
+            }
+            foreach (var file in EnumerateProjectFiles(child, extension)) yield return file;
+        }
+    }
+
     internal static void QueueChangedSources(params string[][] changes)
     {
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter) return;
+#endif
         var project = ProjectRoot;
         var found = false;
         foreach (var paths in changes)
@@ -251,7 +303,11 @@ public static class CsayEditor
         EditorApplication.delayCall += GeneratePending;
     }
 
+#if CSAY_UPM
+    [MenuItem("Csay/Package Manager/重新生成全部脚本")]
+#else
     [MenuItem("Csay/重新生成全部脚本")]
+#endif
     public static void GenerateAll() => GenerateScripts(force: true);
 
     private static void GeneratePending() => GenerateScripts(force: false);
@@ -259,6 +315,9 @@ public static class CsayEditor
     private static async void GenerateScripts(bool force)
     {
         EditorApplication.delayCall -= GeneratePending;
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter) return;
+#endif
         if (IsGenerating)
         {
             regenerate = true;
@@ -281,7 +340,9 @@ public static class CsayEditor
             var pending = Path.Combine(root, InitialGeneration);
             force = force || forceNext || File.Exists(pending);
             forceNext = false;
-            var sources = Directory.GetFiles(AssetsRoot, "*.csay", SearchOption.AllDirectories);
+            if (IsWindowsToolchain(AssetsRoot))
+                throw new IOException("Csay Windows 工具包被直接解压到了 Assets。请将工具包移出 Assets，业务 .csay 文件保留在 Assets 下。");
+            var sources = EnumerateProjectFiles(new DirectoryInfo(AssetsRoot), ".csay").ToArray();
             Array.Sort(sources, StringComparer.Ordinal);
             var owners = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in sources)
@@ -294,13 +355,20 @@ public static class CsayEditor
                 owners.Add(guid, file);
             }
 
-            var layout = GetUnityLayout(owners.Values, destination);
-            var layoutJson = JsonUtility.ToJson(layout);
-            var cli = ResolveCli(root);
-            var cliWriteTime = File.GetLastWriteTimeUtc(cli).Ticks;
             var cacheFile = Path.Combine(root, CacheFile);
+            var cache = ReadGenerationSnapshot(cacheFile);
+            var layout = GetUnityLayout(owners, destination, cache);
+            var layoutJson = JsonUtility.ToJson(layout);
+#if CSAY_UPM
+            var cli = sources.Length == 0 ? CsayUpm.CompilerFile : CsayUpm.ResolveNode();
+            var compilerIdentity = cli + "|" + CsayUpm.CompilerFile;
+#else
+            var cli = ResolveCli(root);
+            var compilerIdentity = cli;
+#endif
+            var cliWriteTime = File.GetLastWriteTimeUtc(cli).Ticks;
             HashSet<string> changedAssemblies = null;
-            var previous = force ? null : ReadGenerationCache(cacheFile, cli, cliWriteTime,
+            var previous = force ? null : ReadGenerationCache(cache, compilerIdentity, cliWriteTime,
                 owners.Count > 0, destination, layout, layoutJson, out changedAssemblies);
             var hasRemoved = previous != null && previous.Keys.Any(guid => !owners.ContainsKey(guid));
             var diskInputs = new Dictionary<string, FileInfo>(StringComparer.Ordinal);
@@ -413,7 +481,7 @@ public static class CsayEditor
                 owners.ContainsKey(script.guid) && !selected.ContainsKey(script.guid)) ?? Enumerable.Empty<GeneratedSource>();
             File.WriteAllText(cacheFile, JsonUtility.ToJson(new GenerationCache
             {
-                compiler = cli,
+                compiler = compilerIdentity,
                 compilerWriteTime = cliWriteTime,
                 layout = layoutJson,
                 scripts = unchanged.Concat(generated).ToArray(),
@@ -484,12 +552,22 @@ public static class CsayEditor
         }
     }
 
-    private static UnityLayout GetUnityLayout(IEnumerable<string> files, string destination)
+    private static UnityLayout GetUnityLayout(Dictionary<string, string> owners, string destination, GenerationCache cache)
     {
         var definition = Path.Combine(destination, RuntimeDefinition);
         var hasDefinition = File.Exists(definition);
         var runtime = ScriptAssemblyName(Path.Combine(destination, RuntimeFile));
-        var scripts = files.Select(file => new ScriptAssembly { path = file, assembly = ScriptAssemblyName(file) }).ToArray();
+#if UNITY_7000_0_OR_NEWER
+        var knownOutputs = new Dictionary<string, GeneratedSource>(StringComparer.Ordinal);
+        if (cache?.scripts != null)
+            foreach (var script in cache.scripts)
+                if (script?.guid != null && script.outputs != null) knownOutputs.TryAdd(script.guid, script);
+#endif
+        var scripts = owners.Select(pair => new ScriptAssembly
+        {
+            path = pair.Value,
+            assembly = ResolveSourceAssembly(pair.Key, pair.Value),
+        }).ToArray();
         var shared = hasDefinition || scripts.Any(script => script.assembly != runtime);
         if (shared && Directory.Exists(destination) && Directory.EnumerateFiles(destination).Any(file =>
             !SamePath(file, definition) &&
@@ -513,6 +591,22 @@ public static class CsayEditor
                 modified = new DateTimeOffset(aliases.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
             } : null,
         };
+
+        string ResolveSourceAssembly(string guid, string source)
+        {
+#if UNITY_7000_0_OR_NEWER
+            // MSBuild can assign the actual generated .cs files to a project outside their asmdef scope.
+            if (knownOutputs.TryGetValue(guid, out var script) && SamePath(script.source, source))
+            {
+                var assemblies = script.outputs.Where(File.Exists).Select(ScriptAssemblyName)
+                    .Distinct(StringComparer.Ordinal).ToArray();
+                if (assemblies.Length > 1)
+                    throw new IOException($"请让 {AssetPath(source)} 生成的 C# 文件归属同一个程序集：{string.Join("、", assemblies)}");
+                if (assemblies.Length == 1) return assemblies[0];
+            }
+#endif
+            return ScriptAssemblyName(source);
+        }
     }
 
     private static string ScriptAssemblyName(string file)
@@ -522,18 +616,23 @@ public static class CsayEditor
         return name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name;
     }
 
-    private static Dictionary<string, GeneratedSource> ReadGenerationCache(string file, string cli, long cliWriteTime,
+    private static GenerationCache ReadGenerationSnapshot(string file)
+    {
+        if (!File.Exists(file)) return null;
+        try { return JsonUtility.FromJson<GenerationCache>(File.ReadAllText(file)); }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static Dictionary<string, GeneratedSource> ReadGenerationCache(GenerationCache cache, string cli, long cliWriteTime,
         bool hasSources, string destination, UnityLayout layout, string layoutJson, out HashSet<string> changedAssemblies)
     {
         changedAssemblies = null;
-        if (!File.Exists(file)) return null;
+        if (cache?.scripts == null || cache.compiler != cli || cache.compilerWriteTime != cliWriteTime) return null;
         if (hasSources && (!File.Exists(Path.Combine(destination, RuntimeFile)) ||
             (layout.ugui && !File.Exists(Path.Combine(destination, UiRuntimeFile))) ||
             (layout.shared && !File.Exists(Path.Combine(destination, RuntimeDefinition))))) return null;
         try
         {
-            var cache = JsonUtility.FromJson<GenerationCache>(File.ReadAllText(file));
-            if (cache?.scripts == null || cache.compiler != cli || cache.compilerWriteTime != cliWriteTime) return null;
             if (cache.layout != layoutJson)
             {
                 var oldLayout = JsonUtility.FromJson<UnityLayout>(cache.layout);
@@ -604,7 +703,7 @@ public static class CsayEditor
             !hasSources || File.Exists(Path.Combine(staging, Path.GetFileName(file)))).ToArray();
         // 移动文件夹时，生成文件也可能被 Unity 一起移动。
         var existing = priorOutputs == null || priorOutputs.Any(file => !File.Exists(file))
-            ? Directory.EnumerateFiles(AssetsRoot, "*.cs", SearchOption.AllDirectories)
+            ? EnumerateProjectFiles(new DirectoryInfo(AssetsRoot), ".cs")
             : priorOutputs.Concat(runtimeCandidates).Where(File.Exists);
         foreach (var candidate in existing)
         {
@@ -802,6 +901,7 @@ public static class CsayEditor
         return AssetDatabase.GUIDToAssetPath(separator < 0 ? owner : owner.Substring(0, separator));
     }
 
+#if !CSAY_UPM
     private static string ResolveCli(string root)
     {
         var settings = Path.Combine(root, CliSettings);
@@ -835,9 +935,13 @@ public static class CsayEditor
         }
         return null;
     }
+#endif
 
     internal static void OpenBundledEditor(string file, int line, int column)
     {
+#if CSAY_UPM
+        CsayUpm.OpenEditor(file, line, column);
+#else
         var launcher = ResolveEditorLauncher();
         if (launcher == null)
         {
@@ -865,6 +969,7 @@ public static class CsayEditor
         {
             Debug.LogError($"无法启动 Csay 编辑器 {launcher}：{error.Message}");
         }
+#endif
     }
 
     private static (string Output, string Error)? Generate(string file, string root, string staging, string name,
@@ -895,6 +1000,11 @@ public static class CsayEditor
             StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
         };
+#if CSAY_UPM
+        psi.FileName = csay;
+        var input = batch ? "--unity-batch=" + file : file;
+        psi.Arguments = CsayUpm.Quote(CsayUpm.CompilerFile) + " " + CsayUpm.Quote(input) + (batch ? "" : " --unity");
+#else
         if (windows)
         {
             psi.FileName = "cmd.exe";
@@ -910,16 +1020,21 @@ public static class CsayEditor
             var argument = batch ? "--unity-batch=" + file : file;
             psi.Arguments = "\"" + argument.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" + (batch ? string.Empty : " --unity");
         }
+#endif
         return psi;
     }
 
-    private static (int ExitCode, string Output, string Error) RunCompiler(ProcessStartInfo psi)
+    internal static (int ExitCode, string Output, string Error) RunCompiler(ProcessStartInfo psi, int timeout = -1)
     {
         using var process = Process.Start(psi);
         if (process == null) throw new InvalidOperationException("无法启动 Csay：" + psi.FileName);
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
-        process.WaitForExit();
+        if (!process.WaitForExit(timeout))
+        {
+            if (!process.HasExited) process.Kill();
+            throw new TimeoutException("Csay 编译器启动超时。");
+        }
         return (process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
     }
 
@@ -989,7 +1104,13 @@ internal static class CsayScript
     private static readonly string[] EditorChoices = { "Csay 自带编辑器", "Unity 外部脚本编辑器" };
 
     [InitializeOnLoadMethod]
-    private static void RegisterDiagnosticLinks() => EditorGUI.hyperLinkClicked += OpenDiagnostic;
+    private static void RegisterDiagnosticLinks()
+    {
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter) return;
+#endif
+        EditorGUI.hyperLinkClicked += OpenDiagnostic;
+    }
 
     private static void OpenDiagnostic(EditorWindow window, HyperLinkClickedEventArgs args)
     {
@@ -1004,6 +1125,9 @@ internal static class CsayScript
     [SettingsProvider]
     public static SettingsProvider CreateEditorPreferences()
     {
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter) return null;
+#endif
         if (Application.platform != RuntimePlatform.WindowsEditor) return null;
         return new SettingsProvider("Preferences/Csay", SettingsScope.User)
         {
@@ -1029,6 +1153,9 @@ internal static class CsayScript
     [InitializeOnLoadMethod]
     private static void RegisterDropHandlers()
     {
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter) return;
+#endif
 #if CSAY_ENTITY_ID
         DragAndDrop.AddDropHandlerV2(SceneDrop);
         DragAndDrop.AddDropHandlerV2(HierarchyDrop);
@@ -1170,6 +1297,9 @@ internal static class CsayScript
 #endif
         int line)
     {
+#if CSAY_UPM
+        if (CsayUpm.HasLegacyImporter) return false;
+#endif
         var path = AssetDatabase.GetAssetPath(id);
         if (string.IsNullOrEmpty(path) || !path.StartsWith("Assets/", StringComparison.Ordinal)) return false;
         if (path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -1199,4 +1329,7 @@ internal static class CsayScript
             Debug.LogWarning($"当前外部编辑器无法打开 {file}");
     }
 }
+#if CSAY_UPM
+}
+#endif
 #endif
