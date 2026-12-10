@@ -1,0 +1,5 @@
+{
+  "name": "Csay.Unity.Editor",
+  "includePlatforms": ["Editor"],
+  "autoReferenced": false
+}
