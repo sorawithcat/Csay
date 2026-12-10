@@ -8,6 +8,7 @@ import { builtinCallable, callableSignatureKey, callableTypeError } from './call
 import { ScopedBindings } from './scoped-bindings.ts'
 import type { Diagnostic } from './token.ts'
 import type { ProjectUnityAliases, UnityAliasMember } from './unity-aliases.ts'
+import { UNITY_PRELUDE_TYPES } from './unity-prelude.ts'
 
 type Ty = string
 
@@ -23,6 +24,7 @@ interface MemberSig {
   defaults?: (Expr | null)[]
   modes?: ('ref' | 'out' | null)[]
   unityAlias?: UnityAliasMember
+  declaringType?: string
 }
 
 interface Shape {
@@ -1028,6 +1030,7 @@ function collectShapes(decls: Decl[], unityAliases?: ProjectUnityAliases['types'
             minArgs: m.params.filter((p) => p.def === null).length, maxArgs: m.params.length,
             isStatic: m.kind === 'method' && m.modifiers.includes('静态'),
             unityAlias,
+            declaringType: d.name,
           })
         }
       } else if (m.kind === 'ifaceProp') {
@@ -1095,7 +1098,12 @@ function findInObject(ctx: Ctx, t: Ty, name: string, seen = new Set<string>()): 
 
 function bindUnityMember(ctx: Ctx, member: Extract<Expr, { kind: 'member' }>, sig: MemberSig, args: Expr[] = []): void {
   const alias = sig.unityAlias
-  if (!alias) return
+  if (!alias) {
+    if (ctx.unity && ctx.annotate && sig.declaringType !== undefined) {
+      member.csayMethod = !UNITY_PRELUDE_TYPES.has(sig.declaringType)
+    }
+    return
+  }
   member.unityAlias = alias
   for (const arg of args) {
     if (arg.kind !== 'named') continue
