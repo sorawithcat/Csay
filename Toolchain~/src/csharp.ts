@@ -1176,7 +1176,12 @@ export class CSharpGen {
 
   private emitRuntime(): void {
     this.emitDecimal()
-    this.open('public static class Csay运行时')
+    if (this.unity) {
+      this.push('#if UNITY_6000_6_OR_NEWER || UNITY_7000_0_OR_NEWER')
+      this.push('[global::Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]')
+      this.push('#endif')
+    }
+    this.open(this.unity ? 'public static partial class Csay运行时' : 'public static class Csay运行时')
     this.push('private static readonly Dictionary<int, StreamReader> 读文件句柄 = new Dictionary<int, StreamReader>();')
     this.push('private static readonly Dictionary<int, StreamWriter> 写文件句柄 = new Dictionary<int, StreamWriter>();')
     this.push('private static readonly Dictionary<int, bool> 读文件末尾 = new Dictionary<int, bool>();')
@@ -1184,6 +1189,7 @@ export class CSharpGen {
     if (!this.unity) {
       this.push('private static readonly System.Text.Json.JsonSerializerOptions JSON选项 = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };')
     }
+    if (this.unity) this.emitUnityFileCleanup()
     this.open('public static int 打开文件(string path, string mode)')
     this.push('try')
     this.push('{')
@@ -2050,6 +2056,9 @@ export class CSharpGen {
       this.push('')
     }
     if (this.unity) {
+      this.push('#if UNITY_6000_6_OR_NEWER || UNITY_7000_0_OR_NEWER')
+      this.push('[global::Unity.Scripting.LifecycleManagement.AutoStaticsCleanup]')
+      this.push('#endif')
       this.open('public static partial class Unity运行时')
       this.emitUnityVersionedMembers()
       this.emitUnityPhysicsMembers()
@@ -2746,6 +2755,25 @@ export class CSharpGen {
     }
   }
 
+  private emitUnityFileCleanup(): void {
+    this.push('#if UNITY_6000_6_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    this.push('[global::UnityEngine.OnExitingPlayMode]')
+    this.open('private static void 清理文件句柄()')
+    this.push('释放文件句柄(读文件句柄);')
+    this.push('释放文件句柄(写文件句柄);')
+    this.push('读文件末尾.Clear();')
+    this.push('下一个文件句柄 = 0;')
+    this.close()
+    this.open('private static void 释放文件句柄<T>(Dictionary<int, T> 句柄) where T : IDisposable')
+    this.open('foreach (var 文件 in 句柄.Values)')
+    this.push('try { 文件.Dispose(); }')
+    this.push('catch (IOException 错误) { UnityEngine.Debug.LogException(错误); }')
+    this.close()
+    this.push('句柄.Clear();')
+    this.close()
+    this.push('#endif')
+  }
+
   private emitUnityVersionedMembers(): void {
     this.push('#if UNITY_6000_0_OR_NEWER || UNITY_7000_0_OR_NEWER')
     this.push('public const AnimatorUpdateMode 固定动画更新 = AnimatorUpdateMode.Fixed;')
@@ -2823,8 +2851,13 @@ export class CSharpGen {
     this.push('#else')
     bodyProperties('velocity', 'drag', 'angularDrag')
     this.push('#endif')
+    this.push('#if UNITY_6000_1_OR_NEWER || UNITY_7000_0_OR_NEWER')
+    damping('AreaEffector2D', 'linearDamping', 'angularDamping')
+    damping('PointEffector2D', 'linearDamping', 'angularDamping')
+    this.push('#else')
     damping('AreaEffector2D', 'drag', 'angularDrag')
     damping('PointEffector2D', 'drag', 'angularDrag')
+    this.push('#endif')
     this.push('public static Vector3 取速度(CharacterController 对象) => 对象.velocity;')
     this.push('public static Vector3 取速度(UnityEngine.AI.NavMeshAgent 对象) => 对象.velocity;')
     for (const body of ['Rigidbody', 'ArticulationBody']) {
