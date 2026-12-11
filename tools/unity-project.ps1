@@ -54,3 +54,84 @@ function Find-CsayUnityAssetsAncestor([string]$Path) {
         $directory = $directory.Parent
     }
 }
+
+function Set-CsayUnityHotReload([string]$Project, [string]$CsayRoot, [switch]$Remove) {
+    $assets = Join-Path $Project 'Assets'
+    $settings = Join-Path $Project 'UserSettings'
+    $backupRoot = Join-Path $settings 'CsayHotReloadBackups'
+    $source = Join-Path $CsayRoot 'editors\Unity\UPM~\Runtime'
+    $target = Join-Path $assets 'CsayHotReload'
+    foreach ($path in @($assets, $settings, $target, $backupRoot)) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $directory = Get-Item -LiteralPath $path -Force
+        if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "热重载运行时目录不可用：$path"
+        }
+    }
+    $existing = Test-Path -LiteralPath $target -PathType Container
+    if ($Remove -and -not $existing) {
+        Write-Host '此工程没有单独安装的 Csay 热重载运行时。'
+        return
+    }
+    $files = @(Get-ChildItem -LiteralPath $source -File)
+    if ($files.Count -eq 0) { throw "找不到 Csay 热重载运行时：$source" }
+
+    if ($existing) {
+        $installed = @(Get-ChildItem -LiteralPath $target -Force)
+        $manifest = 'Csay.Unity.HotReload.asmdef.meta'
+        $sourceGuid = Select-String -LiteralPath (Join-Path $source $manifest) -Pattern '^guid: ([0-9a-f]{32})$'
+        $targetManifest = Join-Path $target $manifest
+        if (-not $sourceGuid -or -not (Test-Path -LiteralPath $targetManifest -PathType Leaf) -or
+            -not (Select-String -LiteralPath $targetManifest -Pattern ('^' + [regex]::Escape($sourceGuid.Line) + '$')) -or
+            @($installed | Where-Object { $_.PSIsContainer -or $_.Name -notin $files.Name -or
+                ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count -gt 0) {
+            throw "无法确认此目录只包含 Csay 热重载运行时，已保留原内容：$target"
+        }
+        if (-not $Remove -and $installed.Count -eq $files.Count) {
+            $changed = $files | Where-Object {
+                [IO.File]::ReadAllText($_.FullName).Replace("`r`n", "`n") -cne
+                    [IO.File]::ReadAllText((Join-Path $target $_.Name)).Replace("`r`n", "`n")
+            } | Select-Object -First 1
+            if (-not $changed) {
+                Write-Host "Csay 热重载运行时已是当前版本：$target"
+                return
+            }
+        }
+        if (Test-Path -LiteralPath (Join-Path $Project 'Temp\UnityLockfile')) {
+            throw '请先关闭此 Unity 工程，再更新或移除热重载运行时。'
+        }
+    }
+
+    $operation = [guid]::NewGuid().ToString('N')
+    $staging = Join-Path $settings "CsayHotReload-stage-$operation"
+    $backup = Join-Path $backupRoot $operation
+    $backupMeta = $Remove -and [IO.File]::Exists("$target.meta")
+    try {
+        if (-not $Remove) {
+            [IO.Directory]::CreateDirectory($staging) | Out-Null
+            foreach ($file in $files) { [IO.File]::Copy($file.FullName, (Join-Path $staging $file.Name)) }
+        }
+        if ($existing) {
+            [IO.Directory]::CreateDirectory($backupRoot) | Out-Null
+            [IO.Directory]::Move($target, $backup)
+        }
+        if ($backupMeta) { [IO.File]::Move("$target.meta", "$backup.meta") }
+        if (-not $Remove) { [IO.Directory]::Move($staging, $target) }
+    } catch {
+        if ([IO.Directory]::Exists($backup) -and -not [IO.Directory]::Exists($target)) {
+            [IO.Directory]::Move($backup, $target)
+        }
+        if ($backupMeta -and [IO.File]::Exists("$backup.meta") -and -not [IO.File]::Exists("$target.meta")) {
+            [IO.File]::Move("$backup.meta", "$target.meta")
+        }
+        throw
+    } finally {
+        if ([IO.Directory]::Exists($staging)) {
+            foreach ($file in $files) { [IO.File]::Delete((Join-Path $staging $file.Name)) }
+            [IO.Directory]::Delete($staging)
+        }
+    }
+    if ($existing) { Write-Host "旧运行时已备份到：$backup" }
+    if ($Remove) { Write-Host '已移除单独安装的 Csay 热重载运行时。' }
+    else { Write-Host "Csay 热重载运行时已安装：$target" }
+}

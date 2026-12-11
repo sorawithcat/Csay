@@ -3,30 +3,53 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkNames, checkTypeVisibility } from '../src/checker.ts'
+import { parse } from '../src/parser.ts'
 import { UNITY_PRELUDE_TYPES, UNITY_PRELUDE_FUNCS } from '../src/unity-prelude.ts'
+import { docFenceInfo } from './docs.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const dir = join(root, 'docs', '手册')
-const unityNames = new Set([...UNITY_PRELUDE_TYPES, ...UNITY_PRELUDE_FUNCS])
 const bad = []
 
-for (const file of readdirSync(dir).filter((f) => f.endsWith('.md')).sort()) {
+function dependencies(code) {
+  const { unit } = parse(code)
+  const declared = new Set()
+  function addTypes(decls) {
+    for (const decl of decls) {
+      if (decl.kind === 'namespace') addTypes(decl.decls)
+      else declared.add(decl.name)
+    }
+  }
+  addTypes(unit.decls)
+  return [
+    ...checkNames(unit).filter(d => UNITY_PRELUDE_FUNCS.has(/^未定义的名字「(.+)」$/.exec(d.message)?.[1])),
+    ...checkTypeVisibility(unit, { has: name => UNITY_PRELUDE_TYPES.has(name) && !declared.has(name) }),
+  ]
+}
+
+for (const file of readdirSync(dir, { recursive: true }).filter((f) => f.endsWith('.md')).sort()) {
   const lines = readFileSync(join(dir, file), 'utf8').split(/\r?\n/)
+  let fence = null
   let start = 0
   const body = []
   for (let i = 0; i < lines.length; i++) {
-    if (!start && lines[i].trim() === '```csay') {
+    const mark = docFenceInfo(lines[i])
+    if (mark && !fence) {
+      fence = mark
       start = i + 1
       continue
     }
-    if (start && lines[i].startsWith('```')) {
-      const used = new Set(body.join('\n').match(/[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*/g) || [])
-      for (const name of used) if (unityNames.has(name)) { bad.push(file + ':' + start + ' (' + name + ')'); break }
-      start = 0
+    if (mark) {
+      if (fence.language === 'csay') {
+        const dependency = dependencies(body.join('\n'))[0]
+        if (dependency) bad.push(file + ':' + (start + dependency.line) + ' ' + dependency.message.match(/「[^」]+」/)?.[0])
+      }
+      fence = null
       body.length = 0
       continue
     }
-    if (start) body.push(lines[i])
+    if (fence?.language === 'csay') body.push(lines[i])
   }
 }
 

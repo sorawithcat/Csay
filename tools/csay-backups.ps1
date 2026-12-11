@@ -1,17 +1,30 @@
-﻿function Get-CsayProgramBackupDirectory([string]$InstallPath) {
+﻿function Get-CsayProgramLayout {
+    [pscustomobject]@{
+        Directories = @('src', 'tools', 'docs', 'editors', 'selfhost', 'tests')
+        Files = @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat', '接入Unity.bat')
+    }
+}
+
+function Get-CsayInstallSettings([string]$InstallPath) {
     $settings = Join-Path $InstallPath 'csay-install.json'
     if (Test-Path -LiteralPath $settings -PathType Leaf) {
-        $saved = Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($saved.backupDirectory) { return [IO.Path]::GetFullPath($saved.backupDirectory) }
+        return Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json
     }
+}
+
+function Get-CsayProgramBackupDirectory([string]$InstallPath) {
+    $saved = Get-CsayInstallSettings $InstallPath
+    if ($saved.backupDirectory) { return [IO.Path]::GetFullPath($saved.backupDirectory) }
     Join-Path $InstallPath 'backups'
 }
 
-function Set-CsayProgramBackupDirectory([string]$InstallPath, [string]$Directory) {
+function Set-CsayProgramBackupDirectory([string]$InstallPath, [string]$Directory, [switch]$Uninstalled) {
     $settings = Join-Path $InstallPath 'csay-install.json'
     $temporary = $settings + '.' + [Guid]::NewGuid().ToString('N')
     try {
-        $json = ConvertTo-Json -InputObject @{ backupDirectory = $Directory } -Compress
+        $settingsData = @{ backupDirectory = $Directory }
+        if ($Uninstalled) { $settingsData.uninstalled = $true }
+        $json = ConvertTo-Json -InputObject $settingsData -Compress
         [IO.File]::WriteAllText($temporary, $json)
         if ([IO.File]::Exists($settings)) { [IO.File]::Replace($temporary, $settings, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $settings) }

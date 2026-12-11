@@ -40,6 +40,8 @@ export interface LoadOptions {
   unityPrelude?: CompilationUnit
   /** 在读取输入文件前记录编译所用的输入。 */
   beforeRead?: (path: string, kind: 'source' | 'unity-aliases') => void
+  /** 监听构建时记录引用路径，包括暂时不存在的文件。 */
+  onImport?: (path: string) => void
   trackSources?: boolean
   quickFixes?: boolean
   /** 编辑器中的依赖缓冲区。未提供的路径仍从磁盘读取。 */
@@ -66,7 +68,7 @@ function withoutBom(src: string): string {
 
 /** 引 的路径相对当前文件；不带扩展名时补 .csay。 */
 export function resolveImport(from: string, name: string): string {
-  return resolve(dirname(from), name.endsWith('.csay') ? name : name + '.csay')
+  return resolve(dirname(from), /\.csay$/i.test(name) ? name : name + '.csay')
 }
 
 export function loadProgram(entryPath: string, options: LoadOptions = {}): Loaded {
@@ -160,6 +162,7 @@ function loadProgramInternal(entryPath: string, entrySource?: string, options: L
     // 先递归处理依赖，保证被引文件排在被引者前面
     for (const directive of unit.usings) {
       const dep = resolveImport(path, directive.path)
+      options.onImport?.(dep)
       if (seen.has(dep)) continue
       const diskStamp = options.quickFixes ? dependencyStamp(dep) : undefined
       if (options.quickFixes ? diskStamp === undefined : !existsSync(dep)) {

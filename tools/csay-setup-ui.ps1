@@ -75,6 +75,7 @@ function Get-SetupDirectories {
     @{
         Target = $target
         Installed = $installed
+        Retained = -not $installed -and (Get-CsayInstallSettings $target).uninstalled -eq $true
         BackupDirectory = $directory
         PreviousPrefix = $script:detectedInstall
         CanMigrateInstall = $canMove
@@ -360,7 +361,9 @@ function Update-SetupState {
                 $installControls.Backup.Enabled = $true
             } elseif ($choices) {
                 $installAction.Text = '安装 Csay ' + $packageVersion
-                $installInfo.Text = '请选择空目录。安装后可从开始菜单打开 Csay 编辑器。'
+                $installInfo.Text = if ($choices.Retained) {
+                    '此目录保留了上次卸载前的数据，可重新安装。'
+                } else { '请选择空目录。安装后可从开始菜单打开 Csay 编辑器。' }
             }
             $installAction.Enabled = [bool]$choices
             $installControls.MoveInstall.Enabled = [bool]$choices.CanMigrateInstall

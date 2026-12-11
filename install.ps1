@@ -36,10 +36,63 @@ function Get-NodeVersion([string]$Exe) {
     }
 }
 
-$directories = @('src', 'tools', 'docs', 'editors', 'selfhost', 'examples', 'tests')
-$files = @('package.json', 'README.md', 'tsconfig.json', '编辑器.bat', '接入Unity.bat')
+function Resolve-CsayNode([switch]$PortableOnly) {
+    $nodeExe = $null
+    $selectedNodeVersion = $null
+    $minNodeVersion = [version]'22.6.0'
+    $sysNode = if (-not $PortableOnly) { Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if ($null -ne $sysNode) {
+        $systemVersion = Get-NodeVersion $sysNode.Source
+        if ($null -ne $systemVersion -and $systemVersion -ge $minNodeVersion) {
+            $nodeExe = $sysNode.Source
+            $selectedNodeVersion = $systemVersion
+            Write-Step "使用系统 Node：$nodeExe"
+        }
+    }
+
+    if ($null -eq $nodeExe) {
+        $nodeDir = Join-Path $Prefix 'node'
+        $nodeExe = Join-Path $nodeDir 'node.exe'
+        if (Test-Path -LiteralPath $nodeExe -PathType Leaf) { $selectedNodeVersion = Get-NodeVersion $nodeExe }
+        if ($null -eq $selectedNodeVersion -or $selectedNodeVersion -lt $minNodeVersion) {
+            Write-Step "未找到可用的 Node.js，正在下载便携版 Node $NodeVersion ..."
+            $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+            $tmp = Join-Path $tempRoot ('csay-node-' + [Guid]::NewGuid().ToString('N'))
+            [IO.Directory]::CreateDirectory($tmp) | Out-Null
+            $zip = Join-Path $tmp 'node.zip'
+            $extracted = Join-Path $tmp 'files'
+            try {
+                try { Invoke-WebRequest -Uri $NodeUrl -OutFile $zip -UseBasicParsing }
+                catch { throw "Node 下载失败：$($_.Exception.Message)。也可先安装 Node.js 22.6 或更新版本。" }
+                Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+                $found = Get-ChildItem -LiteralPath $extracted -Filter node.exe -Recurse | Select-Object -First 1
+                if ($null -eq $found) { throw 'Node 压缩包中没有 node.exe' }
+                New-Item -ItemType Directory -Force -Path $nodeDir | Out-Null
+                Copy-Item -LiteralPath $found.FullName -Destination $nodeExe -Force
+                Copy-Item -LiteralPath (Join-Path $found.Directory.FullName 'node_modules') -Destination $nodeDir -Recurse -Force -ErrorAction SilentlyContinue
+            } finally {
+                $resolvedTemp = (Get-Item -LiteralPath $tmp -Force).FullName
+                if ((Split-Path -Parent $resolvedTemp).TrimEnd('\') -ieq $tempRoot.TrimEnd('\')) {
+                    try {
+                        Assert-CsayBackupTree $resolvedTemp
+                        Remove-Item -LiteralPath $resolvedTemp -Recurse -Force
+                    } catch { Write-Warning "无法清理 Node 下载的临时目录：$resolvedTemp" }
+                }
+            }
+            $selectedNodeVersion = [version]$NodeVersion.Substring(1)
+        }
+        Write-Step "已安装便携版 Node：$nodeExe"
+    }
+    [pscustomobject]@{ Path = $nodeExe; Version = $selectedNodeVersion }
+}
+
+$layout = Get-CsayProgramLayout
+$directories = $layout.Directories
+$files = $layout.Files
 $programItems = $directories + $files + @('bin')
 $existing = Test-Path -LiteralPath (Join-Path $Prefix 'bin\csay.cmd') -PathType Leaf
+$retained = -not $existing -and (Get-CsayInstallSettings $Prefix).uninstalled -eq $true
+$temporaryRollback = Join-Path $Prefix ('.csay-rollback-' + [Guid]::NewGuid().ToString('N'))
 $oldPrefix = if ($PreviousPrefix) { [IO.Path]::GetFullPath($PreviousPrefix) }
 $switching = $oldPrefix -and ($oldPrefix.TrimEnd('\') -ine $Prefix.TrimEnd('\'))
 if ($MigrateInstall -and (-not $switching -or $existing -or
@@ -68,16 +121,41 @@ function Assert-ProgramBackupDirectory {
     }
 }
 
-function Backup-ProgramFiles([string]$From = $Prefix) {
-    $backup = Join-Path $backups (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+function Backup-ProgramFiles([string]$From = $Prefix, [switch]$Temporary) {
+    $backup = if ($Temporary) { $temporaryRollback } else { Join-Path $backups (Get-Date -Format 'yyyyMMdd-HHmmss-fff') }
     New-Item -ItemType Directory -Path $backup | Out-Null
-    Write-Step "正在备份现有程序：$backup"
+    if (-not $Temporary) { Write-Step "正在备份现有程序：$backup" }
     foreach ($name in $programItems) {
         $previous = Join-Path $From $name
-        if (Test-Path -LiteralPath $previous) { Copy-Item -LiteralPath $previous -Destination $backup -Recurse }
+        if (Test-Path -LiteralPath $previous) {
+            Assert-CsayBackupTree $previous
+            Copy-Item -LiteralPath $previous -Destination $backup -Recurse
+        }
     }
-    Write-Step "备份已完成：$backup"
+    if (-not $Temporary) { Write-Step "备份已完成：$backup" }
     return $backup
+}
+
+function Remove-TemporaryRollback([string]$Backup) {
+    if ($Backup -ne $temporaryRollback -or -not (Test-Path -LiteralPath $Backup -PathType Container)) { return }
+    $resolved = (Get-Item -LiteralPath $Backup -Force).FullName
+    if ((Split-Path -Parent $resolved).TrimEnd('\') -ine $Prefix.TrimEnd('\')) { return }
+    try {
+        Assert-CsayBackupTree $resolved
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    } catch { Write-Warning "暂时无法移除安装恢复文件：$resolved" }
+}
+
+function Copy-CsayExamples([string]$From, [string]$To) {
+    if (-not (Test-Path -LiteralPath $From -PathType Container)) { return }
+    $target = Get-Item -LiteralPath $To -Force -ErrorAction SilentlyContinue
+    if ($target -and (-not $target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint))) { return }
+    if (-not $target) { [IO.Directory]::CreateDirectory($To) | Out-Null }
+    foreach ($item in Get-ChildItem -LiteralPath $From -Force) {
+        $path = Join-Path $To $item.Name
+        if ($item.PSIsContainer) { Copy-CsayExamples $item.FullName $path }
+        elseif (-not (Test-Path -LiteralPath $path)) { [IO.File]::Copy($item.FullName, $path) }
+    }
 }
 
 function Restore-ProgramFiles([string]$Backup) {
@@ -96,10 +174,18 @@ function Undo-ProgramChange([string]$Backup, $Failure) {
         throw "操作失败：$($Failure.Exception.Message)。自动恢复失败：$($_.Exception.Message)。备份目录：$Backup"
     }
     Write-Step "已恢复操作前的程序文件：$Backup"
+    Remove-TemporaryRollback $Backup
     throw $Failure
 }
 
 Write-Step "安装目录：$Prefix"
+$prefixItem = Get-Item -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue
+if ($prefixItem -and (-not $prefixItem.PSIsContainer -or ($prefixItem.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+    throw "请选择普通文件夹作为安装目录：$Prefix"
+}
+if ($retained -and ($programItems | Where-Object { Test-Path -LiteralPath (Join-Path $Prefix $_) })) {
+    throw '上次卸载后还存在同名程序文件。请选择其他目录，或先检查这些文件。'
+}
 if (-not $ConfigureBackups -and (Find-CsayUnityAssetsAncestor $Prefix)) {
     throw '不能将 Csay Windows 工具安装在 Unity 的 Assets 下。请选择工程外的安装目录，或在 Unity Package Manager 安装 Csay Unity 包。'
 }
@@ -118,7 +204,7 @@ if ($ConfigureBackups) {
 }
 
 if ($RestoreBackup) {
-    if (-not $existing -and (Test-Path -LiteralPath $Prefix) -and
+    if (-not $existing -and -not $retained -and (Test-Path -LiteralPath $Prefix) -and
         (-not (Test-Path -LiteralPath $Prefix -PathType Container) -or
             (Get-ChildItem -LiteralPath $Prefix -Force | Select-Object -First 1))) {
         throw '请选择已有的 Csay 安装或空目录作为恢复目标。'
@@ -129,14 +215,21 @@ if ($RestoreBackup) {
         throw '请选择当前备份目录中的一份完整程序备份。'
     }
     Assert-CsayBackupTree $selectedBackup
+    $savedLauncher = Join-Path $selectedBackup 'bin\csay.cmd'
+    $portableNode = Join-Path $Prefix 'node\node.exe'
+    if ((Select-String -LiteralPath $savedLauncher -SimpleMatch '%~dp0..\node\node.exe' -Quiet) -and
+        -not (Test-Path -LiteralPath $portableNode -PathType Leaf)) {
+        $null = Resolve-CsayNode -PortableOnly
+    }
     New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
-    $current = if ($existing -and -not $SkipBackup) { Backup-ProgramFiles }
+    $current = if ($existing) { Backup-ProgramFiles -Temporary:$SkipBackup }
     try {
         Restore-ProgramFiles $selectedBackup
     } catch {
         if ($current) { Undo-ProgramChange $current $_ }
         throw
     }
+    Remove-TemporaryRollback $current
     Write-Step "已恢复程序文件：$selectedBackup"
     return
 }
@@ -160,10 +253,11 @@ if ($KeepIntegration -and $existing) {
     }
     $NoPath = $NoPath -or ($oldPathEntries -notcontains $oldBin)
     $association = Get-Item -LiteralPath 'HKCU:\Software\Classes\Csay.Source\shell\open\command' -ErrorAction SilentlyContinue
-    $oldLauncher = Join-Path $oldBin 'csay.cmd'
+    $oldLaunchers = @((Join-Path $oldBin 'csay.cmd'), (Join-Path $oldBin 'csay-editor.cmd')) |
+        ForEach-Object { "`"$_`" `"%1`"" }
     $extension = Get-Item -LiteralPath 'HKCU:\Software\Classes\.csay' -ErrorAction SilentlyContinue
     $NoAssociation = $NoAssociation -or -not $extension -or $extension.GetValue('') -ne 'Csay.Source' -or
-        -not $association -or $association.GetValue('') -ine "`"$oldLauncher`" `"%1`""
+        -not $association -or $association.GetValue('') -notin $oldLaunchers
     $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Csay 编辑器.lnk'
     if (-not $NoShortcut -and (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) {
         $shell = New-Object -ComObject WScript.Shell
@@ -172,7 +266,7 @@ if ($KeepIntegration -and $existing) {
         $NoShortcut = $true
     }
 }
-if (-not $existing -and (Test-Path -LiteralPath $Prefix -PathType Container) -and
+if (-not $existing -and -not $retained -and (Test-Path -LiteralPath $Prefix -PathType Container) -and
     (Get-ChildItem -LiteralPath $Prefix -Force | Select-Object -First 1)) {
     throw '所选目录不是已有 Csay 安装，并且含有其他文件。请选择空目录或原 Csay 安装目录。'
 }
@@ -197,47 +291,11 @@ if ($MigrateInstall -and (Test-Path -LiteralPath (Join-Path $oldPrefix 'node\nod
     Assert-CsayBackupTree $oldNode
     Copy-Item -LiteralPath $oldNode -Destination $newNode -Recurse
 }
-# 选择 Node：优先使用能运行 TypeScript 的系统 Node，否则下载官方便携版。
-$nodeExe = $null
+# 优先使用支持 TypeScript 的系统 Node。
+$runtime = Resolve-CsayNode
+$nodeExe = $runtime.Path
+$selectedNodeVersion = $runtime.Version
 $nodeOptions = ''
-$selectedNodeVersion = $null
-$minNodeVersion = [version]'22.6.0'
-$sysNode = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($null -ne $sysNode) {
-    $systemVersion = Get-NodeVersion $sysNode.Source
-    if ($null -ne $systemVersion -and $systemVersion -ge $minNodeVersion) {
-        $nodeExe = $sysNode.Source
-        $selectedNodeVersion = $systemVersion
-        Write-Step "使用系统 Node：$nodeExe"
-    }
-}
-
-if ($null -eq $nodeExe) {
-    $nodeDir = Join-Path $Prefix 'node'
-    $nodeExe = Join-Path $nodeDir 'node.exe'
-    if (Test-Path -LiteralPath $nodeExe -PathType Leaf) { $selectedNodeVersion = Get-NodeVersion $nodeExe }
-    if ($null -eq $selectedNodeVersion -or $selectedNodeVersion -lt $minNodeVersion) {
-        Write-Step "未找到可用的 Node.js，正在下载便携版 Node $NodeVersion ..."
-        $zip = Join-Path $env:TEMP "csay-node-$NodeVersion.zip"
-        try {
-            Invoke-WebRequest -Uri $NodeUrl -OutFile $zip -UseBasicParsing
-        } catch {
-            throw "Node 下载失败。请先安装 Node.js 22.6 或更高版本后重试：https://nodejs.org/"
-        }
-        $tmp = Join-Path $env:TEMP "csay-node-$NodeVersion"
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-        $found = Get-ChildItem -LiteralPath $tmp -Filter node.exe -Recurse | Select-Object -First 1
-        if ($null -eq $found) { throw "Node 压缩包中没有 node.exe" }
-        New-Item -ItemType Directory -Force -Path $nodeDir | Out-Null
-        Copy-Item -LiteralPath $found.FullName -Destination $nodeExe -Force
-        Copy-Item -LiteralPath (Join-Path $found.Directory.FullName 'node_modules') -Destination $nodeDir -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-        $selectedNodeVersion = [version]$NodeVersion.Substring(1)
-    }
-    Write-Step "已安装便携版 Node：$nodeExe"
-}
 if (($selectedNodeVersion.Major -eq 22 -and $selectedNodeVersion.Minor -lt 18) -or
     ($selectedNodeVersion.Major -eq 23 -and $selectedNodeVersion.Minor -lt 6)) {
     $nodeOptions = 'set "NODE_OPTIONS=--experimental-strip-types %NODE_OPTIONS%"'
@@ -249,10 +307,13 @@ $bin = Join-Path $Prefix 'bin'
 $launcher = Join-Path $bin 'csay.cmd'
 $editorLauncher = Join-Path $bin 'csay-editor.cmd'
 $nodeCommand = 'node'
-if ($nodeExe -like "$Prefix*") { $nodeCommand = '"%~dp0..\node\node.exe"' }
+if ([IO.Path]::GetFullPath($nodeExe) -ieq (Join-Path $Prefix 'node\node.exe')) {
+    $nodeCommand = '"%~dp0..\node\node.exe"'
+}
 if ($MigrateBackups) { Copy-CsayProgramBackups $previousBackupOwner $previousBackups $backups }
 if ($BackupExisting -and $MigrateInstall) { $null = Backup-ProgramFiles $oldPrefix }
-$backup = if ($BackupExisting -and $existing) { Backup-ProgramFiles }
+if (-not $existing) { Set-CsayProgramBackupDirectory $Prefix $backups -Uninstalled }
+$backup = Backup-ProgramFiles -Temporary:(-not ($existing -and $BackupExisting))
 try {
     Write-Step '正在复制程序文件'
     foreach ($item in $directories) {
@@ -266,6 +327,7 @@ try {
         $from = Join-Path $Source $file
         if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $Prefix -Force }
     }
+    Copy-CsayExamples (Join-Path $Source 'examples') (Join-Path $Prefix 'examples')
     $installedManifest = Join-Path $Prefix 'package.json'
     $manifest = [IO.File]::ReadAllText($installedManifest) | ConvertFrom-Json
     if (-not $manifest.PSObject.Properties['name']) {
@@ -297,6 +359,7 @@ exit /b %errorlevel%
     if ($backup) { Undo-ProgramChange $backup $_ }
     throw
 }
+Remove-TemporaryRollback $backup
 
 # 用户 PATH
 if (-not $NoPath) {
@@ -336,7 +399,7 @@ if (-not $NoAssociation) {
     Set-ItemProperty -Path $prog -Name '(default)' -Value 'Csay 源文件'
     $cmd = Join-Path $prog 'shell\open\command'
     New-Item -Path $cmd -Force | Out-Null
-    Set-ItemProperty -Path $cmd -Name '(default)' -Value "`"$launcher`" `"%1`""
+    Set-ItemProperty -Path $cmd -Name '(default)' -Value "`"$editorLauncher`" `"%1`""
     $icon = Join-Path $prog 'DefaultIcon'
     New-Item -Path $icon -Force | Out-Null
     Set-ItemProperty -Path $icon -Name '(default)' -Value "$launcher,0"
@@ -350,7 +413,8 @@ if (-not $NoShortcut) {
         $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Csay 编辑器.lnk'
         $shortcut = $shell.CreateShortcut($lnk)
         $shortcut.TargetPath = $editorLauncher
-        $shortcut.WorkingDirectory = $Prefix
+        $documents = [Environment]::GetFolderPath('MyDocuments')
+        $shortcut.WorkingDirectory = if ([IO.Directory]::Exists($documents)) { $documents } else { $Prefix }
         $shortcut.Description = 'Csay 语言编辑器'
         $shortcut.Save()
         Write-Step "已创建开始菜单快捷方式"

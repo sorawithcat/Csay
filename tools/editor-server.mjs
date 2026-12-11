@@ -20,6 +20,7 @@ import { findExternalEditors, installExternalEditor, readExternalEditorExtension
 import { validateEditorRepairs } from './editor-repairs.mjs'
 import { closeDebugSessions, getDebugSession, startDebugSession } from './editor-debug.mjs'
 import { closeEditorRuns, getEditorRun, startEditorRun } from './editor-run.mjs'
+import { cleanFileName as cleanName, projectRelativePath, reservedOnWindows } from '../src/project-paths.ts'
 import { checkEditorRelease, installEditorRelease, supportsEditorRelease, waitForEditorRelease } from './editor-release.mjs'
 import { deleteTimelineVersion, getTimelineLimit, listTimeline, moveTimeline, prepareTimelineVersion, readTimelineVersion, renameTimelineVersion, setTimelineLimit } from './editor-timeline.mjs'
 import { defaultPort, editorPortOccupied, editorPortShared, editorPosition, editorUrl, fallbackPorts, findRunningEditor, openEditorUrl, readEditorStartupBuild, rememberEditor, reuseEditor } from './editor-startup.mjs'
@@ -96,7 +97,7 @@ const build = readEditorStartupBuild()
 const instance = process.pid + '-' + Date.now()
 
 let FILE = null
-let WORKSPACE = ROOT
+let WORKSPACE = process.cwd()
 
 if (startArg) {
   const START = resolve(startArg)
@@ -130,7 +131,7 @@ function editorSourceOverride(buffers) {
   const key = (path) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path)
   const sources = new Map()
   for (const [path, text] of Object.entries(buffers ?? {})) {
-    if (extname(path) === '.csay' && typeof text === 'string') sources.set(key(path), text)
+    if (extname(path).toLowerCase() === '.csay' && typeof text === 'string') sources.set(key(path), text)
   }
   return (path) => sources.get(key(path))
 }
@@ -156,6 +157,15 @@ async function analyzeText(text, file, sourceOverride) {
 
 const recentRunBuilds = new Map()
 const runSourceBudget = 4 * 1024 * 1024
+let editorRunBuildDirectory
+
+function runBuildDirectory() {
+  if (!editorRunBuildDirectory) {
+    mkdirSync(BUILD, { recursive: true })
+    editorRunBuildDirectory = mkdtempSync(join(BUILD, '.editor-runs-'))
+  }
+  return editorRunBuildDirectory
+}
 
 function runDiskStamp(stat) {
   const file = fileDiskStamp(stat)
@@ -190,13 +200,14 @@ async function buildAndRun(file, res, text, entryStat) {
   const { findCompiler, compile } = await import('../src/compiler.ts')
   const fromSnippet = entryStat === undefined
   const entryStamp = runDiskStamp(entryStat)
-  const stem = basename(file, '.csay')
-  const cPath = join(BUILD, stem + '.c')
-  const exePath = join(BUILD, stem + '.exe')
-  const stampPath = join(BUILD, stem + '.stamp')
+  const directory = runBuildDirectory()
+  const stem = basename(file).replace(/\.csay$/i, '')
+  const cPath = join(directory, stem + '.c')
+  const exePath = join(directory, stem + '.exe')
+  const stampPath = join(directory, stem + '.stamp')
 
   function execute(diags, compiled) {
-    const run = startEditorRun(exePath, { diags, compiled })
+    const run = startEditorRun(exePath, fromSnippet ? directory : dirname(file), { diags, compiled })
     res.once('close', () => { if (!res.writableEnded) run.stop('运行请求已断开') })
     return run.wait()
   }
@@ -270,11 +281,10 @@ async function buildAndRun(file, res, text, entryStat) {
     } catch (e) {
       return { ok: false, diags, output: '', error: '代码生成失败：' + String(e.message ?? e) }
     }
-    mkdirSync(BUILD, { recursive: true })
     rmSync(stampPath, { force: true })
     writeFileSync(cPath, '#define CSAY_EDITOR_RUN 1\n' + generated.code, 'utf8')
     try {
-      compile(cc, cPath, exePath, BUILD)
+      compile(cc, cPath, exePath, directory)
       writeFileSync(stampPath, stamp, 'utf8')
     } catch (e) {
       const err = e
@@ -533,7 +543,6 @@ const imageTypes = new Map(Object.entries({
 }))
 const binaryExtensions = /\.(?:pdf|png|jpe?g|gif|webp|bmp|ico|avif|heic|tiff?|mp[34]|wav|ogg|webm|exe|dll|bin|zip|7z|rar|gz|tgz|tar|docx?|xlsx?|pptx?|woff2?|ttf|otf|sqlite3?)$/i
 const legacyTextExtensions = /\.(?:txt|md|log|csv|tsv|ini|cfg|conf|bat|cmd|ps1|json|xml|ya?ml|html?|css|js|ts|py|c|h|cpp|cs)$/i
-const reservedOnWindows = /[. ]$|^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])\s*(?:\.|$)/i
 
 function fileDiskStamp(entry) {
   return entry?.isFile() ? `${entry.mtimeNs}:${entry.ctimeNs}:${entry.size}:${entry.ino}` : null
@@ -788,13 +797,6 @@ function encodeTextFile(text, { encoding, bom }) {
     : encoding === 'utf-16le' ? [0xff, 0xfe] : [0xef, 0xbb, 0xbf]), bytes]) : bytes
 }
 
-function cleanName(name) {
-  const n = String(name ?? '').trim()
-  if (!n || n === '.' || n === '..') return ''
-  if (/[\\/:*?"<>|\x00-\x1f]/.test(n) || (process.platform === 'win32' && reservedOnWindows.test(n))) return ''
-  return n
-}
-
 async function importNameTaken(path, error) {
   if (error.code === 'EEXIST' || error.code === 'EISDIR') return true
   // Windows 也可能把重名目录报告为 EPERM。
@@ -875,7 +877,7 @@ function saveEditorText(file, content, textFormat, nextBytes, previousBytes, res
 
 function projectFile(dir) {
   try {
-    const found = readdirSync(dir).filter((f) => f.endsWith('.csayproj')).sort()[0]
+    const found = readdirSync(dir).filter((f) => /\.csayproj$/i.test(f)).sort()[0]
     if (found) return join(dir, found)
   } catch {}
   return join(dir, PROJECT_FILE)
@@ -921,10 +923,10 @@ function normalizeTarget(dir, raw) {
   if (!entry) throw new Error('多目标缺少入口文件')
   if (!output) throw new Error('多目标缺少输出文件名：' + entry)
   const entryPath = resolve(dir, entry)
-  const rel = relative(dir, entryPath)
-  if (!rel || rel.startsWith('..') || rel.includes(':')) throw new Error('入口文件必须位于项目目录内：' + entry)
-  if (extname(entryPath) !== '.csay') throw new Error('入口文件必须是 .csay：' + entry)
-  if (!existsSync(entryPath)) throw new Error('入口文件不存在：' + entry)
+  const rel = projectRelativePath(dir, entryPath)
+  if (!rel) throw new Error('入口文件必须位于项目目录内：' + entry)
+  if (extname(entryPath).toLowerCase() !== '.csay') throw new Error('入口文件必须是 .csay：' + entry)
+  if (!statSync(entryPath, { throwIfNoEntry: false })?.isFile()) throw new Error('入口文件不存在：' + entry)
   return {
     name: cleanName(raw?.name) || output,
     entry: rel.replace(/\\/g, '/'),
@@ -969,15 +971,17 @@ function normalizeProject(dir, input) {
   }
   const rawTargets = Array.isArray(input?.targets) ? input.targets : []
   let targets = rawTargets.map((t) => normalizeTarget(dir, t))
-  const output = cleanName(input?.output) || name
+  const requestedOutput = String(input?.output ?? '').trim()
+  const output = cleanName(requestedOutput || name)
+  if (!output) throw new Error('项目输出名必须是有效的文件名：' + requestedOutput)
   if (!targets.length) {
     const entry = String(input?.entry || fallback.entry).replace(/\\/g, '/')
     if (!entry) throw new Error('请选择项目入口文件')
     const entryPath = resolve(dir, entry)
-    const rel = relative(dir, entryPath)
-    if (!rel || rel.startsWith('..') || rel.includes(':')) throw new Error('入口文件必须位于项目目录内')
-    if (extname(entryPath) !== '.csay') throw new Error('入口文件必须是 .csay')
-    if (!existsSync(entryPath)) throw new Error('入口文件不存在：' + entry)
+    const rel = projectRelativePath(dir, entryPath)
+    if (!rel) throw new Error('入口文件必须位于项目目录内')
+    if (extname(entryPath).toLowerCase() !== '.csay') throw new Error('入口文件必须是 .csay')
+    if (!statSync(entryPath, { throwIfNoEntry: false })?.isFile()) throw new Error('入口文件不存在：' + entry)
     targets = [{ name: output, entry: rel.replace(/\\/g, '/'), output }]
   }
   const seenName = new Set()
@@ -1398,7 +1402,7 @@ async function handleRequest(req, res) {
     const body = await readJson(req)
     const file = resolve(String(body.file ?? ''))
     const project = findUnityAssetProject(file)
-    if (!initialUnityProject || !project || relative(WORKSPACE, project.assets) !== '' || extname(file) !== '.csay' ||
+    if (!initialUnityProject || !project || relative(WORKSPACE, project.assets) !== '' || extname(file).toLowerCase() !== '.csay' ||
         !statSync(file, { throwIfNoEntry: false })?.isFile()) return json(res, 404, { error: '工程中没有这个脚本' })
     const view = [...editorViews].reverse().find((client) => !client.destroyed && !client.writableEnded)
     if (!view) return json(res, 200, { ok: false })
@@ -1447,7 +1451,7 @@ async function handleRequest(req, res) {
     const dir = dirname(f)
     const unityProject = findUnityAssetProject(f)
     const type = extname(f).toLowerCase()
-    const { bytes: _, ...data } = extname(f) === '.csay'
+    const { bytes: _, ...data } = extname(f).toLowerCase() === '.csay'
       ? { content: readFileSync(f, 'utf8').replace(/^\uFEFF/, '') }
       : imageTypes.has(type) ? { preview: 'image', content: '' } : await readFilePreview(f, Number(entry.size))
     res.setHeader('Cache-Control', 'no-store')
@@ -1545,7 +1549,7 @@ async function handleRequest(req, res) {
     if (!entry?.isFile()) return json(res, 404, { error: '文件已移动或删除，请从文件树重新打开。' })
     const restored = body.restoreId === undefined ? null : readTimelineVersion(f, body.restoreId)
     const text = restored?.content ?? String(body.content ?? '')
-    if (extname(f) !== '.csay') {
+    if (extname(f).toLowerCase() !== '.csay') {
       if (imageTypes.has(extname(f).toLowerCase())) return json(res, 400, { error: '请在图片面板另存图片副本。' })
       const data = await readFilePreview(f, Number(entry.size))
       if (data.preview !== 'text' || data.truncated) return json(res, 400, { error: '此文件不能作为完整文本保存。' })
@@ -1561,7 +1565,7 @@ async function handleRequest(req, res) {
     }
     const previousBytes = readFileSync(f)
     const previous = previousBytes.toString('utf8').replace(/^\uFEFF/, '')
-    const content = !restored && previous.replace(/\r\n?/g, '\n') === text ? previous : text
+    const content = restored ? text : preserveTextNewlines(text, previous)
     if (previous !== content || restored) {
       if (typeof body.baseContent === 'string' && previous !== body.baseContent) {
         return json(res, 409, { error: '磁盘上的文件已修改。本次未保存，请先保留当前编辑内容，再重新打开文件合并改动。' })
@@ -1595,7 +1599,7 @@ async function handleRequest(req, res) {
     if (existsSync(target)) return json(res, 409, { error: '同名文件或文件夹已存在' })
     try {
       if (kind === 'dir') mkdirSync(target)
-      else writeFileSync(target, extname(target) === '.csay' ? '// 新文件\n打印("你好");\n' : '', { encoding: 'utf8', flag: 'wx' })
+      else writeFileSync(target, extname(target).toLowerCase() === '.csay' ? '// 新文件\n打印("你好");\n' : '', { encoding: 'utf8', flag: 'wx' })
     } catch (e) {
       return json(res, 500, { error: '创建失败：' + String(e.message ?? e) })
     }
@@ -1647,10 +1651,10 @@ async function handleRequest(req, res) {
     }
     if (!existsSync(p)) return json(res, 404, { error: '文件或文件夹不存在' })
     const isDir = statSync(p).isDirectory()
-    const isSource = !isDir && extname(p) === '.csay'
+    const isSource = !isDir && extname(p).toLowerCase() === '.csay'
     let name = cleanName(body.name)
     if (!name) return json(res, 400, { error: '名称不能为空，也不能包含 \\ / : * ? " < > |' })
-    if (isSource && !name.endsWith('.csay')) name += '.csay'
+    if (isSource && !/\.csay$/i.test(name)) name += '.csay'
     const target = join(dirname(p), name)
     if (target === p) return json(res, 200, { ok: true, path: p })
     if (existsSync(target)) return json(res, 409, { error: '同名文件或文件夹已存在' })
@@ -1714,7 +1718,7 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && url.pathname === '/api/rename-symbol') {
     const body = await readJson(req)
     const f = resolve(String(body.file ?? ''))
-    if (extname(f) !== '.csay') return json(res, 400, { error: '只能重命名 .csay 文件' })
+    if (extname(f).toLowerCase() !== '.csay') return json(res, 400, { error: '只能重命名 .csay 文件' })
     const next = String(body.next ?? '')
     if (!new RegExp(`^${lexical.identifier}$`, 'u').test(next)) {
       return json(res, 400, { error: '名字只能由字母、数字、下划线或汉字组成，且不能以数字开头' })
@@ -1763,7 +1767,7 @@ async function handleRequest(req, res) {
     }
     const root = resolve(String(body.dir || WORKSPACE))
     const file = typeof body.file === 'string' && body.file ? resolve(body.file) : null
-    const textPreview = !!file && extname(file) !== '.csay'
+    const textPreview = !!file && extname(file).toLowerCase() !== '.csay'
     let replaceable = true
     const buffers = new Map(Object.entries(body.buffers ?? {}).filter(([, value]) => typeof value === 'string'))
     const needle = new RegExp(body.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), body.matchCase ? 'gu' : 'giu')
@@ -1808,7 +1812,7 @@ async function handleRequest(req, res) {
 
   if (req.method === 'POST' && url.pathname === '/api/import-path') {
     const { file, target } = await readJson(req)
-    if (typeof file !== 'string' || typeof target !== 'string' || extname(file) !== '.csay' || extname(target) !== '.csay' ||
+    if (typeof file !== 'string' || typeof target !== 'string' || extname(file).toLowerCase() !== '.csay' || extname(target).toLowerCase() !== '.csay' ||
         relative(file, target) === '' || !statSync(target, { throwIfNoEntry: false })?.isFile()) {
       return json(res, 400, { error: '请选择另一个存在的 .csay 文件。' })
     }
@@ -1868,7 +1872,7 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && url.pathname === '/api/run') {
     const body = await readJson(req)
     const f = resolve(String(body.file ?? FILE))
-    if (extname(f) !== '.csay') return json(res, 400, { error: '只能运行 .csay 文件' })
+    if (extname(f).toLowerCase() !== '.csay') return json(res, 400, { error: '只能运行 .csay 文件' })
     const entry = statSync(f, { bigint: true, throwIfNoEntry: false })
     if (!entry?.isFile()) return json(res, 404, { error: '文件已移动或删除，请从文件树重新打开。' })
     if (usesUnitySource(f)) return json(res, 400, { error: 'Unity 脚本请在 Unity 中进入 Play 模式运行。' })
@@ -1954,7 +1958,7 @@ async function handleRequest(req, res) {
     try {
       const project = normalizeProject(dir, body.project)
       const target = body.path ? resolve(String(body.path)) : projectFile(dir)
-      if (extname(target) !== '.csayproj') return json(res, 400, { error: '项目文件必须以 .csayproj 结尾' })
+      if (extname(target).toLowerCase() !== '.csayproj') return json(res, 400, { error: '项目文件必须以 .csayproj 结尾' })
       writeFileSync(target, JSON.stringify(project, null, 2) + '\n', 'utf8')
       return json(res, 200, { ok: true, path: target, project })
     } catch (e) {
@@ -2045,6 +2049,10 @@ function closeEditor(reason) {
   const runsClosed = closeEditorRuns()
   server.close(async () => {
     await runsClosed
+    if (editorRunBuildDirectory) {
+      try { rmSync(editorRunBuildDirectory, { recursive: true, force: true }) }
+      catch (error) { console.error('清理编辑器运行目录失败：' + error.message) }
+    }
     await Promise.allSettled(new Set(packageJobs.values()))
     await waitForEditorRelease()
     if (reason === 'idle' && process.connected) process.send('idle', () => process.exit(0))

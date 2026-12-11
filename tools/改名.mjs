@@ -31,7 +31,7 @@ export function renameSymbol(entry, source, line, col, next, workspace) {
   const groups = new Map()
   for (const ref of found.refs) {
     const file = resolve(ref.file)
-    if (!file.endsWith('.csay')) continue
+    if (!/\.csay$/i.test(file)) continue
     if (!inside(root, file)) continue
     if (!groups.has(file)) groups.set(file, [])
     groups.get(file).push(ref)

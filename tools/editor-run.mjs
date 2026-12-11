@@ -8,7 +8,7 @@ const outputLimit = 1024 * 1024
 const inputLease = 180_000
 
 class EditorRun {
-  constructor(exePath, details) {
+  constructor(exePath, cwd, details) {
     this.id = randomUUID()
     this.marker = '##CSAYRUN|' + this.id + '|INPUT##'
     this.details = details
@@ -24,6 +24,7 @@ class EditorRun {
     copyFileSync(exePath, this.executable)
     try {
       this.child = spawn(this.executable, [], {
+        cwd,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, CSAY_NO_PAUSE: '1', CSAY_EDITOR_INPUT: this.marker },
@@ -140,8 +141,8 @@ class EditorRun {
   }
 }
 
-export function startEditorRun(exePath, details) {
-  const run = new EditorRun(exePath, details)
+export function startEditorRun(exePath, cwd, details) {
+  const run = new EditorRun(exePath, cwd, details)
   runs.set(run.id, run)
   return run
 }

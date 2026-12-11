@@ -5,11 +5,11 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const BUILD = join(ROOT, 'build')
+const BUILD = process.env.CSAY_BUILD_DIR ? resolve(process.env.CSAY_BUILD_DIR) : join(ROOT, 'build')
 const TCC = join(ROOT, 'tools', 'tcc', 'tcc.exe')
 const COMPILER = join(ROOT, 'selfhost', '编译器.csay')
 

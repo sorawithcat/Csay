@@ -8,7 +8,7 @@ import { builtinCallable, callableTypeError } from './callable-types.ts'
 import type {
   CompilationUnit, Decl, Expr, Member, Modifier, Param, Stmt, TypeRef,
 } from './ast.ts'
-import { posix } from 'node:path'
+import { dirname, posix, relative } from 'node:path'
 
 export class CSharpUnsupported extends Error {}
 
@@ -491,6 +491,8 @@ export interface CSharpOptions {
   unityImports?: string[]
   unityUi?: boolean
   unityAliases?: ProjectUnityAliases['types']
+  /** 生成供 Unity Player 加载的独立 .NET Standard 模块。 */
+  hotEntry?: string
 }
 
 function isInterface(decl: Decl): boolean {
@@ -530,6 +532,7 @@ export class CSharpGen {
   private skipDecls: Set<string>
   private entryName: string
   private sourcePath: string | undefined
+  private hotEntry: string | undefined
   private captured = false
   private fresh = 0
   private emittedLambdas = 0
@@ -554,6 +557,7 @@ export class CSharpGen {
     this.skipDecls = new Set([...(options.skipDecls ?? [])].map(csharpIdentifier))
     this.entryName = csharpIdentifier(options.entryName ?? 'Csay入口')
     this.sourcePath = options.sourcePath && !/["\r\n]/.test(options.sourcePath) ? options.sourcePath : undefined
+    this.hotEntry = options.hotEntry
     for (const s of unit.stmts) {
       if (s.kind !== 'localFunc') continue
       if (s.genericInstance) {
@@ -623,7 +627,7 @@ export class CSharpGen {
     this.push('using System.IO;')
     this.push('using System.Collections.Generic;')
     this.push('using System.Collections;')
-    if (!this.unity) {
+    if (!this.unity && !this.hotEntry) {
       this.push('using System.Text.Json;')
       this.push('using System.Text.Json.Nodes;')
     }
@@ -654,7 +658,7 @@ export class CSharpGen {
     if (this.emitRuntimeCode) this.emitRuntime()
     for (const d of this.decls) {
       if (this.skipDecls.has(d.name)) continue
-      this.emitDecl(d)
+      this.withHotSource(d.sourceFile, () => this.emitDecl(d))
     }
     if (this.emitEntryCode) this.emitEntry()
     return this.out.join('\n') + '\n'
@@ -696,6 +700,18 @@ export class CSharpGen {
 
   private sourceLine(line: number): void {
     if (this.sourcePath && !this.captured && line > 0) this.push(`#line ${line} "${this.sourcePath}"`)
+  }
+
+  private withHotSource(file: string | undefined, emit: () => void): void {
+    if (!this.hotEntry) { emit(); return }
+    const previous = this.sourcePath
+    const source = relative(dirname(this.hotEntry), file ?? this.hotEntry).replaceAll('\\', '/')
+    this.sourcePath = /["\r\n]/.test(source) ? undefined : source
+    try { emit() }
+    finally {
+      this.sourcePath = previous
+      if (source && !/["\r\n]/.test(source)) this.push('#line default')
+    }
   }
 
   private open(line: string): void {
@@ -1186,10 +1202,16 @@ export class CSharpGen {
     this.push('private static readonly Dictionary<int, StreamWriter> 写文件句柄 = new Dictionary<int, StreamWriter>();')
     this.push('private static readonly Dictionary<int, bool> 读文件末尾 = new Dictionary<int, bool>();')
     this.push('private static int 下一个文件句柄 = 0;')
-    if (!this.unity) {
+    if (!this.unity && !this.hotEntry) {
       this.push('private static readonly System.Text.Json.JsonSerializerOptions JSON选项 = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };')
     }
     if (this.unity) this.emitUnityFileCleanup()
+    if (this.hotEntry) {
+      this.open('public static void CloseHotFiles()')
+      this.push('foreach (var reader in 读文件句柄.Values) reader.Dispose();')
+      this.push('foreach (var writer in 写文件句柄.Values) writer.Dispose();')
+      this.close()
+    }
     this.open('public static int 打开文件(string path, string mode)')
     this.push('try')
     this.push('{')
@@ -1526,7 +1548,7 @@ export class CSharpGen {
     this.open('public static bool 含(this string text, string value)')
     this.push('return text.Contains(value);')
     this.close()
-    if (this.unity) {
+    if (this.unity || this.hotEntry) {
       for (const line of UNITY_JSON.split('\n')) this.push(line)
     } else {
       this.open('public static string JSON字符串(string s)')
@@ -1613,7 +1635,7 @@ export class CSharpGen {
     this.push('}')
     this.push('return tokens;')
     this.close()
-    if (!this.unity) this.emitDotNetJson()
+    if (!this.unity && !this.hotEntry) this.emitDotNetJson()
     this.open('public static string 系统平台()')
     this.push('return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows" : "Linux";')
     this.close()
@@ -2996,11 +3018,15 @@ export class CSharpGen {
       return
     }
     this.open('public static class 入口')
+    if (this.hotEntry) this.push('public const int CsayHotModuleVersion = 1;')
     for (const s of this.unit.stmts) {
       if (s.kind === 'localFunc' && !(this.unity && UNITY_PRELUDE_FUNCS.has(s.name))) {
-        this.emitLocalFunc(s, true)
+        const exported = this.hotEntry !== undefined && s.sourceFile === this.hotEntry &&
+          !s.genericInstance && !!s.modifiers?.includes('公开')
+        this.withHotSource(s.sourceFile, () => this.emitLocalFunc(s, true, exported))
       }
     }
+    if (this.hotEntry) { this.close(); return }
     this.emitTopLevelVars()
     this.push('public static void Main()')
     this.push('{')
@@ -3627,6 +3653,9 @@ export class CSharpGen {
       return e.args.map((a, i) => this.arg(a, this.resolveType(types[i]), reuse ? args[i] : undefined))
     }
     if (e.callee.kind === 'name') {
+      if (this.hotEntry && ['输入', '询问', '退出', '运行命令', '运行命令输出'].includes(e.callee.name)) {
+        throw new CSharpUnsupported(`${e.sourceFile ?? this.hotEntry}:${e.line}:${e.col}：热重载模块不能调用「${e.callee.name}」。请由游戏组件处理输入、退出和外部进程。`)
+      }
       if (e.callee.name === '取可空值') return `Csay运行时.取可空值(${args[0]})`
       const signatures = this.funcParams.get(e.callee.name)
       if (signatures !== undefined && signatures.length === 1 && signatures[0].length === e.args.length &&

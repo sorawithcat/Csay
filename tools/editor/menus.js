@@ -46,7 +46,7 @@ ctxmenu.addEventListener('keydown', function (e) {
 function nodeMenu(node) {
   var items = [];
   var projectFile = /\.csayproj$/i.test(node.name);
-  var sourceFile = !node.dir && node.name.endsWith('.csay');
+  var sourceFile = !node.dir && /\.csay$/i.test(node.name);
   var unity = currentUnityProject();
   if (node.dir) {
     items.push(menuItem('新建文件', function () { newFile(node.path); }));

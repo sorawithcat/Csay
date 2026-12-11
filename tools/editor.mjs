@@ -18,7 +18,7 @@ const wantsBackground = background || (process.platform === 'win32' && !noOpen)
 const startArg = args.find((a) => !a.startsWith('--'))
 
 let FILE = null
-let WORKSPACE = ROOT
+let WORKSPACE = process.cwd()
 let canProbe = true
 
 if (startArg) {
