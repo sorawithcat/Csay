@@ -266,6 +266,12 @@ try {
         $from = Join-Path $Source $file
         if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $Prefix -Force }
     }
+    $installedManifest = Join-Path $Prefix 'package.json'
+    $manifest = [IO.File]::ReadAllText($installedManifest) | ConvertFrom-Json
+    if (-not $manifest.PSObject.Properties['name']) {
+        $manifest | Add-Member -NotePropertyName 'name' -NotePropertyValue 'csay'
+        [IO.File]::WriteAllText($installedManifest, ($manifest | ConvertTo-Json -Depth 16) + "`n")
+    }
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
     $launcherText = @"
 @echo off

@@ -1,5 +1,5 @@
 // 检查 ZIP 的文件路径与暂存目录一致。
-import { readdirSync, statSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { execFile, execFileSync } from 'node:child_process'
 import { join, relative } from 'node:path'
 import { promisify } from 'node:util'
@@ -94,6 +94,13 @@ export async function createAndVerifyPackage(zipPath, stage) {
     throw new Error(error.stderr?.trim() || error.message, { cause: error })
   }
   return verifyEntries(expected, entryNames(stdout))
+}
+
+export function createAndVerifyWindowsInstaller(zipPath, stage) {
+  const file = join(stage, 'package.json')
+  const manifest = JSON.parse(readFileSync(file, 'utf8'))
+  writeFileSync(file, JSON.stringify({ ...manifest, name: 'csay' }, null, 2) + '\n')
+  return createAndVerifyPackage(zipPath, stage)
 }
 
 export function packageFiles(root, rejectLinks = false) {

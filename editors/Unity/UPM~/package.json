@@ -1,6 +1,6 @@
 {
   "name": "com.sorawithcat.csay",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "displayName": "Csay",
   "description": "在 Unity 中编写、生成和挂载 Csay 组件。包含 Windows x64 工具链。",
   "unity": "2021.3",

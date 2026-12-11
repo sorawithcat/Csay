@@ -4,9 +4,9 @@ Csay 是一门使用中文关键字的静态类型编程语言，语法接近 C#
 
 ## 安装
 
-[下载 Csay 0.6.3（Windows 10/11，64 位）](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.3-win64/Csay-0.6.3-win64.zip)
+[下载 Csay 0.6.4（Windows 10/11，64 位）](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.4-win64/Csay-0.6.4-win64.zip)
 
-解压后双击 `安装Csay.bat`。安装包自带 C 编译器。安装完成后打开新终端，运行 `csay --version`，应显示 `Csay 0.6.3`。升级时可在安装器中选择原安装目录并覆盖安装。[安装、升级与恢复](docs/手册/01-安装.md)
+解压后双击 `安装Csay.bat`。安装包自带 C 编译器。安装完成后打开新终端，运行 `csay --version`，应显示 `Csay 0.6.4`。升级时可在安装器中选择原安装目录并覆盖安装。[安装、升级与恢复](docs/手册/01-安装.md)
 
 ## 第一个程序
 
@@ -45,12 +45,14 @@ csay 你好.csay
 在 Unity Package Manager 中选择 **+ → Install package from git URL**，粘贴下方地址。包内提供 Windows x64 编译器和编辑器。
 
 ```text
-https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.3
+https://github.com/sorawithcat/Csay.git#upm
 ```
 
-也可[下载 Unity 离线包](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.3-win64/com.sorawithcat.csay-0.6.3.tgz)，通过 **Install package from tarball** 安装。以前用 `接入Unity.bat` 接入过的项目会自动备份并迁移旧导入器。使用 Windows 安装版时，也可以继续通过 `接入Unity.bat` 选择项目。
+请复制完整地址，`#upm` 指向 Unity 专用包分支。
 
-如果 Console 报告 `Packages/csay/tools` 缺少 `.meta`，在 Package Manager 移除包名为 `csay` 的误装项，再使用上方带版本标签的完整地址安装。正确的包标识为 `com.sorawithcat.csay`。
+也可[下载 Unity 离线包](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.4-win64/com.sorawithcat.csay-0.6.4.tgz)，通过 **Install package from tarball** 安装。以前用 `接入Unity.bat` 接入过的项目会自动备份并迁移旧导入器。使用 Windows 安装版时，也可以继续通过 `接入Unity.bat` 选择项目。
+
+如果 Console 报告 `Packages/csay/` 下的文件缺少 `.meta`，在 Package Manager 移除包标识为 `csay` 的旧依赖。即使已经安装 `com.sorawithcat.csay`，也需要单独移除 `csay`。
 
 保存 `Assets` 内的 `.csay` 后，导入器会在原目录生成 C#。Unity 编译完成后，可把包含组件类的 `.csay` 拖到场景对象上。
 
@@ -61,4 +63,4 @@ https://github.com/sorawithcat/Csay.git#Csay-UPM-0.6.3
 - 学习语言，从[阅读目录](docs/手册/00-导读.md)或[语言基础](docs/手册/00-导读.md#语言基础)开始。
 - 按任务查找[终端与数据处理示例](docs/手册/示例/终端与数据处理.md)、[Unity 组件示例](docs/手册/示例/Unity组件示例.md)及[示例源码](examples/)。
 - 查语法和接口，见[语言规范](docs/语言规范.md)和[标准库索引](docs/手册/36-标准库索引.md)。
-- 0.6.3 补齐 Unity 包的资产元数据，并在接入手册中说明如何从 Package Manager 移除误装的仓库根目录。[0.6.3 更新日志](docs/手册/38-更新日志.md) · [未来计划](docs/未来计划.md)
+- 0.6.4 防止 Unity 误装仓库根目录，并让通过固定 Git 地址安装的项目也能在 Unity 中检查和自动安装更新。[0.6.4 更新日志](docs/手册/38-更新日志.md) · [未来计划](docs/未来计划.md)
