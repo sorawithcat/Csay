@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
-    <Identity Id="Csay.VisualStudio" Version="0.6.2" Language="zh-CN" Publisher="Csay" />
+    <Identity Id="Csay.VisualStudio" Version="0.6.3" Language="zh-CN" Publisher="Csay" />
     <DisplayName>Csay 语言支持</DisplayName>
     <Description xml:space="preserve">为 .csay 提供语法高亮、跨文件补全、诊断和定义跳转。</Description>
   </Metadata>
