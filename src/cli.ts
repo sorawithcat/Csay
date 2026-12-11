@@ -315,7 +315,7 @@ async function main(argv: string[], context: BuildContext): Promise<number> {
     if (!file || hotMode.length !== 1 || !option || programArgs.length > 0 ||
         flags.some(flag => flag !== hotMode[0] && flag !== '--watch')) {
       console.error('用法：csay 文件.csay --unity-hot=目标文件 [--watch]')
-      console.error('目标扩展名为 .csaybc.json、.csayhot.dll 或 .csayhot.dll.bytes')
+      console.error('目标扩展名为 .csaybc.json、.csayhot.dll 或 .csaycomponent.dll。DLL 可追加 .bytes 用于导入。')
       return 2
     }
     const { runHotBuild } = await import('./unity-hot.ts')

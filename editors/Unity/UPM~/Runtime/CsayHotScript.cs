@@ -173,19 +173,9 @@ namespace Csay.Unity
             var payload = SuccessfulModule;
             if (payload == null || Equals(payload, lastGoodPayload) || (lastGoodPayload == null && Equals(payload, initialPayload))) return;
             if (Time.realtimeSinceStartupAsDouble < nextRecoveryWrite) return;
-            var target = ModulePath + ".last-good";
-            var staging = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                try
-                {
-                    if (payload is byte[] assembly) File.WriteAllBytes(staging, assembly);
-                    else File.WriteAllText(staging, (string)payload);
-                    if (File.Exists(target)) File.Replace(staging, target, null);
-                    else File.Move(staging, target);
-                }
-                finally { File.Delete(staging); }
+                WriteRecoveryModule(ModulePath + ".last-good", payload);
                 lastGoodPayload = payload;
                 recoveryError = null;
             }
@@ -194,6 +184,20 @@ namespace Csay.Unity
                 nextRecoveryWrite = Time.realtimeSinceStartupAsDouble + 2;
                 ReportRecoveryError($"无法保存 Csay 恢复版本。{ex.Message}");
             }
+        }
+
+        internal static void WriteRecoveryModule(string target, object payload)
+        {
+            var staging = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            Directory.CreateDirectory(Path.GetDirectoryName(target));
+            try
+            {
+                if (payload is byte[] assembly) File.WriteAllBytes(staging, assembly);
+                else File.WriteAllText(staging, (string)payload);
+                if (File.Exists(target)) File.Replace(staging, target, null);
+                else File.Move(staging, target);
+            }
+            finally { File.Delete(staging); }
         }
 
         private void ReportRecoveryError(string error)
@@ -220,7 +224,7 @@ namespace Csay.Unity
             UsesAssembly ? assemblyModule.TryReload((byte[])payload, restored, out error)
                 : restored ? Module.TryRestore((string)payload, out error) : Module.TryReload((string)payload, out error);
 
-        private static string ReadText(byte[] bytes)
+        internal static string ReadText(byte[] bytes)
         {
             using (var stream = new MemoryStream(bytes, false))
             using (var reader = new StreamReader(stream))
@@ -233,7 +237,7 @@ namespace Csay.Unity
             runtimeError = error;
         }
 
-        private static bool ReadChanged(string path, int maximumBytes, ref (DateTime Written, long Size)? stamp, out byte[] contents)
+        internal static bool ReadChanged(string path, int maximumBytes, ref (DateTime Written, long Size)? stamp, out byte[] contents)
         {
             contents = null;
             var file = new FileInfo(path);
