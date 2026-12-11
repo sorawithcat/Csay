@@ -493,6 +493,7 @@ export interface CSharpOptions {
   unityAliases?: ProjectUnityAliases['types']
   /** 生成供 Unity Player 加载的独立 .NET Standard 模块。 */
   hotEntry?: string
+  hotComponent?: string
 }
 
 function isInterface(decl: Decl): boolean {
@@ -533,6 +534,7 @@ export class CSharpGen {
   private entryName: string
   private sourcePath: string | undefined
   private hotEntry: string | undefined
+  private hotComponent: string | undefined
   private captured = false
   private fresh = 0
   private emittedLambdas = 0
@@ -558,6 +560,7 @@ export class CSharpGen {
     this.entryName = csharpIdentifier(options.entryName ?? 'Csay入口')
     this.sourcePath = options.sourcePath && !/["\r\n]/.test(options.sourcePath) ? options.sourcePath : undefined
     this.hotEntry = options.hotEntry
+    this.hotComponent = options.hotComponent
     for (const s of unit.stmts) {
       if (s.kind !== 'localFunc') continue
       if (s.genericInstance) {
@@ -3019,9 +3022,10 @@ export class CSharpGen {
     }
     this.open('public static class 入口')
     if (this.hotEntry) this.push('public const int CsayHotModuleVersion = 1;')
+    if (this.hotComponent) this.push(`public static Type CsayHotComponentType() => typeof(${csharpIdentifier(this.hotComponent)});`)
     for (const s of this.unit.stmts) {
       if (s.kind === 'localFunc' && !(this.unity && UNITY_PRELUDE_FUNCS.has(s.name))) {
-        const exported = this.hotEntry !== undefined && s.sourceFile === this.hotEntry &&
+        const exported = this.hotEntry !== undefined && this.hotComponent === undefined && s.sourceFile === this.hotEntry &&
           !s.genericInstance && !!s.modifiers?.includes('公开')
         this.withHotSource(s.sourceFile, () => this.emitLocalFunc(s, true, exported))
       }

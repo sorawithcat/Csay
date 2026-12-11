@@ -353,12 +353,16 @@ function readSource(file: string): string {
   catch { return '' }
 }
 
-function compileHotAssembly({ unit, entry }: Loaded): Buffer {
+function compileHotAssembly({ unit, entry }: Loaded, component: boolean): Buffer {
+  const components = component ? unit.decls.filter(decl => decl.kind === 'class' && decl.sourceFile === entry &&
+    decl.modifiers.includes('公开') && !decl.modifiers.includes('抽象') && !decl.modifiers.includes('静态') && !decl.typeParams?.length) : []
+  if (component && components.length !== 1)
+    throw new HotDiagnostic({ line: 1, col: 1 }, '组件模块的主文件需要一个公开、可实例化的非泛型类。辅助类可放在引用文件。')
   const exported = new Set<string>()
   for (const stmt of unit.stmts) {
     if (stmt.kind === 'empty') continue
     if (stmt.kind !== 'localFunc') throw new HotDiagnostic(stmt, '热重载模块的顶层只定义函数和类型。需要跨版本保留的状态请交给游戏组件。')
-    if (stmt.sourceFile !== entry || stmt.genericInstance || !stmt.modifiers?.includes('公开')) continue
+    if (component || stmt.sourceFile !== entry || stmt.genericInstance || !stmt.modifiers?.includes('公开')) continue
     if (stmt.name === 'CsayHotModuleVersion' || exported.has(stmt.name))
       throw new HotDiagnostic(stmt, `热重载入口「${stmt.name}」名称重复或为保留名称`)
     if (stmt.typeParams?.length || stmt.params.some(parameter => parameter.mode || parameter.def))
@@ -367,8 +371,8 @@ function compileHotAssembly({ unit, entry }: Loaded): Buffer {
     for (const parameter of stmt.params) hotType(parameter.type)
     exported.add(stmt.name)
   }
-  if (!exported.size) throw new HotDiagnostic({ line: 1, col: 1 }, '入口文件至少需要一个公开函数')
-  const source = generateCSharp(unit, { hotEntry: entry })
+  if (!component && !exported.size) throw new HotDiagnostic({ line: 1, col: 1 }, '入口文件至少需要一个公开函数')
+  const source = generateCSharp(unit, { hotEntry: entry, hotComponent: components[0]?.name })
   const build = mkdtempSync(join(tmpdir(), 'csay-hot-dll-'))
   try {
     const project = join(build, 'CsayHotLogic.csproj')
@@ -412,9 +416,10 @@ function publish(file: string, contents: string | Buffer): void {
 export function runHotBuild(source: string, output: string, watch: boolean, requireDll = false): number {
   const entry = resolve(source)
   const target = resolve(output)
-  const assembly = /\.csayhot\.dll(?:\.bytes)?$/i.test(target)
+  const component = /\.csaycomponent\.dll(?:\.bytes)?$/i.test(target)
+  const assembly = component || /\.csayhot\.dll(?:\.bytes)?$/i.test(target)
   if (!entry.toLowerCase().endsWith('.csay') || (!assembly && (requireDll || !/\.csaybc\.json$/i.test(target)))) {
-    console.error('热重载输入应为 .csay，输出应为 .csaybc.json、.csayhot.dll 或 .csayhot.dll.bytes')
+    console.error('热重载输入应为 .csay，输出应为 .csaybc.json、.csayhot.dll 或 .csaycomponent.dll。DLL 可追加 .bytes 用于导入。')
     return 2
   }
   const errorFile = target + '.error.txt'
@@ -479,7 +484,7 @@ export function runHotBuild(source: string, output: string, watch: boolean, requ
       })), readSource(entry), readSource)
       if (loaded.diags.some(diagnostic => diagnostic.severity === 'error')) errorText = diagnostics
       else {
-        const contents = assembly ? compileHotAssembly(loaded) : compileHotModule(loaded)
+        const contents = assembly ? compileHotAssembly(loaded, component) : compileHotModule(loaded)
         if (inputsChanged()) {
           if (!watch) report('编译时源文件发生变化，请保存后重新编译。')
           return false

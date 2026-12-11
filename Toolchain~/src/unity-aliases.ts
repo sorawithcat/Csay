@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { findUnityAssetProject } from '../tools/editor-workspace.mjs'
+import { findUnityAssetProject } from './unity-project.ts'
 import type { Decl, Param, TypeRef } from './ast.ts'
 import lexical from './lexical-rules.cjs'
 import { parse, PRIMITIVE_TYPES } from './parser.ts'

@@ -40,14 +40,14 @@ namespace Csay.Unity
         private sealed class Image
         {
             public readonly byte[] Bytes;
-            public readonly object Context;
+            public readonly Action Unload;
             public readonly Dictionary<string, Export> Exports;
             public readonly Action CloseFiles;
 
-            public Image(byte[] bytes, object context, Dictionary<string, Export> exports, Action closeFiles)
+            public Image(byte[] bytes, Action unload, Dictionary<string, Export> exports, Action closeFiles)
             {
                 Bytes = bytes;
-                Context = context;
+                Unload = unload;
                 Exports = exports;
                 CloseFiles = closeFiles;
             }
@@ -65,6 +65,42 @@ namespace Csay.Unity
         internal byte[] SuccessfulModule => confirmed ? active?.Bytes : null;
         internal event Action<string> RolledBack;
         internal event Action<string> CleanupFailed;
+
+        internal static Assembly OpenImage(byte[] bytes, out Action release)
+        {
+            if (!IsSupported) throw new NotSupportedException(BackendError);
+            if (bytes == null || bytes.Length == 0 || bytes.Length > MaximumBytes)
+                throw new FormatException("热重载 DLL 为空或超过 16 MiB。");
+            var context = ContextConstructor.Invoke(new object[] { "Csay 热重载", true });
+            release = () => Unload.Invoke(context, null);
+            try
+            {
+                using (var stream = new MemoryStream(bytes, false))
+                    return (Assembly)LoadFromStream.Invoke(context, new object[] { stream });
+            }
+            catch
+            {
+                release();
+                release = null;
+                throw;
+            }
+        }
+
+        internal static Type ReadEntry(Assembly assembly)
+        {
+            var entry = assembly.GetType("入口", true);
+            var version = entry.GetField("CsayHotModuleVersion", BindingFlags.Public | BindingFlags.Static);
+            if (version == null || !version.IsLiteral || !Equals(version.GetRawConstantValue(), 1))
+                throw new FormatException("不支持的 Csay 热重载 DLL 格式。");
+            return entry;
+        }
+
+        internal static Action FileCleanup(Assembly assembly)
+        {
+            var close = assembly.GetType("Csay运行时", true).GetMethod("CloseHotFiles", Type.EmptyTypes);
+            if (close == null) throw new FormatException("热重载 DLL 缺少文件清理入口。");
+            return (Action)close.CreateDelegate(typeof(Action));
+        }
 
         internal void Require(string name, CsayHotType returnType, CsayHotType[] parameters)
         {
@@ -184,40 +220,30 @@ namespace Csay.Unity
         private bool TryLoad(byte[] bytes, out Image image, out string error)
         {
             image = null;
-            object context = null;
+            Action release = null;
             try
             {
-                if (bytes == null || bytes.Length == 0 || bytes.Length > MaximumBytes)
-                    throw new FormatException("热重载 DLL 为空或超过 16 MiB。");
-                context = ContextConstructor.Invoke(new object[] { "Csay 热重载", true });
-                using (var stream = new MemoryStream(bytes, false))
+                var assembly = OpenImage(bytes, out release);
+                var entry = ReadEntry(assembly);
+                if (entry.GetMethod("CsayHotComponentType", Type.EmptyTypes)?.ReturnType == typeof(Type))
+                    throw new FormatException("组件模块请通过 CsayHotBehaviour 加载。");
+                var exports = new Dictionary<string, Export>(StringComparer.Ordinal);
+                foreach (var method in entry.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly))
                 {
-                    var assembly = (Assembly)LoadFromStream.Invoke(context, new object[] { stream });
-                    var entry = assembly.GetType("入口", true);
-                    var version = entry.GetField("CsayHotModuleVersion", BindingFlags.Public | BindingFlags.Static);
-                    if (version == null || !version.IsLiteral || !Equals(version.GetRawConstantValue(), 1))
-                        throw new FormatException("不支持的 Csay 热重载 DLL 格式。");
-                    var exports = new Dictionary<string, Export>(StringComparer.Ordinal);
-                    foreach (var method in entry.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly))
-                    {
-                        var name = System.Text.RegularExpressions.Regex.Replace(method.Name, "λ([0-9a-f]+)λ", match =>
-                            char.ConvertFromUtf32(Convert.ToInt32(match.Groups[1].Value, 16)));
-                        var export = new Export(method);
-                        if (method.ContainsGenericParameters || Array.IndexOf(ValueTypes, method.ReturnType) < 0 ||
-                            Array.Exists(export.Parameters, type => type == typeof(void) || Array.IndexOf(ValueTypes, type) < 0) ||
-                            !exports.TryAdd(name, export))
-                            throw new FormatException($"无效的公开函数「{name}」。");
-                    }
-                    if (exports.Count == 0) throw new FormatException("热重载 DLL 没有公开函数。");
-                    var close = assembly.GetType("Csay运行时", true).GetMethod("CloseHotFiles", Type.EmptyTypes);
-                    if (close == null) throw new FormatException("热重载 DLL 缺少文件清理入口。");
-                    var closeFiles = (Action)close.CreateDelegate(typeof(Action));
-                    var candidate = new Image(bytes, context, exports, closeFiles);
-                    foreach (var pair in contracts)
-                        if (!HasSignature(candidate, pair.Key, pair.Value))
-                            throw new FormatException($"新模块缺少函数「{pair.Key}」，或修改了它的签名。");
-                    image = candidate;
+                    var name = System.Text.RegularExpressions.Regex.Replace(method.Name, "λ([0-9a-f]+)λ", match =>
+                        char.ConvertFromUtf32(Convert.ToInt32(match.Groups[1].Value, 16)));
+                    var export = new Export(method);
+                    if (method.ContainsGenericParameters || Array.IndexOf(ValueTypes, method.ReturnType) < 0 ||
+                        Array.Exists(export.Parameters, type => type == typeof(void) || Array.IndexOf(ValueTypes, type) < 0) ||
+                        !exports.TryAdd(name, export))
+                        throw new FormatException($"无效的公开函数「{name}」。");
                 }
+                if (exports.Count == 0) throw new FormatException("热重载 DLL 没有公开函数。");
+                var candidate = new Image(bytes, release, exports, FileCleanup(assembly));
+                foreach (var pair in contracts)
+                    if (!HasSignature(candidate, pair.Key, pair.Value))
+                        throw new FormatException($"新模块缺少函数「{pair.Key}」，或修改了它的签名。");
+                image = candidate;
                 error = null;
                 return true;
             }
@@ -225,7 +251,7 @@ namespace Csay.Unity
                 ex is BadImageFormatException || ex is TypeLoadException || ex is MissingMemberException ||
                 ex is TargetInvocationException || ex is AmbiguousMatchException)
             {
-                if (context != null) Unload.Invoke(context, null);
+                release?.Invoke();
                 error = "无法加载 Csay 热重载 DLL。" + (ex.InnerException ?? ex).Message;
                 return false;
             }
@@ -264,7 +290,7 @@ namespace Csay.Unity
             if (image == null) return;
             try { image.CloseFiles(); }
             catch (Exception ex) { CleanupFailed?.Invoke("无法关闭旧 Csay 模块的文件。" + ex.Message); }
-            finally { Unload.Invoke(image.Context, null); }
+            finally { image.Unload(); }
         }
 
         public void Dispose()
