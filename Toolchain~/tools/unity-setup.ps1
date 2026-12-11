@@ -4,7 +4,9 @@ param(
     [switch]$UpdateImporter,
     [string]$RestoreBackup,
     [switch]$SkipBackup,
-    [switch]$RemoveLegacyImporter
+    [switch]$RemoveLegacyImporter,
+    [switch]$InstallHotReload,
+    [switch]$RemoveHotReload
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +24,18 @@ $project = $projectInfo.Path
 $unityVersion = $projectInfo.Version
 $target = $projectInfo.Target
 $settings = Join-Path $project 'UserSettings'
+
+if ($InstallHotReload -or $RemoveHotReload) {
+    if (($InstallHotReload -and $RemoveHotReload) -or $UpdateImporter -or $RestoreBackup -or $RemoveLegacyImporter -or $SkipBackup) {
+        throw '请单独运行热重载运行时的安装或移除命令。'
+    }
+    if ($InstallHotReload -and $projectInfo.Action -eq 'Package') {
+        Write-Host '此工程使用 Csay Unity 包，请使用包内的热重载运行时。'
+        return
+    }
+    Set-CsayUnityHotReload $project $CsayRoot -Remove:$RemoveHotReload
+    return
+}
 
 if ($RemoveLegacyImporter) {
     if ($projectInfo.Action -ne 'Package') { throw '请先为这个工程安装 Csay Unity 包。' }

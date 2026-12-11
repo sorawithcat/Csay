@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { formatAll } from './diag.ts'
 import { findCompiler, compile } from './compiler.ts'
 import { compileNativeBuild, nativeBuildCache, readNativeBuild, recordNativeInput, type NativeBuildCache } from './native-cache.ts'
+import { cleanFileName, projectRelativePath } from './project-paths.ts'
 import type { CompilationUnit } from './ast.ts'
 import type { Token } from './token.ts'
 
@@ -54,7 +55,7 @@ function collectTests(dir: string, out: string[]): void {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name)
     if (entry.isDirectory()) collectTests(full, out)
-    else if (entry.isFile() && full.endsWith('.csay')) out.push(full)
+    else if (entry.isFile() && /\.csay$/i.test(full)) out.push(full)
   }
 }
 
@@ -222,12 +223,12 @@ async function runDependencyProjects(dir: string, dependencies: string[], flags:
 }
 
 async function buildDependencies(dir: string, dependencies: string[], flags: string[], context: BuildContext): Promise<string | undefined> {
-  for (const dep of dependencies) {
+  for (const [index, dep] of dependencies.entries()) {
     if (dep === dir || context.stack.includes(dep)) {
       console.log(`项目依赖出现循环：${dep}`)
       return dep
     }
-    const key = relative(dir, dep).replace(/\\/g, '/').replace(/\.\./g, 'up').replace(/[^0-9A-Za-z_.-]+/g, '_') || basename(dep)
+    const key = `${index + 1}-${basename(dep) || 'project'}`
     const depBuild = join(context.directory, 'deps', key)
     console.log('')
     console.log(`依赖项目：${dep}`)
@@ -262,7 +263,6 @@ async function buildEditorDependencyBatch(manifest: string, context: BuildContex
 }
 
 async function main(argv: string[], context: BuildContext): Promise<number> {
-  const buildDir = context.directory
   const args = argv.slice(2)
   const separator = args.indexOf('--')
   const forwardedArgs = separator < 0 ? [] : args.splice(separator).slice(1)
@@ -272,6 +272,10 @@ async function main(argv: string[], context: BuildContext): Promise<number> {
   const programArgs = [...positionalArgs, ...forwardedArgs]
   const testMode = flags.includes('--test')
   const projectMode = flags.includes('--project')
+  if (projectMode && !context.env.CSAY_BUILD_DIR) {
+    context = { ...context, directory: resolve(file ?? '.', 'build') }
+  }
+  const buildDir = context.directory
   let outputName: string | undefined
   let projectAfterBuild: (() => boolean) | undefined
   let runCwd: string | undefined
@@ -300,8 +304,22 @@ async function main(argv: string[], context: BuildContext): Promise<number> {
   --print      把语法树还原成规范源码
   --tokens     列出所有词法单元
   --csharp     生成 C# 源码到 build/<名>.cs，不编译
+  --unity-hot=<目标文件> 按扩展名生成 Unity Player 热重载字节码或 DLL，可加 --watch
   --unity      生成 Unity MonoBehaviour 脚本，不编译`)
     return 2
+  }
+
+  const hotMode = flags.filter(flag => /^--unity-hot(?:-dll)?(?:=|$)/.test(flag))
+  if (hotMode.length > 0 || flags.includes('--watch')) {
+    const option = /^(--unity-hot(?:-dll)?)=(.+)$/.exec(hotMode[0] ?? '')
+    if (!file || hotMode.length !== 1 || !option || programArgs.length > 0 ||
+        flags.some(flag => flag !== hotMode[0] && flag !== '--watch')) {
+      console.error('用法：csay 文件.csay --unity-hot=目标文件 [--watch]')
+      console.error('目标扩展名为 .csaybc.json、.csayhot.dll 或 .csayhot.dll.bytes')
+      return 2
+    }
+    const { runHotBuild } = await import('./unity-hot.ts')
+    return runHotBuild(file, option[2], flags.includes('--watch'), option[1] === '--unity-hot-dll')
   }
 
   if (testMode) return runTests(resolve(file ?? 'tests'), context)
@@ -381,38 +399,43 @@ async function main(argv: string[], context: BuildContext): Promise<number> {
       ? rawTargets
       : [{ entry: project.entry, output: project.output }]
     for (const raw of entries) {
-      const entryName = String(raw.entry ?? '').trim()
+      const entryName = String(raw?.entry ?? '').trim()
       if (!entryName) {
         console.log('项目文件没有设置 entry')
         return 2
       }
       const entry = resolve(dir, entryName)
-      const rel = relative(dir, entry)
-      if (!rel || rel.startsWith('..') || rel.includes(':')) {
+      const rel = projectRelativePath(dir, entry)
+      if (!rel) {
         console.log(`项目入口必须位于项目目录内：${entryName}`)
         return 2
       }
-      if (!existsSync(entry)) {
+      if (!/\.csay$/i.test(entry)) {
+        console.log(`项目入口必须是 .csay 文件：${entryName}`)
+        return 2
+      }
+      if (!statSync(entry, { throwIfNoEntry: false })?.isFile()) {
         console.log(`项目入口不存在：${entryName}`)
         return 2
       }
-      const outputName = String(raw.output ?? '').trim() || (rawTargets.length === 0 ? basename(dir) : basename(entry, '.csay'))
+      const requestedOutput = String(raw.output ?? '').trim() || (rawTargets.length === 0 ? basename(dir) : basename(entry).replace(/\.csay$/i, ''))
+      const outputName = cleanFileName(requestedOutput)
       if (!outputName) {
-        console.log(`项目目标缺少输出名：${entryName}`)
+        console.log(`项目输出名必须是有效的文件名：${requestedOutput || entryName}`)
         return 2
       }
       targets.push({ name: String(raw.name ?? '').trim() || outputName, entry: rel.replace(/\\/g, '/'), output: outputName })
     }
     const seen = new Set<string>()
     for (const target of targets) {
-      if (seen.has(target.output)) {
+      const key = process.platform === 'win32' ? target.output.toLowerCase() : target.output
+      if (seen.has(key)) {
         console.log(`项目目标输出名重复：${target.output}`)
         return 2
       }
-      seen.add(target.output)
+      seen.add(key)
     }
     const copyResources =
-      resources.length > 0 &&
       !flags.includes('--check') &&
       !flags.includes('--format') &&
       !flags.includes('--print') &&
@@ -543,7 +566,7 @@ async function main(argv: string[], context: BuildContext): Promise<number> {
   if (flags.includes('--csharp') || unity) {
     const { generateCSharp, CSharpUnsupported } = await import('./csharp.ts')
     if (!existsSync(buildDir)) mkdirSync(buildDir, { recursive: true })
-    const name = outputName ?? (unity ? process.env.CSAY_OUTPUT_NAME?.trim() || undefined : undefined) ?? basename(path, '.csay')
+    const name = outputName ?? (unity ? process.env.CSAY_OUTPUT_NAME?.trim() || undefined : undefined) ?? basename(path).replace(/\.csay$/i, '')
     const outPath = join(buildDir, name + '.cs')
     try {
       if (unity) {
@@ -581,7 +604,7 @@ async function main(argv: string[], context: BuildContext): Promise<number> {
 
 function prepareNativeCache(context: BuildContext, file: string, flags: string[], outputName?: string): NativeBuildCache | undefined {
   if (flags.some(flag => ['--check', '--format', '--unity', '--csharp', '--debug', '--debugger'].includes(flag))) return undefined
-  const stem = outputName ?? basename(file, '.csay')
+  const stem = outputName ?? basename(file).replace(/\.csay$/i, '')
   const exe = join(context.directory, stem + '.exe')
   if (dirname(exe) !== context.directory) return undefined
   try {
@@ -654,7 +677,7 @@ async function build(
   const buildDir = context.directory
   const output = context.output ?? console
   if (!existsSync(buildDir)) mkdirSync(buildDir, { recursive: true })
-  const stem = outputName ?? basename(file, '.csay')
+  const stem = outputName ?? basename(file).replace(/\.csay$/i, '')
   const cPath = join(buildDir, stem + '.c')
   const exePath = join(buildDir, stem + '.exe')
   const stampPath = join(buildDir, stem + '.stamp')
@@ -736,7 +759,7 @@ async function build(
 }
 
 const context: BuildContext = {
-  directory: process.env.CSAY_BUILD_DIR ? resolve(process.env.CSAY_BUILD_DIR) : join(ROOT, 'build'),
+  directory: resolve(process.env.CSAY_BUILD_DIR || 'build'),
   stack: (process.env.CSAY_PROJECT_STACK ?? '').split(';').filter(Boolean).map(x => resolve(x)),
   env: process.env,
 }

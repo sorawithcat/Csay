@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url'
 
 const unityExamples = fileURLToPath(new URL('../examples/Unity/', import.meta.url))
+const unityHotExamples = join(unityExamples, '热重载')
 
 function isWithin(directory, path) {
   const fromDirectory = relative(directory, path)
@@ -35,5 +36,5 @@ export function findUnityAssetProject(path) {
 }
 
 export function usesUnitySource(file, project = findUnityAssetProject(file)) {
-  return !!project || isWithin(unityExamples, file)
+  return !!project || (isWithin(unityExamples, file) && !isWithin(unityHotExamples, file))
 }

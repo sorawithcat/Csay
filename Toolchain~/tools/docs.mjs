@@ -3,7 +3,7 @@
 
 import { watch } from 'node:fs'
 import { readFile, readdir, stat } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import csayHighlight from './editor/csay-highlight.cjs'
 
@@ -11,8 +11,15 @@ const { highlightCsay } = csayHighlight
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DOCS_DIR = join(ROOT, 'docs', '手册')
+const EXAMPLES_DIR = join(ROOT, 'examples')
 const CONTENTS_PATH = join(DOCS_DIR, '00-导读.md')
 const REFERENCE_FILES = ['语言规范.md', 'EBNF与词法-v1.md', '未来计划.md']
+
+export function docFenceInfo(line) {
+  if (!line.startsWith('```')) return null
+  const [language = '', ...title] = line.slice(3).trim().split(/\s+/)
+  return { language: language.toLowerCase(), title: title.join(' ') }
+}
 
 const escapeHtml = (s) =>
   String(s)
@@ -181,11 +188,9 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true, p
       continue
     }
 
-    if (/^```/.test(line)) {
-      const info = line.slice(3).trim()
-      const space = info.indexOf(' ')
-      const lang = (space < 0 ? info : info.slice(0, space)).toLowerCase()
-      const title = space < 0 ? '' : info.slice(space + 1).trim()
+    const fence = docFenceInfo(line)
+    if (fence) {
+      const { language: lang, title } = fence
       const code = []
       i++
       while (i < lines.length && !/^```/.test(lines[i])) {
@@ -209,8 +214,6 @@ function renderMarkdown(source, chapterNo, resolveHref, numberHeadings = true, p
       } else if (lang === 'prompt') {
         out.push('<div class="doc-prompt"><button class="tool" type="button" data-copy-prompt>复制提示词</button>' +
           staticBlock(text, 'prompt') + '</div>')
-      } else if (lang === 'text') {
-        // 运行结果由演示的输出面板展示，不再重复渲染静态结果块
       } else {
         out.push(staticBlock(text, lang))
       }
@@ -346,7 +349,9 @@ function orderChapters(docs) {
       if (heading) group = heading[1].trim()
       const link = line.match(/^-\s+\[[^\]]+\]\(([^#)\s]+\.md)\)/)
       if (!link) continue
-      const path = resolve(DOCS_DIR, decodeURIComponent(link[1]))
+      let path
+      try { path = resolve(DOCS_DIR, decodeURIComponent(link[1])) }
+      catch { continue }
       const chapter = byPath.get(path)
       if (chapter && !ordered.has(path)) ordered.set(path, { ...chapter, group })
     }
@@ -441,9 +446,16 @@ function renderChapter(chapter, byPath) {
   const resolveHref = (href) => {
     if (/^(https?:|mailto:|#|\/)/.test(href)) return href
     const [rawPath, hash] = href.split('#')
-    const target = byPath.get(resolve(directory, decodeURIComponent(rawPath)))
-    if (!target) return href
-    return chapterHref(target) + (hash ? '#' + hash : '')
+    let path
+    try { path = resolve(directory, decodeURIComponent(rawPath)) }
+    catch { return href }
+    const target = byPath.get(path)
+    if (target) return chapterHref(target) + (hash ? '#' + hash : '')
+    const example = relative(EXAMPLES_DIR, path)
+    if (!isAbsolute(example) && !example.startsWith('..' + sep) && /\.(?:csay|cs|csayproj|json|log)$/i.test(example)) {
+      return '/?' + new URLSearchParams({ file: path })
+    }
+    return href
   }
   return renderMarkdown(chapter.body, chapter.number, resolveHref, chapter.kind === 'tutorial')
 }

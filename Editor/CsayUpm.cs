@@ -106,6 +106,23 @@ internal static class CsayUpm
     [MenuItem("Csay/打开编辑器")]
     private static void OpenProjectEditor() => OpenEditor(Application.dataPath, 0, 0);
 
+    [MenuItem("Csay/Package Manager/复制 PowerShell 命令")]
+    private static void CopyCompilerCommand()
+    {
+        try
+        {
+            EditorGUIUtility.systemCopyBuffer =
+                $"function csay {{ & {PowerShellLiteral(ResolveNode())} {PowerShellLiteral(CompilerFile)} @args }}";
+            Debug.Log("已复制 Csay 命令。粘贴到 PowerShell 后，可在该窗口中运行 csay。");
+        }
+        catch (Exception error)
+        {
+            Debug.LogError("无法准备 Csay 命令。" + error.Message);
+        }
+    }
+
+    private static string PowerShellLiteral(string path) => "'" + path.Replace("'", "''") + "'";
+
     [MenuItem("Csay/迁移到 Package Manager", true)]
     private static bool CanMigrate() => HasLegacyImporter && !EditorApplication.isCompiling &&
         !EditorApplication.isUpdating && !EditorApplication.isPlayingOrWillChangePlaymode &&

@@ -52,7 +52,7 @@ function appendTreeNode(node, box, depth) {
       if (row.open && row.isConnected) populateTreeDirectory(row, node, depth);
     });
   } else {
-    var canOpen = node.name.endsWith('.csay') || /\.csayproj$/i.test(node.name);
+    var canOpen = /\.csay$/i.test(node.name) || /\.csayproj$/i.test(node.name);
     row.className = 'tree-file' + (canOpen ? '' : ' other-file');
     row.textContent = node.name === '项目.csayproj' && duplicateTreeProjects
       ? node.name + '  ·  ' + (relPath(parentPath(node.path)) || '根目录')

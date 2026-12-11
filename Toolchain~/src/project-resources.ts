@@ -66,6 +66,7 @@ function copySpecial(source: string, staged: string, input: BigIntStats): void {
 }
 
 export function syncProjectResources(project: string, resources: string[], buildDir: string, rebuild = false): void {
+  if (resources.length === 0 && !lstatSync(join(buildDir, stateName), { throwIfNoEntry: false })) return
   mkdirSync(buildDir, { recursive: true })
   const outputRoot = realpathSync(buildDir)
   const statePath = join(outputRoot, stateName)
@@ -83,8 +84,13 @@ export function syncProjectResources(project: string, resources: string[], build
   function sync(source: string, target: string): void {
     const input = lstatSync(source, { bigint: true })
     const output = lstatSync(target, { bigint: true, throwIfNoEntry: false })
+    const key = relative(outputRoot, target)
+    const previous = published.get(key) ?? state?.old.get(key)
     if (input.isDirectory()) {
       const names = readdirSync(source)
+      if (output?.isFile() && previous && previous[1] !== fileMark(output)) {
+        throw new Error('资源已改为目录，构建目录中的同名文件有改动，请先移走：' + target)
+      }
       if (output && !output.isDirectory()) rmSync(target, { recursive: true })
       if (!output?.isDirectory()) mkdirSync(target)
       const stale = new Set(output?.isDirectory() ? readdirSync(target) : [])
@@ -105,17 +111,25 @@ export function syncProjectResources(project: string, resources: string[], build
         }
         sync(join(source, name), path)
       }
-      for (const name of stale) rmSync(join(target, name), { recursive: true, force: true })
+      // 构建目录也可能包含程序运行后写入的存档。稍后只清理本工具复制的文件。
       return
     }
 
-    const key = relative(outputRoot, target)
+    if (output?.isDirectory() && readdirSync(target).length > 0) {
+      throw new Error('资源已改为文件，构建目录中的同名目录还有内容，请先移走：' + target)
+    }
     if (input.isFile()) {
       const sourceMark = fileMark(input)
-      const previous = rebuild ? undefined : published.get(key) ?? state?.old.get(key)
-      if (output?.isFile() && previous?.[0] === sourceMark && previous[1] === fileMark(output)) {
-        published.set(key, previous)
-        return
+      if (previous && output?.isFile()) {
+        if (previous[1] !== fileMark(output)) {
+          if (previous[0] !== sourceMark) throw new Error('源资源和构建目录中的副本都已修改，请先合并或移走副本：' + target)
+          published.set(key, previous)
+          return
+        }
+        if (!rebuild && previous[0] === sourceMark) {
+          published.set(key, previous)
+          return
+        }
       }
     } else if (!rebuild && input.isSymbolicLink() && output?.isSymbolicLink() &&
         readlinkSync(target) === resolve(dirname(source), readlinkSync(source))) {
@@ -146,6 +160,7 @@ export function syncProjectResources(project: string, resources: string[], build
     }
   }
 
+  let complete = false
   try {
     for (const rel of resources) {
       const source = resolve(project, rel)
@@ -167,14 +182,33 @@ export function syncProjectResources(project: string, resources: string[], build
     }
 
     if (state) {
-      const text = JSON.stringify({ format: stateFormat, project, files: [...published] })
-      if (text !== state.text) {
-        const temporary = stage(statePath)
-        writeFileSync(temporary, text, 'utf8')
-        renameSync(temporary, statePath)
+      const outputKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
+      const included = new Set([...published.keys()].map(outputKey))
+      for (const [key, previous] of state.old) {
+        if (included.has(outputKey(key))) continue
+        const target = resolve(outputRoot, key)
+        if (target === outputRoot || !pathWithin(outputRoot, target)) continue
+        const output = lstatSync(target, { bigint: true, throwIfNoEntry: false })
+        if (output?.isFile() && pathWithin(outputRoot, realpathSync(target))) {
+          if (fileMark(output) === previous[1]) rmSync(target)
+          else published.set(key, previous)
+        }
       }
     }
+    complete = true
   } finally {
-    if (staging) rmSync(staging, { recursive: true, force: true })
+    try {
+      if (state) {
+        const files = complete ? published : new Map([...state.old, ...published])
+        const text = JSON.stringify({ format: stateFormat, project, files: [...files] })
+        if (text !== state.text) {
+          const temporary = stage(statePath)
+          writeFileSync(temporary, text, 'utf8')
+          renameSync(temporary, statePath)
+        }
+      }
+    } finally {
+      if (staging) rmSync(staging, { recursive: true, force: true })
+    }
   }
 }

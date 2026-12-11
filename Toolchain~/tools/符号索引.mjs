@@ -98,7 +98,7 @@ function locate(text, name, fromCol = 1) {
 
 function resolveImport(from, name) {
   const dir = dirname(from)
-  return resolve(dir, name.endsWith('.csay') ? name : name + '.csay')
+  return resolve(dir, /\.csay$/i.test(name) ? name : name + '.csay')
 }
 
 export function wordAt(source, line, col) {
@@ -385,7 +385,7 @@ function collectFiles(dir, out) {
     if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
     const full = join(dir, e.name)
     if (e.isDirectory()) collectFiles(full, out)
-    else if (e.isFile() && e.name.endsWith('.csay')) out.push(full)
+    else if (e.isFile() && /\.csay$/i.test(e.name)) out.push(full)
   }
 }
 
