@@ -4,9 +4,9 @@ Csay 是一门使用中文关键字的静态类型编程语言，语法接近 C#
 
 ## 安装
 
-[下载 Csay 0.6.4（Windows 10/11，64 位）](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.4-win64/Csay-0.6.4-win64.zip)
+[下载 Csay 0.6.5（Windows 10/11，64 位）](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.5-win64/Csay-0.6.5-win64.zip)
 
-解压后双击 `安装Csay.bat`。安装包自带 C 编译器。安装完成后打开新终端，运行 `csay --version`，应显示 `Csay 0.6.4`。升级时可在安装器中选择原安装目录并覆盖安装。[安装、升级与恢复](docs/手册/01-安装.md)
+解压后双击 `安装Csay.bat`。安装包自带 C 编译器。安装完成后打开新终端，运行 `csay --version`，应显示安装包标注的 Csay 版本。升级时可在安装器中选择原安装目录并覆盖安装。[安装、升级与恢复](docs/手册/01-安装.md)
 
 ## 第一个程序
 
@@ -50,7 +50,7 @@ https://github.com/sorawithcat/Csay.git#upm
 
 请复制完整地址，`#upm` 指向 Unity 专用包分支。
 
-也可[下载 Unity 离线包](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.4-win64/com.sorawithcat.csay-0.6.4.tgz)，通过 **Install package from tarball** 安装。以前用 `接入Unity.bat` 接入过的项目会自动备份并迁移旧导入器。使用 Windows 安装版时，也可以继续通过 `接入Unity.bat` 选择项目。
+也可[下载 Unity 离线包](https://github.com/sorawithcat/Csay/releases/download/Csay-0.6.5-win64/com.sorawithcat.csay-0.6.5.tgz)，通过 **Install package from tarball** 安装。以前用 `接入Unity.bat` 接入过的项目会自动备份并迁移旧导入器。使用 Windows 安装版时，也可以继续通过 `接入Unity.bat` 选择项目。
 
 如果 Console 报告 `Packages/csay/` 下的文件缺少 `.meta`，在 Package Manager 移除包标识为 `csay` 的旧依赖。即使已经安装 `com.sorawithcat.csay`，也需要单独移除 `csay`。
 
@@ -63,4 +63,4 @@ https://github.com/sorawithcat/Csay.git#upm
 - 学习语言，从[阅读目录](docs/手册/00-导读.md)或[语言基础](docs/手册/00-导读.md#语言基础)开始。
 - 按任务查找[终端与数据处理示例](docs/手册/示例/终端与数据处理.md)、[Unity 组件示例](docs/手册/示例/Unity组件示例.md)及[示例源码](examples/)。
 - 查语法和接口，见[语言规范](docs/语言规范.md)和[标准库索引](docs/手册/36-标准库索引.md)。
-- 0.6.4 防止 Unity 误装仓库根目录，并让通过固定 Git 地址安装的项目也能在 Unity 中检查和自动安装更新。[0.6.4 更新日志](docs/手册/38-更新日志.md) · [未来计划](docs/未来计划.md)
+- 0.6.5 修复 Unity 生成运行时脚本时重复弹出 API 升级确认的问题，并为 Unity 6.6 和 Unity 7 的运行时补充静态状态清理。[0.6.5 更新日志](docs/手册/38-更新日志.md) · [未来计划](docs/未来计划.md)
