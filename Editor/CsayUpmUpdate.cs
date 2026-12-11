@@ -16,6 +16,7 @@ internal static class CsayUpmUpdate
 {
     private const string PackageName = "com.sorawithcat.csay";
     private const string Repository = "https://github.com/sorawithcat/Csay.git";
+    private const string StableUrl = Repository + "#upm";
     private const string TagPrefix = "Csay-UPM-";
     private const string TagRef = "refs/tags/" + TagPrefix;
     private const string TagsUrl = "https://api.github.com/repos/sorawithcat/Csay/git/matching-refs/tags/" + TagPrefix;
@@ -71,14 +72,14 @@ internal static class CsayUpmUpdate
         AssemblyReloadEvents.beforeAssemblyReload += Http.Dispose;
     }
 
-    private static bool SupportsUpdate => !CsayUpm.HasLegacyImporter && (supported ??= IsOfficialGitInstall());
+    private static bool SupportsUpdate => !CsayUpm.HasLegacyImporter && (supported ??= OfficialGitDependency() != null);
 
-    private static bool IsOfficialGitInstall()
+    private static string OfficialGitDependency()
     {
         var package = CsayUpm.Package;
-        if (package.source != UnityEditor.PackageManager.PackageSource.Git || !TryVersion(package.version, out _)) return false;
+        if (package.source != UnityEditor.PackageManager.PackageSource.Git || !TryVersion(package.version, out _)) return null;
         var manifest = Path.Combine(CsayEditor.ProjectRoot, "Packages", "manifest.json");
-        if (!File.Exists(manifest)) return false;
+        if (!File.Exists(manifest)) return null;
         try
         {
             using var input = File.OpenRead(manifest);
@@ -86,10 +87,10 @@ internal static class CsayUpmUpdate
                 new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
             var dependencies = (serializer.ReadObject(input) as ProjectManifest)?.Dependencies;
             return dependencies != null && dependencies.TryGetValue(PackageName, out var dependency) &&
-                string.Equals(dependency, GitUrl(package.version), StringComparison.Ordinal);
+                (dependency == StableUrl || dependency == GitUrl(package.version)) ? dependency : null;
         }
-        catch (IOException) { return false; }
-        catch (SerializationException) { return false; }
+        catch (IOException) { return null; }
+        catch (SerializationException) { return null; }
     }
 
     private static string GitUrl(string version) => Repository + "#" + TagPrefix + version;
@@ -169,7 +170,8 @@ internal static class CsayUpmUpdate
         if (!CanInstall()) return;
         var version = AvailableVersion();
         automaticInstallPending = false;
-        if (!IsOfficialGitInstall())
+        var dependency = OfficialGitDependency();
+        if (dependency == null)
         {
             supported = false;
             Debug.LogWarning("Csay 的包来源已变更，请在 Package Manager 中检查当前依赖。");
@@ -179,7 +181,7 @@ internal static class CsayUpmUpdate
         SessionState.SetString(AttemptedKey, version);
         try
         {
-            installation = UnityEditor.PackageManager.Client.Add(GitUrl(version));
+            installation = UnityEditor.PackageManager.Client.Add(dependency == StableUrl ? StableUrl : GitUrl(version));
             status = "正在安装 Csay " + version + "…";
             StartPolling();
         }
