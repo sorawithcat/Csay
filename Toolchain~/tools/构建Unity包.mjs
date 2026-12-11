@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -8,6 +8,7 @@ const unity = join(root, 'editors', 'Unity')
 const template = join(unity, 'UPM~')
 const manifest = JSON.parse(readFileSync(join(template, 'package.json'), 'utf8'))
 const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
+if (manifest.name !== 'com.sorawithcat.csay') throw new Error('Unity 包必须使用 com.sorawithcat.csay 作为包名。')
 if (manifest.version !== version) throw new Error('Unity 包和 Csay 的版本号必须一致。')
 if (process.platform !== 'win32') throw new Error('请在 Windows 上构建包含 Windows 工具链的 Unity 包。')
 
@@ -46,6 +47,7 @@ const nodeStage = join(build, 'node')
 mkdirSync(nodeStage)
 run('tar.exe', ['-xf', nodeArchive, '-C', nodeStage, '--strip-components', '1', nodeName + '/node.exe', nodeName + '/LICENSE'])
 copyFileSync(join(nodeStage, 'LICENSE'), join(packageRoot, 'Third Party Notices.md'))
+checkUnityAssetMetadata(packageRoot)
 const nodeExecutable = join(nodeStage, 'node.exe')
 const actualVersion = execFileSync(nodeExecutable, ['--version'], { encoding: 'utf8', windowsHide: true }).trim()
 if (actualVersion !== nodeVersion) throw new Error('便携 Node.js 的版本与安装脚本不一致。')
@@ -59,3 +61,17 @@ const tarball = join(build, manifest.name + '-' + version + '.tgz')
 run('tar.exe', ['-czf', tarball, '-C', build, 'package'])
 console.log('Unity 包目录：' + packageRoot)
 console.log('Unity 离线安装包：' + tarball)
+
+function checkUnityAssetMetadata(directory, relative = '', guids = new Set()) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.name.endsWith('~') || entry.name.endsWith('.meta')) continue
+    const path = join(directory, entry.name)
+    const asset = relative + entry.name
+    const metadata = path + '.meta'
+    if (!existsSync(metadata)) throw new Error('Unity 包资产缺少 .meta：' + asset)
+    const guid = /^guid: ([0-9a-f]{32})\r?$/mi.exec(readFileSync(metadata, 'utf8'))?.[1]?.toLowerCase()
+    if (!guid || guids.has(guid)) throw new Error('Unity 包资产的 .meta GUID 无效或重复：' + asset)
+    guids.add(guid)
+    if (entry.isDirectory()) checkUnityAssetMetadata(path, asset + '/', guids)
+  }
+}
