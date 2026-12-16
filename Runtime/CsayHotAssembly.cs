@@ -23,12 +23,13 @@ namespace Csay.Unity
         private static readonly ConstructorInfo ContextConstructor = LoadContextType?.GetConstructor(new[] { typeof(string), typeof(bool) });
         private static readonly MethodInfo LoadFromStream = LoadContextType?.GetMethod("LoadFromStream", new[] { typeof(Stream) });
         private static readonly MethodInfo Unload = LoadContextType?.GetMethod("Unload", Type.EmptyTypes);
-        private static readonly Type[] ValueTypes = { typeof(void), typeof(int), typeof(float), typeof(double), typeof(bool), typeof(string) };
+        private static readonly Type[] ValueTypes = { typeof(void), typeof(int), typeof(float), typeof(double), typeof(bool), typeof(string), typeof(long), typeof(ulong) };
 
         private sealed class Export
         {
             public readonly MethodInfo Method;
             public readonly Type[] Parameters;
+            public Delegate Bound;
 
             public Export(MethodInfo method)
             {
@@ -61,6 +62,12 @@ namespace Csay.Unity
         private bool confirmed;
 
         internal static bool IsSupported => ContextConstructor != null && LoadFromStream != null && Unload != null;
+        internal static CsayHotType TypeOf(Type type)
+        {
+            int index = Array.IndexOf(ValueTypes, type);
+            if (index < 0) throw new ArgumentException($"热重载函数不支持类型「{type}」。");
+            return (CsayHotType)index;
+        }
         internal bool IsReady => active != null;
         internal byte[] SuccessfulModule => confirmed ? active?.Bytes : null;
         internal event Action<string> RolledBack;
@@ -172,28 +179,46 @@ namespace Csay.Unity
                 ConfirmActive();
                 return true;
             }
-            var candidateError = error;
+            error = Rollback(name, entry, error);
+            return false;
+        }
+
+        // 真正的 DLL 委托只归当前版本的导出表持有。调用方长期保存的入口不能阻止旧 ALC 卸载。
+        internal TResult Call<TDelegate, TArgs, TResult>(string name, TArgs args, Func<TDelegate, TArgs, TResult> invoke)
+            where TDelegate : Delegate
+        {
+            if (active == null) throw new InvalidOperationException("Csay 热重载 DLL 尚未就绪。");
+            var entry = active.Exports[name];
+            var target = (TDelegate)(entry.Bound ??= entry.Method.CreateDelegate(typeof(TDelegate)));
+            TResult result;
+            try { result = invoke(target, args); }
+            catch (Exception ex)
+            {
+                throw new CsayHotExecutionException(Rollback(name, entry, ex.ToString()));
+            }
+            ConfirmActive();
+            return result;
+        }
+
+        private string Rollback(string name, Export entry, string candidateError)
+        {
             var previous = fallback;
             if (previous == null)
             {
-                if (fallbackBytes == null) return false;
+                if (fallbackBytes == null) return candidateError;
                 if (!TryLoad(fallbackBytes, out previous, out var restoreError))
-                {
-                    error = candidateError + Environment.NewLine + "无法载入上一版：" + restoreError;
-                    return false;
-                }
+                    return candidateError + Environment.NewLine + "无法载入上一版：" + restoreError;
             }
             foreach (var pair in contracts)
                 if (!HasSignature(previous, pair.Key, pair.Value))
                 {
                     if (previous != fallback) Release(previous);
-                    error = candidateError + Environment.NewLine + "上一版与当前函数签名不兼容。";
-                    return false;
+                    return candidateError + Environment.NewLine + "上一版与当前函数签名不兼容。";
                 }
-            if (!HasSignature(previous, name, (entry.Method.ReturnType, parameters)))
+            if (!HasSignature(previous, name, (entry.Method.ReturnType, entry.Parameters)))
             {
                 if (previous != fallback) Release(previous);
-                return false;
+                return candidateError;
             }
             var failed = active;
             active = previous;
@@ -203,8 +228,7 @@ namespace Csay.Unity
             Release(failed);
             RolledBack?.Invoke(candidateError);
             // DLL 可以修改外部数据。失败的调用由调用方处理，后续调用使用恢复的版本。
-            error = "已切回上一版。此调用失败。" + Environment.NewLine + candidateError;
-            return false;
+            return "已切回上一版。此调用失败。" + Environment.NewLine + candidateError;
         }
 
         private void ConfirmActive()
@@ -301,6 +325,8 @@ namespace Csay.Unity
             fallback = null;
             fallbackBytes = null;
             confirmed = false;
+            RolledBack = null;
+            CleanupFailed = null;
         }
     }
 }

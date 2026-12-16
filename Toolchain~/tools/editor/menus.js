@@ -53,8 +53,8 @@ function nodeMenu(node) {
     items.push(menuItem('新建文件夹', function () { newFolder(node.path); }));
     items.push(menuItem('打开此文件夹', function () { loadTree(node.path); }));
   } else if (projectFile) {
-    items.push(menuItem('编辑项目设置', editProject));
-    if (!unity) items.push(menuItem('打包项目', packageProject));
+    items.push(menuItem('编辑项目设置', function () { editProject(node.path); }));
+    if (!unity) items.push(menuItem('打包项目', function () { packageProject(node.path); }));
   } else {
     items.push(menuItem('打开', function () { openPath(node.path); }));
     if (sourceFile && !unity) {

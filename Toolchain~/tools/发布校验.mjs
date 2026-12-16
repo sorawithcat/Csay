@@ -1,19 +1,18 @@
 // 检查版本号、文档、运行时头文件和可重复的 C 代码生成。
 //   node tools/发布校验.mjs
 import { execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createHash } from 'node:crypto'
 import { RUNTIME_C } from '../src/runtime.ts'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const version = String(pkg.version)
+execFileSync(process.execPath, [join(root, 'tools/生成Unity规则绑定.mjs'), '--check'], { stdio: 'inherit' })
 
 function fail(msg) {
-  console.error('发布校验失败：' + msg)
-  process.exit(1)
+  throw new Error('发布校验失败：' + msg)
 }
 
 if (!/^\d+\.\d+\.\d+$/.test(version)) fail(`package.json 版本号不是 x.y.z：${version}`)
@@ -33,8 +32,9 @@ if (!existsSync(headerPath) || readFileSync(headerPath, 'utf8').replace(/\r\n/g,
   fail('selfhost/csay_runtime.h 不是最新导出，请运行 node tools/导出运行时.mjs')
 }
 
-const work = join(root, 'build')
-mkdirSync(work, { recursive: true })
+const build = join(root, 'build')
+mkdirSync(build, { recursive: true })
+const work = mkdtempSync(join(build, 'release-check-'))
 const sample = '整数 平方(整数 x) { 返回 x * x; }\n打印(平方(7));\n'
 const stems = ['_发布校验_a', '_发布校验_b']
 const scaffold = join(work, '_发布校验_Unity工程')
@@ -42,11 +42,11 @@ try {
   for (const stem of stems) writeFileSync(join(work, stem + '.csay'), sample)
   for (const stem of stems) {
     execFileSync(process.execPath, [join(root, 'src/cli.ts'), '--build', '--fast', join(work, stem + '.csay')], {
-      cwd: root, stdio: 'ignore',
+      cwd: root, stdio: 'pipe', env: { ...process.env, CSAY_BUILD_DIR: work },
     })
   }
-  const hash = (stem) => createHash('sha256').update(readFileSync(join(work, stem + '.c'))).digest('hex')
-  if (hash(stems[0]) !== hash(stems[1])) fail('两次生成的 C 代码不一致')
+  const generated = stem => readFileSync(join(work, stem + '.c'))
+  if (!generated(stems[0]).equals(generated(stems[1]))) fail('两次生成的 C 代码不一致')
   const nullLib = join(work, '_发布校验_空库.csay')
   const nullMain = join(work, '_发布校验_空主.csay')
   writeFileSync(nullLib, '公开 类 节点 { 公开 文本 名字; }\n私有 节点 空助手() { 返回 空; }\n公开 节点 取空节点() { 返回 空助手(); }\n')
@@ -84,9 +84,9 @@ try {
 
   execFileSync(process.execPath, [join(root, 'tools/初始化Unity验证工程.mjs'), scaffold], { cwd: root, stdio: 'ignore' })
   const scaffoldOut = join(scaffold, 'Assets', 'CsayGenerated')
-  for (const name of ['共享', '主脚本']) {
+  function generateScript(name) {
     execFileSync(process.execPath, [join(root, 'src/cli.ts'), join(scaffold, 'Assets', 'Scripts', `${name}.csay`), '--unity'], {
-      cwd: root, stdio: 'ignore', env: {
+      cwd: root, stdio: 'pipe', env: {
         ...process.env,
         CSAY_BUILD_DIR: join(scaffoldOut, `Scripts_${name}`),
         CSAY_UNITY_RUNTIME_DIR: scaffoldOut,
@@ -94,6 +94,7 @@ try {
       },
     })
   }
+  for (const name of ['共享', '主脚本']) generateScript(name)
   const scaffoldMain = readFileSync(join(scaffoldOut, 'Scripts_主脚本', '主脚本.cs'), 'utf8')
   if (!scaffoldMain.includes('public class 主脚本 : MonoBehaviour')) fail('Unity 验证工程缺少 主脚本 组件')
   if (!scaffoldMain.includes('void Start()') || !scaffoldMain.includes('void Update()')) fail('Unity 组件没有生成 Start 和 Update')
@@ -104,17 +105,21 @@ try {
   if (!existsSync(join(scaffold, 'Assets', 'Editor', 'CsayImporter.cs'))) fail('Unity 验证工程缺少导入器')
   if (!existsSync(join(scaffold, 'ProjectSettings', 'ProjectVersion.txt'))) fail('Unity 验证工程缺少 ProjectVersion')
 
-  console.log(`发布校验通过：Csay ${version}，C 代码可重复，Unity 多脚本输出无重复声明`)
-} finally {
-  for (const stem of stems) {
-    for (const ext of ['.csay', '.c', '.exe', '.stamp']) {
-      rmSync(join(work, stem + ext), { force: true })
+  writeFileSync(join(scaffold, 'Assets', 'Csay中文别名.json'), '{"类型":[],"保留命名空间":true}')
+  writeFileSync(join(scaffold, 'Assets', 'Scripts', '分区.csay'), `
+命名空间 北区 { 公开 类 订单 {} }
+命名空间 配送.南区 { 公开 类 订单 {} }
+命名空间 商店 {
+    公开 类 分区 : MonoBehaviour {
+        公开 北区.订单 甲;
+        公开 配送.南区.订单 乙;
     }
-  }
-  rmSync(join(work, '_发布校验_空库.csay'), { force: true })
-  rmSync(join(work, '_发布校验_空主.csay'), { force: true })
-  rmSync(scaffold, { recursive: true, force: true })
-  rmSync(join(work, '_发布校验_Unity库.csay'), { force: true })
-  rmSync(join(work, '_发布校验_Unity主.csay'), { force: true })
-  rmSync(join(work, '_发布校验_unity'), { recursive: true, force: true })
+}`)
+  generateScript('分区')
+  const panel = readFileSync(join(scaffoldOut, 'Scripts_分区', '分区.cs'), 'utf8')
+  if (!panel.includes('namespace 商店') || !panel.includes('global::北区.订单 甲') ||
+      !panel.includes('global::配送.南区.订单 乙')) fail('Unity 组件没有保留同名类型的完整路径')
+  console.log(`发布校验通过：Csay ${version}，C 代码可重复，Unity 多脚本和命名空间输出正常`)
+} finally {
+  rmSync(work, { recursive: true, force: true, maxRetries: 5 })
 }

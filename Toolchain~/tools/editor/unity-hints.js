@@ -713,6 +713,74 @@ var UNITY_TYPE_MEMBERS = {
       "params": "材质 值"
     }
   ],
+  "渐变": [
+    {
+      "kind": "method",
+      "name": "求值",
+      "ret": "颜色",
+      "params": "浮点数 时间"
+    },
+    {
+      "kind": "method",
+      "name": "取颜色键数量",
+      "ret": "整数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设颜色键",
+      "ret": "无",
+      "params": "列表<颜色> 颜色, 列表<浮点数> 时间"
+    },
+    {
+      "kind": "method",
+      "name": "取颜色键颜色",
+      "ret": "颜色",
+      "params": "整数 索引"
+    },
+    {
+      "kind": "method",
+      "name": "取颜色键时间",
+      "ret": "浮点数",
+      "params": "整数 索引"
+    },
+    {
+      "kind": "method",
+      "name": "取透明键数量",
+      "ret": "整数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设透明键",
+      "ret": "无",
+      "params": "列表<浮点数> 透明, 列表<浮点数> 时间"
+    },
+    {
+      "kind": "method",
+      "name": "取透明键透明",
+      "ret": "浮点数",
+      "params": "整数 索引"
+    },
+    {
+      "kind": "method",
+      "name": "取透明键时间",
+      "ret": "浮点数",
+      "params": "整数 索引"
+    },
+    {
+      "kind": "method",
+      "name": "取渐变模式",
+      "ret": "渐变模式",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设渐变模式",
+      "ret": "无",
+      "params": "渐变模式 值"
+    }
+  ],
   "图像": [
     {
       "kind": "method",
@@ -7346,6 +7414,32 @@ var UNITY_TYPE_MEMBERS = {
       "params": "向量2 值"
     }
   ],
+  "物理材质2D": [
+    {
+      "kind": "method",
+      "name": "取摩擦",
+      "ret": "浮点数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设摩擦",
+      "ret": "无",
+      "params": "浮点数 值"
+    },
+    {
+      "kind": "method",
+      "name": "取弹力",
+      "ret": "浮点数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设弹力",
+      "ret": "无",
+      "params": "浮点数 值"
+    }
+  ],
   "盒碰撞体2D": [
     {
       "kind": "method",
@@ -9026,6 +9120,68 @@ var UNITY_TYPE_MEMBERS = {
       "name": "取接触2D其他碰撞体",
       "ret": "碰撞体2D",
       "params": "整数 索引"
+    }
+  ],
+  "物理材质": [
+    {
+      "kind": "method",
+      "name": "取动态摩擦",
+      "ret": "浮点数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设动态摩擦",
+      "ret": "无",
+      "params": "浮点数 值"
+    },
+    {
+      "kind": "method",
+      "name": "取静态摩擦",
+      "ret": "浮点数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设静态摩擦",
+      "ret": "无",
+      "params": "浮点数 值"
+    },
+    {
+      "kind": "method",
+      "name": "取弹力",
+      "ret": "浮点数",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设弹力",
+      "ret": "无",
+      "params": "浮点数 值"
+    },
+    {
+      "kind": "method",
+      "name": "取摩擦组合",
+      "ret": "摩擦组合",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设摩擦组合",
+      "ret": "无",
+      "params": "摩擦组合 值"
+    },
+    {
+      "kind": "method",
+      "name": "取弹力组合",
+      "ret": "摩擦组合",
+      "params": ""
+    },
+    {
+      "kind": "method",
+      "name": "设弹力组合",
+      "ret": "无",
+      "params": "摩擦组合 值"
     }
   ],
   "碰撞体": [
@@ -16965,6 +17121,17 @@ var UNITY_TYPE_MEMBERS = {
   ]
 };
 var UNITY_ENUM_MEMBERS = {
+  "文本对齐": [
+    "左上",
+    "上",
+    "右上",
+    "左",
+    "中",
+    "右",
+    "左下",
+    "下",
+    "右下"
+  ],
   "文本网格对齐": [
     "左",
     "中",
@@ -17555,6 +17722,13 @@ var UNITY_ENUM_MEMBERS = {
     "更新",
     "脚本"
   ]
+};
+var UNITY_DELEGATES = {
+  "点击事件": "() : 无",
+  "浮点事件": "(浮点数) : 无",
+  "真假事件": "(真假) : 无",
+  "整数事件": "(整数) : 无",
+  "文本事件": "(文本) : 无"
 };
 var UNITY_STRUCT_NAMES = ["向量3整数","颜色","关节体驱动","关节驱动","向量2","四元数","向量3","向量4","射线命中","射线命中2D"];
 var UNITY_STRUCT_MEMBERS = {

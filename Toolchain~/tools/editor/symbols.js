@@ -14,23 +14,22 @@ function symbolRequest(kind, pos) {
     if (w && HINT_DETAIL[w] !== undefined) { showBuiltin(w); return; }
   }
   var url = kind === 'references' ? '/api/references' : '/api/definition';
-  var body = {
-    file: t.path,
-    text: cm.getValue(),
-    line: pos.line + 1,
-    col: pos.ch + 1,
-    workspace: WORKSPACE || TREE_ROOT || ''
-  };
+  var original = t.path, revision = t.checkRevision;
   setStatus(kind === 'references' ? '查找引用…' : '查找定义…');
-  fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) })
-    .then(function (r) { return r.json(); })
+  requestEditorSource(t, t.doc.getValue(), undefined, url, { line: pos.line, character: pos.ch }, WORKSPACE || TREE_ROOT || '')
     .then(function (d) {
-      if (d.error) { setStatus(d.error, 'err'); return; }
+      if (current() !== t || t.path !== original || t.checkRevision !== revision) return;
       if (kind === 'references') {
         showReferences(d);
         return;
       }
       if (!d.found || !d.definition) {
+        var api = unityFunctionHint(t.unitySource, w);
+        if (api) {
+          askConfirm('Unity 函数 ' + w, w + '(' + api.params + ') : ' + api.ret);
+          setStatus('Unity 函数：' + w, 'ok');
+          return;
+        }
         setStatus('没有找到「' + (d.name || '当前名字') + '」的定义', 'err');
         return;
       }
@@ -38,23 +37,112 @@ function symbolRequest(kind, pos) {
     })
     .catch(function (e) { setStatus('符号查找失败：' + e, 'err'); });
 }
+
+function clearSymbolHighlights(editor) {
+  var state = editor.state.csayHighlights;
+  if (!state) return;
+  editor.state.csayHighlights = null;
+  clearTimeout(state.timer);
+  state.request?.abort();
+  editor.operation(function () { state.marks.forEach(mark => mark.clear()); });
+}
+
+function symbolPositionIndex(positions, line, ch) {
+  var low = 0, high = positions.length;
+  while (low < high) {
+    var mid = (low + high) >> 1;
+    var point = positions[mid];
+    if (point[0] < line || point[0] === line && point[1] < ch) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function paintSymbolHighlights(editor) {
+  var state = editor.state.csayHighlights;
+  if (!state?.positions?.length) return;
+  var { from, to } = editor.getViewport();
+  if (from === state.from && to === state.to) return;
+  state.from = from;
+  state.to = to;
+  var positions = state.positions, low = symbolPositionIndex(positions, from, 0);
+  editor.operation(function () {
+    state.marks.forEach(mark => mark.clear());
+    state.marks = [];
+    for (var i = low; i < positions.length && positions[i][0] < to; i++) {
+      var [line, ch, kind] = positions[i];
+      state.marks.push(editor.markText({ line, ch }, { line, ch: ch + state.word.length },
+        { className: kind === 3 ? 'csay-symbol-write' : 'csay-symbol-read' }));
+    }
+  });
+}
+
+function scheduleSymbolHighlights(editor) {
+  var t = editor.state.csayTab;
+  var checked = t?.checkedDocument;
+  if (!SETTINGS.symbolHighlights || !checked || t.preview || checked.path !== t.path ||
+      t.problems?.state !== 'ready' || editor.getDoc() !== t.doc || !t.doc.isClean(checked.generation) ||
+      editor.somethingSelected()) return clearSymbolHighlights(editor);
+  var pos = editor.getCursor();
+  var hit = csayIdentifierAt(editor.getLine(pos.line), pos.ch);
+  if (!hit || editorHintWords.has(hit.word)) return clearSymbolHighlights(editor);
+  var old = editor.state.csayHighlights;
+  if (old?.checked === checked && old.word === hit.word) {
+    if (old.line === pos.line && old.start === hit.start) return;
+    if (old.positions) {
+      var point = old.positions[symbolPositionIndex(old.positions, pos.line, hit.start)];
+      if (point && point[0] === pos.line && point[1] === hit.start) return;
+    }
+  }
+  clearSymbolHighlights(editor);
+  var state = editor.state.csayHighlights = { checked, line: pos.line, start: hit.start, word: hit.word, marks: [] };
+  state.timer = setTimeout(async function () {
+    if (state !== editor.state.csayHighlights) return;
+    state.request = new AbortController();
+    try {
+      var data = await requestEditorSource(t, checked.text, state.request.signal, '/api/highlights',
+        { line: pos.line, character: hit.start });
+      if (state !== editor.state.csayHighlights || t.checkedDocument !== checked ||
+          t.path !== checked.path || !t.doc.isClean(checked.generation) || data.name !== hit.word) return;
+      state.positions = data.positions;
+      paintSymbolHighlights(editor);
+    } catch (error) {
+      if (!state.request.signal.aborted) {
+        clearSymbolHighlights(editor);
+        console.warn('引用高亮失败', error);
+      }
+    }
+  }, 140);
+}
 function cursorWord() {
   var c = cm.getCursor();
   var line = cm.getLine(c.line) || '';
   return csayIdentifierAt(line, c.ch)?.word || '';
 }
 function escapeRegExp(text) { return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-function renameSymbol() {
-  var t = current();
-  if (!t || t.preview) return;
-  var word = cursorWord();
+function renameDraftEdit(before, offsets, word, next) {
+  var start = offsets[0], end = start, parts = [];
+  for (var at of offsets) {
+    if (at < end || !before.startsWith(word, at)) throw new Error('名字位置已改变，请重新选择');
+    parts.push(before.slice(end, at), next);
+    end = at + word.length;
+  }
+  return { start, end, insert: parts.join('') };
+}
+
+function renameSymbol(editor) {
+  var view = editor?.state?.csayTab ? editor : cm;
+  var t = view.state.csayTab || current();
+  if (!t || t.preview || t.readOnly) return;
+  var pos = view.getCursor();
+  var word = csayIdentifierAt(t.doc.getLine(pos.line) || '', pos.ch)?.word;
   if (!word) { setStatus('把光标放在要重命名的名字上', 'err'); return; }
   if (HINT_WORDS.indexOf(word) >= 0 || HINT_TYPE_NAMES.indexOf(word) >= 0) {
     setStatus('不能重命名关键字或内建类型', 'err');
     return;
   }
-  var pos = cm.getCursor();
-  askText('重命名符号', '把「' + word + '」改为：', word).then(function (next) {
+  var path = t.path, generation = t.doc.changeGeneration();
+  return askText('重命名符号', '把「' + word + '」改为：', word).then(async function (next) {
     if (!next || next === word) return;
     if (!new RegExp('^' + CsayLexical.identifier + '$', 'u').test(next)) {
       setStatus('名字只能由字母、数字、下划线或汉字组成，且不能以数字开头', 'err');
@@ -64,30 +152,58 @@ function renameSymbol() {
       setStatus('不能使用关键字或内建类型作为名字', 'err');
       return;
     }
-    saveAll().then(function (ok) {
-      if (!ok || !TABS.includes(t)) return;
-      var beforeRename = t.doc.getValue();
-      setStatus('重命名中…');
-      return fetch('/api/rename-symbol', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file: t.path, text: beforeRename, line: pos.line + 1, col: pos.ch + 1, next: next, workspace: WORKSPACE || TREE_ROOT || '' })
-      }).then(function (r) { return r.json(); }).then(function (d) {
-        if (!d.ok) { setStatus(d.error || '重命名失败', 'err'); return; }
-        if (t.doc.getValue() === beforeRename) {
-          t.savedContent = d.entryContent;
-          replaceTabText(t, d.entryContent);
-          syncTabDirty(t);
-        }
-        renderTabs();
-        refreshWorkspaceSources();
-        for (var i = 0; i < d.changed.length; i++) {
-          if (d.changed[i].file !== t.path) reloadTabFile(d.changed[i].file);
-        }
-        setStatus('已重命名 ' + d.count + ' 处「' + word + '」为「' + next + '」', 'ok');
-      });
-    }).catch(function (e) { setStatus('重命名失败：' + e, 'err'); });
-  });
+    if (!TABS.includes(t) || t.path !== path || !t.doc.isClean(generation)) throw new Error('源码已改变，请重新选择');
+    var workspace = WORKSPACE || TREE_ROOT || '';
+    var snapshots = new Map(), openFiles = Object.create(null);
+    var staged = false;
+    for (var tab of TABS) {
+      if (tab.preview || (tab !== t && workspace && !under(tab.path, workspace))) continue;
+      snapshots.set(editorPathKey(tab.path), { tab, generation: tab.doc.changeGeneration(), saved: tab.savedContent });
+      // 收到外部更改通知时，diskStamp 已是新版，但标签还保留旧文。
+      openFiles[tab.path] = tab.diskChange ? false : tab.diskStamp || null;
+      if (tab.dirty || tab.pendingSave) staged = true;
+    }
+    setStatus('重命名中…');
+    var d = await requestEditorSource(t, t.doc.getValue(), undefined, staged ? '/api/plan-rename-symbol' : '/api/rename-symbol',
+      { line: pos.line, character: pos.ch }, workspace, { next, openFiles });
+    var edits = [], review = false;
+    var opened = new Map(TABS.map(item => [editorPathKey(item.path), item]));
+    for (var change of d.changed) {
+      var key = editorPathKey(change.file), snapshot = snapshots.get(key), target = opened.get(key);
+      if (!snapshot && !target && !staged) continue;
+      if (target ? !snapshot || target !== snapshot.tab || target.pendingSave || target.readOnly || target.diskChange ||
+          target.savedContent !== snapshot.saved || !target.doc.isClean(snapshot.generation) : !change.tab) {
+        if (staged) throw new Error('文件在改名期间已改变，请重新操作：' + change.file);
+        review = true;
+        continue;
+      }
+      var before = target ? target.doc.getValue() : change.tab.content.replace(/\r\n?/g, '\n');
+      var edit = staged ? renameDraftEdit(before, change.offsets, word, next) :
+        editorTextEdit(before, change.content.replace(/\r\n?/g, '\n'));
+      edits.push({ target, change, edit });
+    }
+    for (var item of edits) {
+      var file = item.target || addTab(item.change.tab, null, true);
+      if (!staged) {
+        file.savedContent = item.change.content;
+        file.diskStamp = item.change.diskStamp;
+        file.timelineError = item.change.timelineError;
+      }
+      var doc = file.doc, cursor = doc.getCursor(), edit = item.edit;
+      doc.replaceRange(edit.insert, doc.posFromIndex(edit.start), doc.posFromIndex(edit.end), 'renameSymbol');
+      doc.setCursor(cursor);
+      syncTabDirty(file);
+      if (!staged) refreshSavedTimeline(file);
+    }
+    renderTabs();
+    if (staged) saveSession();
+    var message = '已重命名 ' + d.count + ' 处「' + word + '」为「' + next + '」';
+    if (staged) message += '，涉及 ' + edits.length + ' 个标签。Ctrl+Shift+S 保存全部更改';
+    if (review) message += '。改名期间有标签发生变化，请核对磁盘版本';
+    var timelineFailure = d.changed.find(change => change.timelineError);
+    if (timelineFailure) message += '。' + timelineFailure.timelineError;
+    setStatus(message, timelineFailure ? 'err' : review ? '' : 'ok');
+  }).catch(function (e) { setStatus('重命名失败：' + e.message, 'err'); });
 }
 function formatSelection() {
   var t = current();
@@ -95,20 +211,21 @@ function formatSelection() {
   var version = t.doc.changeGeneration();
   var sel = cm.listSelections()[0];
   if (!sel) return;
-  var from = Math.min(sel.anchor.line, sel.head.line);
-  var to = Math.max(sel.anchor.line, sel.head.line);
-  var text = cm.getRange({ line: from, ch: 0 }, { line: to, ch: cm.getLine(to).length });
-  var base = (cm.getLine(from).match(/^ */) || [''])[0];
+  var from = sel.from().line, to = sel.to().line;
+  if (to > from && !sel.to().ch) to--;
+  var begin = { line: from, ch: 0 }, end = { line: to, ch: t.doc.getLine(to).length };
+  var selection = { start: t.doc.indexFromPos(begin), end: t.doc.indexFromPos(end) };
   setStatus('格式化选中区域…');
-  requestFormat(text).then(function (d) {
-    if (!d.ok) { setStatus('选中区域不是完整语句，未格式化：' + d.error, 'err'); return; }
-    if (!t.doc.isClean(version) || !TABS.includes(t)) return;
-    var lines = d.content.replace(/\n$/, '').split('\n');
-    for (var i = 0; i < lines.length; i++) {
-      if (lines[i].length > 0) lines[i] = base + lines[i];
+  return requestFormat(t.doc.getValue(), selection).then(function (d) {
+    if (!d.ok) { setStatus('排版前请先修复语法错误：' + d.error, 'err'); return; }
+    if (d.selection?.start !== selection.start || d.selection?.end !== selection.end) {
+      setStatus('排版选区不匹配，请刷新编辑器后重试。', 'err');
+      return;
     }
-    t.doc.replaceRange(lines.join('\n'), { line: from, ch: 0 }, { line: to, ch: t.doc.getLine(to).length });
-    setStatus('已格式化第 ' + (from + 1) + '–' + (from + lines.length) + ' 行');
+    if (!t.doc.isClean(version) || !TABS.includes(t)) return;
+    if (t.doc.getRange(begin, end) === d.content) { setStatus('格式已符合设置'); return; }
+    t.doc.replaceRange(d.content, begin, end, '+format');
+    setStatus('已格式化第 ' + (from + 1) + '–' + (from + d.content.split('\n').length) + ' 行');
   }).catch(function (e) { setStatus('格式化失败：' + e, 'err'); });
 }
 

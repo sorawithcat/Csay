@@ -45,7 +45,12 @@ for (const dir of [join(assets, 'Editor'), join(project, 'ProjectSettings'), joi
 }
 
 const entries = execFileSync('tar.exe', ['-tf', archive], { encoding: 'utf8' }).split(/\r?\n/)
-for (const name of ['Runtime/CsayHotBehaviour.cs.meta', 'Editor/CsayPlayerCompilerBuild.cs.meta', 'Toolchain~/src/cli.ts']) {
+for (const name of ['Runtime/CsayHotBehaviour.cs.meta', 'Runtime/CsayComponentModule.cs.meta',
+  'Runtime/CsayHotScript.Bindings.g.cs', 'Runtime/CsayHotScript.Bindings.g.cs.meta',
+  'Runtime/CsayAttachedBehaviour.cs.meta', 'Editor/CsayPlayerCompilerBuild.cs.meta', 'Toolchain~/src/cli.ts',
+  'Toolchain~/src/unity-player-compiler.ts', 'Toolchain~/src/prepare-player-compiler.ts',
+  'Toolchain~/src/roslyn-host.ts', 'Toolchain~/src/roslyn-host.cs.txt', 'Toolchain~/src/hot-async.ts',
+  'Toolchain~/src/hot-formulas.ts', 'Toolchain~/src/task-waits.ts']) {
   if (!entries.includes('package/' + name)) throw new Error('离线包缺少组件热重载文件：' + name)
 }
 execFileSync('tar.exe', ['-xf', archive, '-C', archived], { stdio: 'inherit' })
@@ -64,21 +69,24 @@ copyFileSync(join(fixture, 'CsayPlayer验证探针.cs'), join(assets, 'CsayPlaye
 const componentSource = join(run, '组件.csay')
 const ruleSource = join(run, '规则.csay')
 copyFileSync(join(fixture, '组件.csay'), componentSource)
-copyFileSync(join(root, 'examples', 'Unity', '热重载', '订单规则.csay'), ruleSource)
+const samples = join(toolchain, 'examples', 'Unity', '热重载')
+copyFileSync(join(samples, '订单规则.csay'), ruleSource)
+copyFileSync(join(samples, '自动旋转.csay'), join(assets, 'SpinSource.txt'))
 copyFileSync(componentSource, join(assets, 'ComponentSource.txt'))
 copyFileSync(ruleSource, join(assets, 'RuleSource.txt'))
+execFileSync(process.execPath, [cli, ruleSource, '--unity-bindings=' + join(assets, '验收订单接口.cs'),
+  '--unity-hot=' + join(assets, 'Rule.csaybc.json')], { stdio: 'inherit' })
 compile(componentSource, join(assets, 'Component.csaycomponent.dll.bytes'))
-compile(ruleSource, join(assets, 'Rule.csaybc.json'))
 compile(ruleSource, join(assets, 'Rule.csayhot.dll.bytes'))
 
 console.log('独立验收工程：' + project)
 if (args.includes('--prepare-only')) {
-  console.log('已准备工程与三个初始模块。尚未启动 Unity。')
+  console.log('已准备工程、规则调用接口与三个初始模块。尚未启动 Unity。')
   process.exit(0)
 }
 
-function runProcess(command, args, log, timeout) {
-  const result = spawnSync(command, [...args, '-logFile', log], { stdio: 'ignore', timeout, windowsHide: true })
+function runProcess(command, args, log, timeout, env = process.env) {
+  const result = spawnSync(command, [...args, '-logFile', log], { stdio: 'ignore', timeout, windowsHide: true, env })
   if (result.error || result.status !== 0) {
     throw new Error(`进程失败：${result.error?.message ?? result.status}。日志：${log}`)
   }
@@ -96,7 +104,8 @@ const buildLog = join(run, 'Editor-build.log')
 const built = runProcess(unity, [...editorArgs, '-executeMethod', 'CsayPlayer验证构建.Build',
   '-csay-validation-build=' + player], buildLog, 900000)
 if (!built.includes('CSAY_PLAYER_BUILD_OK') || !existsSync(player) ||
-    !existsSync(join(dirname(player), 'CsayCompiler', 'node.exe'))) {
+    !existsSync(join(dirname(player), 'CsayCompiler', 'node.exe')) ||
+    !existsSync(join(dirname(player), 'CsayCompiler', 'Roslyn', 'Host.dll'))) {
   throw new Error('没有构建出含 Csay 编译器的 Player：' + buildLog)
 }
 
@@ -104,8 +113,12 @@ function verifyPlayer(name, expected, extraArgs = []) {
   const resultFile = join(run, name + '-evidence.json')
   const runId = randomUUID()
   const playerLog = join(run, name + '.log')
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) if (/^(path|dotnet_root.*|dotnet_host_path)$/i.test(key)) delete env[key]
+  env.PATH = join(process.env.SystemRoot, 'System32')
+  env.DOTNET_MULTILEVEL_LOOKUP = '0'
   const output = runProcess(player, ['-batchmode', '-nographics', '-csay-validation-evidence=' + resultFile,
-    '-csay-validation-id=' + runId, ...extraArgs], playerLog, 180000)
+    '-csay-validation-id=' + runId, ...extraArgs], playerLog, 180000, env)
   const report = JSON.parse(readFileSync(resultFile, 'utf8'))
   if (!report.passed || report.runId !== runId || report.editor || report.platform !== 'WindowsPlayer' ||
       report.unityVersion !== version || report.steps?.join('|') !== expected.join('|') ||
@@ -117,5 +130,8 @@ function verifyPlayer(name, expected, extraArgs = []) {
 }
 
 verifyPlayer('Player', ['standalone', 'component-baseline', 'component-swap', 'compile-failure', 'migration-failure',
-  'first-frame-rollback', 'bytecode-rule', 'dll-rule'])
+  'first-frame-rollback', 'bytecode-rule', 'bytecode-text', 'bytecode-int64', 'dll-rule', 'dll-text', 'dll-int64',
+  'compiler-restart', 'dynamic-component', 'hosted-frame-confirmation', 'hosted-startup-rollback',
+  'native-startup', 'native-shared-update', 'native-path-reuse', 'native-state-swap', 'native-frame-rollback',
+  'native-async-lifetime', 'native-wait-cycle-rollback', 'native-host-waits', 'native-destroy'])
 verifyPlayer('Player-restart', ['standalone', 'restart-recovered', 'failed-update-rejected'], ['-csay-validation-resume=1'])

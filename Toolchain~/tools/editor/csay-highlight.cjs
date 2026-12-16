@@ -12,10 +12,10 @@
   const rawQuote = '"""';
   const wordTypes = new Map();
   for (const [type, words] of Object.entries({
-    type: '字节 有符号字节 短整数 无符号短整数 整数 无符号整数 长整数 无符号长整数 浮点数 长小数 文本 字符 真假 无 列表 表 条目 异常 任意 动作 函数',
+    type: '字节 有符号字节 短整数 无符号短整数 整数 无符号整数 长整数 无符号长整数 浮点数 长小数 十进制 文本 字符 真假 无 列表 集合 队列 栈 表 字典 条目 异常 任意 动作 函数 任务 取消源 取消异常 超时异常',
     def: '类 结构 接口 枚举 委托',
-    modifier: '公开 私有 保护 内部 静态 只读 抽象 虚拟 覆盖 常 密封',
-    keyword: '若 否则若 否则 选择 情况 默认 循环 遍历 只要 做 在 返回 跳出 跳过 区域 使用 命名空间 试 捕获 最终 抛出 引',
+    modifier: '公开 私有 保护 内部 静态 只读 抽象 虚拟 覆盖 常 密封 异步',
+    keyword: '若 否则若 否则 选择 情况 默认 循环 遍历 只要 做 在 返回 跳出 跳过 区域 使用 命名空间 试 捕获 最终 抛出 引 等待',
     atom: '新 空 真 假 自 基 取 写 值'
   })) {
     for (const word of words.split(' ')) wordTypes.set(word, type);
@@ -131,6 +131,12 @@
     if (whitespace.test(line)) return { end: whitespace.lastIndex, type: null };
     if (number.test(line)) return { end: number.lastIndex, type: 'number' };
     const word = identifier.exec(line);
+    if ((word?.[0] === '且' || word?.[0] === '或') && lexical.followsOperand(line, start)) {
+      return { end: identifier.lastIndex, type: 'keyword' };
+    }
+    if (word?.[0] === '是' && start && /[\s)）\]］】]/.test(line[start - 1]) && /^\s+[\w\p{Script=Han}]/u.test(line.slice(start + 1))) {
+      return { end: identifier.lastIndex, type: 'keyword' };
+    }
     if (word) return { end: identifier.lastIndex, type: wordTypes.get(word[0]) || 'variable' };
     return { end: start + 1, type: null };
   }

@@ -2,7 +2,27 @@ const headerEnd = '\r\n\r\n';
 const headerLimit = 8192;
 const bodyLimit = 16 * 1024 * 1024;
 
+// 大纲未变时复用 UTF-8 结果。每次仍独立编码请求 ID 和消息长度。
+class PreparedResult {
+  constructor(result) {
+    this.tail = Buffer.from(JSON.stringify(result) + '}');
+  }
+}
+
 function sendMessage(stream, message) {
+  if (message.result instanceof PreparedResult) {
+    const prefix = `{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},"result":`;
+    const tail = message.result.tail;
+    const header = Buffer.from(`Content-Length: ${Buffer.byteLength(prefix) + tail.length}\r\n\r\n${prefix}`);
+    stream.cork();
+    try {
+      stream.write(header);
+      stream.write(tail);
+    } finally {
+      stream.uncork();
+    }
+    return;
+  }
   const body = JSON.stringify({ jsonrpc: '2.0', ...message });
   stream.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`, 'utf8');
 }
@@ -62,4 +82,4 @@ function readMessages(stream, receive) {
   });
 }
 
-module.exports = { sendMessage, readMessages };
+module.exports = { sendMessage, readMessages, prepareResult: result => new PreparedResult(result) };

@@ -781,7 +781,7 @@ public static class CsayEditor
         void AddUpdate(string target, string previous, string code)
         {
             if (!destinations.Add(target))
-                throw new IOException($"多个 Csay 源文件会生成 {AssetPath(target)}");
+                throw new IOException($"多个 Csay 源文件会生成 {AssetPath(target)}。请将同名脚本放在不同文件夹中，或修改类型名。");
             if ((!SamePath(previous, target)) && (File.Exists(target) || File.Exists(target + ".meta")))
                 throw new IOException($"Csay 输出与现有脚本冲突：{AssetPath(target)}");
             if (previous != null)

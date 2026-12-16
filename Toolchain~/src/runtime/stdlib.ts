@@ -54,10 +54,22 @@ static CsayList* csay_split_ws(CsayStr s) {
 typedef struct CsayTry {
     jmp_buf buf;
     struct CsayTry* prev;
-    CsayError err;
+    CsayRegion* region;
+#ifdef CSAY_DEBUGGER
+    CsayDbgFrame* debugFrame;
+#endif
+    volatile CsayError err;
 } CsayTry;
 
 static CsayTry* csay_try_top = NULL;
+
+static void csay_try_init(CsayTry* frame) {
+    frame->prev = csay_try_top;
+    frame->region = csay_region_top;
+#ifdef CSAY_DEBUGGER
+    frame->debugFrame = csay_dbg_top;
+#endif
+}
 
 static CsayError csay_error(CsayStr msg, CsayInt kind) {
     CsayError e;
@@ -75,10 +87,6 @@ static CsayError csay_error_null(void) {
     return e;
 }
 
-static CsayError csay_error_coalesce(CsayError a, CsayError b) {
-    return a.ok ? a : b;
-}
-
 static CsayInt csay_error_equal(CsayError a, CsayError b) {
     if (a.ok != b.ok) return 0;
     if (!a.ok) return 1;
@@ -86,6 +94,8 @@ static CsayInt csay_error_equal(CsayError a, CsayError b) {
 }
 
 static CsayStr csay_error_kind_name(CsayInt kind) {
+    if (kind == CSAY_ERR_CANCEL) return csay_lit("取消异常");
+    if (kind == CSAY_ERR_TIMEOUT) return csay_lit("超时异常");
     if (kind == CSAY_ERR_ARG) return csay_lit("\xE5\x8F\x82\xE6\x95\xB0\xE5\xBC\x82\xE5\xB8\xB8");
     if (kind == CSAY_ERR_STATE) return csay_lit("\xE7\x8A\xB6\xE6\x80\x81\xE5\xBC\x82\xE5\xB8\xB8");
     if (kind == CSAY_ERR_FILE) return csay_lit("\xE6\x96\x87\xE4\xBB\xB6\xE5\xBC\x82\xE5\xB8\xB8");
@@ -109,6 +119,14 @@ static void csay_throw_error(CsayError e) {
         fputc('\n', stderr);
         exit(1);
     }
+    while (csay_region_top && csay_region_top != csay_try_top->region) {
+        if (e.msg.n) e.msg = csay_keep_str(e.msg);
+        csay_region_end(csay_region_top);
+    }
+#ifdef CSAY_DEBUGGER
+    csay_dbg_top = csay_try_top->debugFrame;
+    if (csay_dbg_top) csay_dbg_clear();
+#endif
     csay_try_top->err = e;
     longjmp(csay_try_top->buf, 1);
 }
@@ -145,6 +163,7 @@ static CsayStr csay_read_line(void) {
     fflush(stdout);
     fputs("##CSAYDBG|INPUT\n", stderr);
     fflush(stderr);
+    if (csay_dbg_fast && csay_dbg_prefix() != 'i') return csay_str("", 0);
 #elif defined(CSAY_EDITOR_RUN)
     const char* input_marker = getenv("CSAY_EDITOR_INPUT");
     if (input_marker != NULL) {
@@ -266,7 +285,7 @@ static CsayBool csay_str_contains(CsayStr s, CsayStr sub) {
 
 /* TCC 没有 strtoll（且它的 long 是 32 位），手写解析 */
 static CsayInt csay_str_to_int(CsayStr s) {
-    CsayInt v = 0;
+    uint64_t v = 0;
     int neg = 0;
     int64_t i = 0;
     while (i < s.n && (s.p[i] == ' ' || s.p[i] == '\t')) i++;
@@ -277,7 +296,7 @@ static CsayInt csay_str_to_int(CsayStr s) {
     for (; i < s.n && s.p[i] >= '0' && s.p[i] <= '9'; i++) {
         v = v * 10 + (s.p[i] - '0');
     }
-    return neg ? -v : v;
+    return (CsayInt)(neg ? 0 - v : v);
 }
 
 static CsayFloat csay_str_to_float(CsayStr s) {
@@ -291,6 +310,30 @@ static CsayFloat csay_str_to_float(CsayStr s) {
 
 static CsayFloat32 csay_str_to_float32(CsayStr s) {
     return (CsayFloat32)csay_str_to_float(s);
+}
+
+static CsayFloat csay_any_to_float(CsayAny v) {
+    switch (v.tag) {
+        case 0: return 0;
+        case 2: return v.u.f;
+        case 3: return v.u.f32;
+        case 4: return v.u.b ? 1 : 0;
+        case 5: case 8: return csay_str_to_float(v.u.s);
+        case 6: return (CsayFloat)v.u.i;
+        case 15: return (CsayFloat)(uint64_t)v.u.i;
+        default:
+            if (csay_any_is_integer(v.tag)) return (CsayFloat)v.u.i;
+            csay_any_mismatch();
+            return 0;
+    }
+}
+
+static CsayInt csay_any_to_int(CsayAny v) {
+    if (csay_any_is_integer(v.tag) || v.tag == 6) return v.u.i;
+    if (v.tag == 5 || v.tag == 8) return csay_str_to_int(v.u.s);
+    CsayFloat f = csay_any_to_float(v);
+    if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) csay_any_mismatch();
+    return (CsayInt)f;
 }
 
 static CsayBool csay_write_file(CsayStr path, CsayStr content) {

@@ -2,10 +2,9 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { CSharpGen, CSharpUnsupported, csharpIdentifier } from './csharp.ts'
 import { formatAll } from './diag.ts'
-import { loadProgramSource, type Loaded } from './loader.ts'
-import { parse } from './parser.ts'
+import { getUnityPrelude, loadProgramSource, type Loaded } from './loader.ts'
 import { createDependencyCache } from './source-cache.ts'
-import { UNITY_PRELUDE } from './unity-prelude.ts'
+import { startTiming } from './timings.ts'
 
 interface UnityLayout {
   primary: string
@@ -26,6 +25,7 @@ export function readUnityLayout(path?: string): UnityLayout | undefined {
 
 export function emitUnity(loaded: Loaded, options: {
   file: string; name: string; directory: string; runtimeDirectory?: string; sourcePath?: string; layout?: UnityLayout
+  sharedBatch?: boolean
 }): { runtimePath: string; scripts: string[] } {
   const { file, name, directory, runtimeDirectory, sourcePath, layout } = options
   const { preludeUnit } = loaded
@@ -43,9 +43,9 @@ export function emitUnity(loaded: Loaded, options: {
   const preludeNames = new Set((preludeUnit?.decls ?? []).map(d => d.name))
   const entryName = `Csay入口_${name.replace(/[^\p{L}\p{N}_]/gu, '_')}`
   const output = new CSharpGen(loaded.entryUnit ?? loaded.unit, {
-    unity: true, runtime: false, skipDecls: preludeNames, entryName, sourcePath,
+    unity: true, runtime: false, skipDecls: preludeNames, entryName, sourcePath, importedDecls: loaded.importedDecls,
     unityGlobals: ownAssembly === undefined ? undefined : globalClass(ownAssembly),
-    unityImports: [...imports], unityAliases: loaded.unityAliases,
+    unityImports: [...imports], unityAliases: loaded.unityAliases, preserveNamespaces: loaded.preserveNamespaces,
   })
   const scripts = runtimeDirectory === undefined
     ? [{ name: csharpIdentifier(basename(join(directory, name + '.cs'))), code: output.generate() }]
@@ -54,7 +54,7 @@ export function emitUnity(loaded: Loaded, options: {
     const code = script.code.replace(/"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\/\/[^\n]*/g, '')
     return /\bUnityEngine\.(?:UI|EventSystems)\.|Unity运行时\.(?:[取设](?:选择颜色|颜色倍数|按钮精灵状态|按钮动画触发器|导航模式))\(/.test(code)
   })) throw new CSharpUnsupported('此脚本使用了 uGUI，请在 Unity Package Manager 启用 Unity UI（com.unity.ugui）。')
-  if (preludeUnit && (runtimeDirectory === undefined || !existsSync(runtimePath))) {
+  if (preludeUnit && ((runtimeDirectory === undefined && !options.sharedBatch) || !existsSync(runtimePath))) {
     const shared = dirname(runtimePath)
     mkdirSync(shared, { recursive: true })
     const runtime = new CSharpGen(preludeUnit, { unity: true, entry: false, unityUi: layout === undefined })
@@ -77,6 +77,7 @@ function unityInputStamp(file: string, stat = statSync(file, { bigint: true })) 
 interface UnityBatchJob { file: string; name: string; sourcePath: string }
 
 export function generateUnityBatch(manifestPath: string): void {
+  const elapsed = startTiming('unity-batch')
   const staging = dirname(manifestPath)
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { jobs: UnityBatchJob[] }
   if (!Array.isArray(manifest?.jobs)) throw new Error('Unity 批量构建缺少脚本列表。')
@@ -90,7 +91,7 @@ export function generateUnityBatch(manifestPath: string): void {
   }
   const layout = readUnityLayout(join(staging, 'layout.json'))
   // 内置预置不参与代码生成标注。批次内复用其语法树和类型索引。
-  const prelude = parse(UNITY_PRELUDE).unit
+  const prelude = getUnityPrelude()
   const dependencies = createDependencyCache(192)
   const failures: Array<{ file: string; output: string; error: string }> = []
   for (const { file, name, sourcePath } of manifest.jobs) {
@@ -100,7 +101,7 @@ export function generateUnityBatch(manifestPath: string): void {
       const source = readFileSync(file, 'utf8')
       const inputs: ReturnType<typeof unityInputStamp>[] = []
       const loaded = loadProgramSource(file, source, {
-        unity: true, unityPrelude: prelude, parseDependency: dependencies.parseDependency,
+        unity: true, unityPrelude: prelude, parseEntry: dependencies.parseEntry, parseDependency: dependencies.parseDependency,
         beforeRead: (path, kind) => {
           if (kind === 'unity-aliases') inputs.push(unityInputStamp(path))
           else if (path === entry) inputs.push(entryStamp)
@@ -126,4 +127,5 @@ export function generateUnityBatch(manifestPath: string): void {
     }
   }
   writeFileSync(join(staging, 'batch-results.json'), JSON.stringify({ failures }), 'utf8')
+  elapsed?.({ jobs: manifest.jobs.length, failures: failures.length })
 }

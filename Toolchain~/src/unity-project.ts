@@ -27,6 +27,8 @@ export function findUnityProject(directory: string) {
 
 export function findUnityAssetProject(path: string) {
   const asset = resolve(path)
+  // 普通文件不可能位于 Unity 的 Assets 下，避免每次键入都访问 ProjectSettings。
+  if (!/[\\/]assets(?:[\\/]|$)/i.test(asset)) return null
   const project = findUnityProject(dirname(asset))
   return project && isWithinUnityDirectory(project.assets, asset) ? project : null
 }

@@ -5,7 +5,7 @@ import { voidType } from './callable-types.ts'
 import type { Token, Diagnostic, SourceEdit } from './token.ts'
 import type {
   CompilationUnit, Decl, Member, Stmt, Expr, TypeRef, Param, Modifier,
-  Accessor, CaseClause, CatchClause, EnumItem, ImportDirective, StringSeg,
+  Accessor, Block, CaseClause, CatchClause, EnumItem, ImportDirective, StringSeg,
 } from './ast.ts'
 
 export const PRIMITIVE_TYPES = new Set([
@@ -21,6 +21,12 @@ const CLOSING_PAIRS = new Map([[')', '('], [']', '['], ['}', '{'], ['>', '<']])
 const WRITTEN_CLOSERS = new Map([['（', '）'], ['［', '］'], ['【', '】'], ['｛', '｝'], ['「', '」'], ['＜', '＞'], ['《', '》']])
 const ARGUMENT_LITERALS = new Set<Token['kind']>(['int', 'float', 'char', 'string'])
 
+function functionReturn(type: TypeRef, mods: Modifier[]): TypeRef {
+  if (!mods.includes('异步')) return type
+  return { kind: 'named', name: '任务', line: type.line, col: type.col,
+    typeArgs: type.kind === 'named' && type.name === '无' ? [] : [type] }
+}
+
 export class ParseError extends Error {
   diag: Diagnostic
   constructor(diag: Diagnostic) {
@@ -29,12 +35,46 @@ export class ParseError extends Error {
   }
 }
 
+// 输入中常见的缺括号等错误已有源码位置，语句恢复时无需再采集 JS 调用栈。
+// 直接调用解析器且没有恢复边界时仍抛出带堆栈的 ParseError。
+class StatementFailure {
+  diag: Diagnostic
+  constructor(diag: Diagnostic) { this.diag = diag }
+}
+
+function isSyntaxFailure(error: unknown) {
+  return error instanceof StatementFailure || error instanceof ParseError
+}
+
 const EOF: Token = { kind: 'eof', text: '', line: 0, col: 0 }
 
+export type FunctionBody = { block: Block; start: number; end: number; endLine: number; endCol: number }
+
 export class Parser {
+  functionBodies?: FunctionBody[]
+  /** 只有编辑器需要记录表达式体、隐式块等在源文件中的实际边界。 */
+  scopeRanges?: Map<object, NonNullable<Token['range']>>
+  namePositions?: Map<object, { line: number; col: number }>
+  typeParameterNames?: Map<string[], { line: number; col: number }[]>
+  /** 编辑器记录括号和分隔符的位置。只有开启恢复的调用提示允许实参暂时留空。 */
+  callRanges?: Map<Expr[], { start: number; end: number; commas: number[] }>
+
+  private named<T extends object>(token: Token, node: T): T {
+    this.namePositions?.set(node, { line: token.line, col: token.col })
+    return node
+  }
+
+  private scoped<T extends object>(first: Token, node: T): T {
+    if (this.scopeRanges && first.range) {
+      const last = this.tokens[this.pos - 1]?.range
+      if (last) this.scopeRanges.set(node, { start: first.range.start, end: last.end })
+    }
+    return node
+  }
   private tokens: Token[]
   private source?: string
   private recover: boolean
+  private inRecovery = false
   private readToken?: () => Token
   private pos = 0
   private diags: Diagnostic[]
@@ -88,7 +128,7 @@ export class Parser {
     return false
   }
 
-  private err(message: string, hint?: string, quickFix?: Diagnostic['quickFix'], t = this.peek()): ParseError {
+  private err(message: string, hint?: string, quickFix?: Diagnostic['quickFix'], t = this.peek()) {
     const diag: Diagnostic = {
       severity: 'error',
       line: t.line,
@@ -100,16 +140,18 @@ export class Parser {
       ...(quickFix ? { quickFix } : {}),
     }
     this.diags.push(diag)
-    return new ParseError(diag)
+    return this.inRecovery ? new StatementFailure(diag) : new ParseError(diag)
   }
 
   private recoverStatement<T>(parseStatement: () => T, insideBlock = false): T | null {
     if (!this.recover) return parseStatement()
     const start = this.pos
+    const outer = this.inRecovery
+    this.inRecovery = true
     try {
       return parseStatement()
     } catch (error) {
-      if (!(error instanceof ParseError)) throw error
+      if (!isSyntaxFailure(error)) throw error
       const failedAt = this.pos
       let blockDepth = 0
       let roundDepth = 0
@@ -133,6 +175,8 @@ export class Parser {
         }
       }
       return null
+    } finally {
+      this.inRecovery = outer
     }
   }
 
@@ -241,15 +285,22 @@ export class Parser {
     const stmts: Stmt[] = []
     const decls: Decl[] = []
     while (!this.atEof()) {
+      const first = this.peek()
       if (this.at('命名空间')) {
         const declaration = this.recoverStatement(() => this.parseNamespace())
         if (declaration) decls.push(declaration)
       } else if (this.isDeclStart()) {
         const declaration = this.recoverStatement(() => this.parseDecl())
-        if (declaration) decls.push(declaration)
+        if (declaration) {
+          if ('modifiers' in declaration && declaration.modifiers.includes('私有')) this.scoped(first, declaration)
+          decls.push(declaration)
+        }
       } else {
         const statement = this.recoverStatement(() => this.parseStmt(true))
-        if (statement) stmts.push(statement)
+        if (statement) {
+          if (statement.kind === 'localFunc' && statement.modifiers?.includes('私有')) this.scoped(first, statement)
+          stmts.push(statement)
+        }
       }
     }
     return { usings, stmts, decls }
@@ -283,12 +334,15 @@ export class Parser {
 
   // ---------- 类型声明 ----------
 
+  private asyncModifier(): boolean {
+    return this.at('异步') && (this.peek(1).kind === 'ident' || this.peek(1).kind === 'keyword')
+  }
+
   private parseModifiers(): Modifier[] {
     const out: Modifier[] = []
     for (;;) {
       const t = this.peek()
-      if (t.kind !== 'keyword') break
-      if (!MODIFIERS.has(t.text as Modifier)) break
+      if (!this.asyncModifier() && !(t.kind === 'keyword' && MODIFIERS.has(t.text as Modifier))) break
       out.push(t.text as Modifier)
       this.next()
     }
@@ -332,20 +386,7 @@ export class Parser {
     const kw = this.next()
     const kind = kw.text === '类' ? 'class' : kw.text === '结构' ? 'struct' : 'interface'
     const name = this.expectIdent('类型名')
-    const typeParams: string[] = []
-    const typeConstraints: Record<string, TypeRef[]> = {}
-    if (this.eat('<')) {
-      do {
-        const p = this.expectIdent('类型参数名')
-        typeParams.push(p)
-        if (this.eat(':')) {
-          const cs = [this.parseType()]
-          while (this.eat('&')) cs.push(this.parseType())
-          typeConstraints[p] = cs
-        }
-      } while (this.eat(','))
-      this.expect('>', '类型参数表少了一个右尖括号「>」')
-    }
+    const { typeParams, typeConstraints } = this.at('<') ? this.parseTypeParams() : { typeParams: [], typeConstraints: {} }
     const bases: TypeRef[] = []
     if (this.eat(':')) {
       do {
@@ -358,6 +399,7 @@ export class Parser {
       members.push(this.parseMember(kind, name))
     }
     this.expect('}', `「${name}」少了一个右花括号`)
+    if (typeParams.length) this.scoped(kw, typeParams)
 
     // 类没有写构造器时自动补一个无参构造，否则 新 类名() 会找不到
     if ((kind === 'class' || kind === 'struct') && !members.some((m) => m.kind === 'ctor')) {
@@ -412,9 +454,9 @@ export class Parser {
       if (this.eat(':')) {
         if (!isCtor) throw this.err(`「${name}」不是构造器，只有与类同名的成员才能写「: 基(...)」`)
         if (this.at('基')) {
-          this.next()
+          const base = this.next()
           this.expect('(', '左括号「(」')
-          baseArgs = this.parseArgs()
+          baseArgs = this.named(base, this.parseArgs())
           this.expect(')', '右括号「)」')
         } else {
           throw this.err('构造器后面只能写「: 基(...)」来调用父类构造器')
@@ -430,16 +472,19 @@ export class Parser {
         body = eb.body
         exprBody = eb.expr
       } else {
-        body = this.parseBlock()
+        body = this.parseFunctionBlock()
       }
       if (mods.includes('抽象') && body !== null) throw this.err('抽象方法不能有方法体')
       if (isCtor) {
+        if (mods.includes('异步')) throw this.err('构造器不能声明为异步，请使用异步方法初始化')
+        if (body === null) throw this.err('构造器不能声明为抽象方法', undefined, undefined, t)
         return { kind: 'ctor', modifiers: mods, name, params, baseArgs, body, exprBody, line: t.line, col: t.col }
       }
       // 省略返回类型的方法：返回 无
+      if (generics) this.scoped(t, generics.typeParams)
       return {
         kind: 'method', modifiers: mods,
-        ret: voidType(t),
+        ret: functionReturn(voidType(t), mods),
         implicitVoid: true,
         name, params, body, exprBody, line: t.line, col: t.col,
         ...(generics ?? {}),
@@ -462,11 +507,13 @@ export class Parser {
         body = eb.body
         exprBody = eb.expr
       } else {
-        body = this.parseBlock()
+        body = this.parseFunctionBlock()
       }
       if (mods.includes('抽象') && body !== null) throw this.err('抽象方法不能有方法体')
-      return { kind: 'method', modifiers: mods, ret: type, name, params, body, exprBody, line: t.line, col: t.col, ...(generics ?? {}) }
+      if (generics) this.scoped(t, generics.typeParams)
+      return { kind: 'method', modifiers: mods, ret: functionReturn(type, mods), name, params, body, exprBody, line: t.line, col: t.col, ...(generics ?? {}) }
     }
+    if (mods.includes('异步')) throw this.err('异步 只能修饰函数或方法')
     if (this.at('=>')) {
       const eb = this.parseExpressionBody(type)
       return {
@@ -486,13 +533,14 @@ export class Parser {
 
   private parseExpressionBody(type: TypeRef | null): { body: Stmt; expr: Expr } {
     this.expect('=>', '表达式体成员需要 =>')
+    const first = this.peek()
     const expr = this.parseExpr()
     this.endStmt()
     const isVoid = type === null || (type.kind === 'named' && type.name === '无')
     const inner: Stmt = isVoid
       ? { kind: 'expr', expr, line: expr.line, col: expr.col }
       : { kind: 'return', value: expr, line: expr.line, col: expr.col }
-    return { body: { kind: 'block', stmts: [inner], line: expr.line, col: expr.col }, expr }
+    return { body: this.scoped<Block>(first, { kind: 'block', stmts: [inner], line: expr.line, col: expr.col }), expr }
   }
 
   private parseInterfaceMember(): Member {
@@ -556,10 +604,11 @@ export class Parser {
           mode = this.next().text === '引用' ? 'ref' : 'out'
         }
         const type = this.parseType()
+        const { line, col } = this.peek()
         const name = this.expectIdent('参数名')
         let def: Expr | null = null
         if (this.eat('=')) def = this.parseExpr()
-        out.push({ type, name, def, mode })
+        out.push({ type, name, def, mode, line, col })
       } while (this.eat(','))
     }
     this.expect(')', '参数表少了一个右括号')
@@ -568,10 +617,10 @@ export class Parser {
 
   // ---------- 类型 ----------
 
-  parseType(): TypeRef {
+  parseType(test = false): TypeRef {
     let t = this.parseNamedType()
-    if (t.kind === 'named' && t.typeArgs.length === 0 && this.at('?')) {
-      t = { ...t, name: t.name + '?' }
+    if (t.kind === 'named' && t.typeArgs.length === 0 && this.at('?') && (!test || this.peek(1).text === '[')) {
+      t.name += '?'
       this.next()
     }
     while (this.at('[') && this.peek(1).text === ']') {
@@ -584,12 +633,15 @@ export class Parser {
     return t
   }
 
-  /** 函数或方法声明后面的 <T, U: 约束>。 */
+  /** 类型、函数或方法声明后面的 <T, U: 约束>。 */
   private parseTypeParams(): { typeParams: string[]; typeConstraints: Record<string, TypeRef[]> } {
     const typeParams: string[] = []
     const typeConstraints: Record<string, TypeRef[]> = {}
+    const positions: { line: number; col: number }[] | undefined = this.typeParameterNames ? [] : undefined
     this.expect('<', '类型参数表少了一个左尖括号「<」')
     do {
+      const { line, col } = this.peek()
+      positions?.push({ line, col })
       const p = this.expectIdent('类型参数名')
       typeParams.push(p)
       if (this.eat(':')) {
@@ -599,6 +651,7 @@ export class Parser {
       }
     } while (this.eat(','))
     this.expect('>', '类型参数表少了一个右尖括号「>」')
+    if (positions) this.typeParameterNames?.set(typeParams, positions)
     return { typeParams, typeConstraints }
   }
 
@@ -627,7 +680,8 @@ export class Parser {
     }
   }
 
-  private parseNamedType(): TypeRef {    const t = this.peek()
+  private parseNamedType(): TypeRef {
+    const t = this.peek()
     const isPrim = PRIMITIVE_TYPES.has(t.text)
     if (t.kind !== 'ident' && !isPrim) {
       const found = t.kind === 'eof' ? '文件结尾' : `「${t.text}」`
@@ -636,9 +690,11 @@ export class Parser {
     }
     this.next()
     let name = t.text
+    let last = t
     while (this.at('.') && this.peek(1).kind === 'ident') {
       this.next()
-      name += '.' + this.next().text
+      last = this.next()
+      name += '.' + last.text
     }
     const typeArgs: TypeRef[] = []
     if (this.at('<')) {
@@ -648,12 +704,34 @@ export class Parser {
       } while (this.eat(','))
       this.expect('>', '泛型参数表少了一个右尖括号「>」')
     }
-    return { kind: 'named', name, typeArgs, line: t.line, col: t.col }
+    const type: TypeRef = { kind: 'named', name, typeArgs, line: t.line, col: t.col }
+    return last === t ? type : this.named(last, type)
   }
 
   // ---------- 语句 ----------
 
-  parseBlock(): Stmt {
+  private parseFunctionBlock(): Block {
+    const open = this.peek()
+    const block = this.parseBlock()
+    if (this.functionBodies) {
+      const close = this.tokens[this.pos - 1]
+      this.functionBodies.push({
+        block, start: open.range!.start, end: close.range!.end, endLine: close.line, endCol: close.col,
+      })
+    }
+    return block
+  }
+
+  parseStandaloneBlock(): Block | undefined {
+    try {
+      const block = this.parseBlock()
+      if (this.atEof() && (this.recover || !this.diags.length)) return block
+    } catch (e) {
+      if (!(e instanceof ParseError)) throw e
+    }
+  }
+
+  parseBlock(): Block {
     const t = this.expect('{', '左花括号「{」')
     const stmts: Stmt[] = []
     while (!this.at('}') && !this.atEof()) {
@@ -661,7 +739,7 @@ export class Parser {
       if (statement) stmts.push(statement)
     }
     this.expect('}', '这个块少了一个右花括号「}」')
-    return { kind: 'block', stmts, line: t.line, col: t.col }
+    return this.scoped<Block>(t, { kind: 'block', stmts, line: t.line, col: t.col })
   }
 
   parseStmt(topLevel = false): Stmt {
@@ -718,7 +796,12 @@ export class Parser {
       default:
         break
     }
-    if (this.peek().kind === 'keyword' && MODIFIERS.has(this.peek().text as Modifier)) {
+    if (this.isAwait()) {
+      const expr = this.parseExpr()
+      this.endStmt()
+      return { kind: 'expr', expr, line: expr.line, col: expr.col }
+    }
+    if (this.asyncModifier() || (this.peek().kind === 'keyword' && MODIFIERS.has(this.peek().text as Modifier))) {
       const mark = this.pos
       const mods = this.parseModifiers()
       if (this.looksLikeLocalFunc()) return this.parseLocalFunc(mods, topLevel)
@@ -741,19 +824,18 @@ export class Parser {
    *   整数 加倍(整数 甲) → 本地函数
    * 返回类型在第几个 token 结束，-1 表示开头不是类型。
    */
-  private scanType(): number {
-    let i = 0
-    const t0 = this.peek(0)
+  private scanType(start = 0): number {
+    let i = start + 1
+    const t0 = this.peek(start)
     if (PRIMITIVE_TYPES.has(t0.text)) {
-      i = 1
+      if (this.peek(i).text === '?' && this.peek(i + 1).text === '[') i++
     } else if (t0.kind === 'ident') {
-      i = 1
       while (this.peek(i).text === '.' && this.peek(i + 1).kind === 'ident') i += 2
       if (this.peek(i).text === '<') {
         let depth = 0
         for (;;) {
           const t = this.peek(i)
-          if (t.kind === 'eof') return -1
+          if (t.kind === 'eof' || t.text === ')' || t.text === ';') return -1
           if (t.text === '<') depth++
           else if (t.text === '>') {
             depth--
@@ -789,7 +871,7 @@ export class Parser {
       this.parseTypeParams()
       return this.at('(')
     } catch (error) {
-      if (!(error instanceof ParseError)) throw error
+      if (!isSyntaxFailure(error)) throw error
       return false
     } finally {
       this.pos = save
@@ -814,14 +896,14 @@ export class Parser {
         if (token.kind === 'op' && token.text === '(') depth++
         if (token.kind === 'op' && token.text === ')' && --depth === 0) break
       }
-      const brace = this.peek(end + 1)
-      if (brace.text !== '{') return false
+      const body = this.peek(end + 1)
+      if (body.text !== '{' && body.text !== '=>') return false
       // 无参调用另起一行接普通语句块时，仍按两条语句读取。
-      if (!hasModifier && end === 1 && brace.line !== this.peek(end).line) return false
+      if (body.text === '{' && !hasModifier && end === 1 && body.line !== this.peek(end).line) return false
       this.parseParamList()
-      return this.at('{')
+      return this.at('{') || this.at('=>')
     } catch (error) {
-      if (!(error instanceof ParseError)) throw error
+      if (!isSyntaxFailure(error)) throw error
       return false
     } finally {
       this.pos = save
@@ -830,6 +912,7 @@ export class Parser {
   }
 
   private parseLocalFunc(mods: Modifier[], topLevel: boolean, implicitVoid = false): Stmt {
+    if (!topLevel && mods.includes('异步')) throw this.err('请把异步函数移到文件顶层或类中')
     const t = this.peek()
     const ret = implicitVoid ? voidType(t) : this.parseType()
     const name = this.expectIdent('函数名')
@@ -840,14 +923,17 @@ export class Parser {
       if (new Set(generic.typeParams).size !== generic.typeParams.length) throw this.err('泛型函数的类型参数名有重复')
     }
     const params = this.parseParamList()
-    const body = this.parseBlock()
-    return { kind: 'localFunc', modifiers: mods, ret, name, params, body, line: t.line, col: t.col,
-      ...(implicitVoid ? { implicitVoid: true } : {}), ...generic }
+    const expression = this.at('=>') ? this.parseExpressionBody(ret) : undefined
+    const body = expression?.body ?? (topLevel ? this.parseFunctionBlock() : this.parseBlock())
+    if (generic) this.scoped(t, generic.typeParams)
+    return { kind: 'localFunc', modifiers: mods, ret: functionReturn(ret, mods), name, params, body, line: t.line, col: t.col,
+      ...(expression ? { exprBody: expression.expr } : {}), ...(implicitVoid ? { implicitVoid: true } : {}), ...generic }
   }
 
   private parseVarDeclCore(): Stmt {
     const t = this.peek()
     const type = this.parseType()
+    const variable = this.peek()
     const name = this.expectIdent('变量名')
     let init: Expr | null = null
     if (this.eat('=')) init = this.parseExpr()
@@ -856,7 +942,7 @@ export class Parser {
         init.type.name === type.name && init.type.typeArgs.length > 0) {
       type.typeArgs = init.type.typeArgs
     }
-    return { kind: 'var', type, name, init, line: t.line, col: t.col }
+    return this.named(variable, this.scoped<Stmt>(t, { kind: 'var', type, name, init, line: t.line, col: t.col }))
   }
 
   private parseVarDeclStmt(): Stmt {
@@ -869,10 +955,11 @@ export class Parser {
    * 控制语句的体。统一包成块，保证 AST 只有一种形态，
    * 打印器与解析器往返时不会因为「源里有没有写花括号」产生差异。
    */
-  private parseBody(): Stmt {
+  private parseBody(): Block {
     if (this.at('{')) return this.parseBlock()
+    const first = this.peek()
     const s = this.parseStmt()
-    return { kind: 'block', stmts: [s], line: s.line, col: s.col }
+    return this.scoped<Block>(first, { kind: 'block', stmts: [s], line: s.line, col: s.col })
   }
 
   private parseIf(): Stmt {
@@ -883,8 +970,16 @@ export class Parser {
   private parseIfBody(line: number, col: number): Stmt {
     this.expect('(', '条件需要写在括号里，缺左括号「(」')
     const cond = this.parseExpr()
+    let binding: Stmt | undefined
+    if (cond.kind === 'binary' && cond.op === '是' && cond.right.kind === 'name' && this.peek().kind === 'ident') {
+      const t = this.next()
+      if (cond.right.name === '空') throw this.err('匹配 空 时没有可以取出的值', undefined, undefined, t)
+      const type: TypeRef = cond.right.testType ?? { ...cond.right, kind: 'named', typeArgs: [] }
+      binding = { kind: 'var', type, name: t.text, init: null, pattern: true, line: t.line, col: t.col }
+    }
     this.expect(')', '条件括号没有闭合，缺右括号「)」')
     const then = this.parseBody()
+    if (binding) then.stmts.unshift(binding)
     let els: Stmt | null = null
     if (this.at('否则')) {
       this.next()
@@ -944,7 +1039,7 @@ export class Parser {
     }
     this.expect(')', '循环 的括号没有闭合')
     const body = this.parseBody()
-    return { kind: 'for', init, cond, step, body, line: t.line, col: t.col }
+    return this.scoped<Stmt>(t, { kind: 'for', init, cond, step, body, line: t.line, col: t.col })
   }
 
   private parseForEach(): Stmt {
@@ -962,6 +1057,7 @@ export class Parser {
       this.pos = save
       elemType = null
     }
+    const variable = this.peek()
     const name = this.expectIdent('循环变量名')
     if (!this.at('在')) {
       throw this.err('遍历 里缺少「在」', '写法是：遍历 (元素 在 集合) { ... }')
@@ -970,7 +1066,7 @@ export class Parser {
     const iter = this.parseExpr()
     this.expect(')', '遍历 的括号没有闭合')
     const body = this.parseBody()
-    return { kind: 'foreach', elemType, name, iter, body, line: t.line, col: t.col }
+    return this.named<Stmt>(variable, { kind: 'foreach', elemType, name, iter, body, line: t.line, col: t.col })
   }
 
   private parseSwitch(): Stmt {
@@ -995,7 +1091,7 @@ export class Parser {
         while (!atCase() && !this.at('默认') && !this.at('}') && !this.atEof()) {
           stmts.push(this.parseStmt())
         }
-        clauses.push({ label, stmts, line: c.line, col: c.col })
+        clauses.push(this.scoped(c, { label, stmts, line: c.line, col: c.col }))
       } else if (this.at('默认')) {
         this.next()
         this.expect(':', '默认 后面需要冒号「:」')
@@ -1003,7 +1099,7 @@ export class Parser {
         while (!atCase() && !this.at('默认') && !this.at('}') && !this.atEof()) {
           stmts.push(this.parseStmt())
         }
-        clauses.push({ label: null, stmts, line: c.line, col: c.col })
+        clauses.push(this.scoped(c, { label: null, stmts, line: c.line, col: c.col }))
       } else {
         throw this.err('选择 里面只能写「情况 值:」或「默认:」',
           `读到的是「${this.peek().text}」`)
@@ -1021,6 +1117,7 @@ export class Parser {
       this.next()
       this.expect('(', '捕获 后面要写 (异常类型 变量名)')
       const type = this.parseType()
+      const variable = this.peek()
       const name = this.expectIdent('异常变量名')
       this.expect(')', '捕获 的括号没有闭合')
       let filter: Expr | null = null
@@ -1028,7 +1125,8 @@ export class Parser {
         this.next()
         filter = this.parseExpr()
       }
-      catches.push({ type, name, filter, body: this.parseBlock() })
+      this.named(variable, type)
+      catches.push(this.scoped(variable, { type, name, filter, body: this.parseBlock() }))
     }
     let fin: Stmt | null = null
     if (this.at('最终')) {
@@ -1095,19 +1193,24 @@ export class Parser {
     for (;;) {
       const t = this.peek()
       if (!ops.has(t.text)) break
+      // 中文逻辑词跟在左侧表达式末尾。换行后仍能调用名为「且」「或」的函数。
+      const word = t.text === '且' || t.text === '或' ? t.text : undefined
+      if (word && (t.kind !== 'ident' || t.line !== this.tokens[this.pos - 1].line)) break
+      const op = word === '且' ? '&&' : word === '或' ? '||' : t.text
       this.next()
       const right = nextLevel()
-      left = { kind: 'binary', op: t.text, left, right, line: left.line, col: left.col }
+      left = { kind: 'binary', op, left, right, line: left.line, col: left.col }
+      if (word) left.writtenOp = word
     }
     return left
   }
 
   private parseOr(): Expr {
-    return this.binaryLevel(() => this.parseAnd(), new Set(['||']))
+    return this.binaryLevel(() => this.parseAnd(), new Set(['||', '或']))
   }
 
   private parseAnd(): Expr {
-    return this.binaryLevel(() => this.parseEquality(), new Set(['&&']))
+    return this.binaryLevel(() => this.parseEquality(), new Set(['&&', '且']))
   }
 
   private parseEquality(): Expr {
@@ -1120,10 +1223,17 @@ export class Parser {
       const t = this.peek()
       if (t.text === '是') {
         this.next()
-        const ty = this.next()
+        const ty = this.peek()
+        if (ty.kind !== 'ident' && ty.kind !== 'keyword') throw this.err('「是」右边需要一个类型名或 空')
+        const type = ty.text === '空' ? undefined : this.parseType(true)
+        if (!type) this.next()
+        const last = this.tokens[this.pos - 1]
+        const name = type?.kind === 'named' ? type.name : ty.text
+        const composite = type && (type.kind === 'array' || type.typeArgs.length)
         left = {
           kind: 'binary', op: '是', left,
-          right: { kind: 'name', name: ty.text, line: ty.line, col: ty.col },
+          right: composite ? { kind: 'name', name, testType: type, line: ty.line, col: ty.col }
+            : { kind: 'name', name, line: last.line, col: last.col },
           line: left.line, col: left.col,
         }
         continue
@@ -1143,9 +1253,16 @@ export class Parser {
     return this.binaryLevel(() => this.parseUnary(), new Set(['*', '/', '%']))
   }
 
+  private isAwait(): boolean {
+    if (!this.at('等待')) return false
+    const next = this.peek(1)
+    return next.line === this.peek().line && (next.kind === 'ident' || ['自', '基', '新'].includes(next.text)
+      || (next.text === '(' && next.col > this.peek().col + 2))
+  }
+
   private parseUnary(): Expr {
     const t = this.peek()
-    if (t.text === '!' || t.text === '-' || t.text === '++' || t.text === '--') {
+    if (this.isAwait() || t.text === '!' || t.text === '-' || t.text === '++' || t.text === '--') {
       this.next()
       const operand = this.parseUnary()
       return { kind: 'unary', op: t.text, operand, line: t.line, col: t.col }
@@ -1160,7 +1277,7 @@ export class Parser {
       if (this.at('(')) {
         this.next()
         const args = this.parseArgs()
-        this.expect(')', '调用少了一个右括号')
+        if (!this.incompleteCall()) this.expect(')', '调用少了一个右括号')
         e = { kind: 'call', callee: e, args, line: e.line, col: e.col, ...(typeArgs === null ? {} : { typeArgs }) }
         continue
       }
@@ -1176,8 +1293,10 @@ export class Parser {
           error.diag.repairRequiresCallable = e.name
           throw error
         }
+        const member = this.peek()
         const name = this.expectIdent('成员名')
-        e = { kind: 'member', target: e, name, nullSafe, line: e.line, col: e.col }
+        e = this.named<Expr>(member, { kind: 'member', target: e, name, nullSafe, line: e.line, col: e.col,
+          memberAt: { line: member.line, col: member.col } })
         continue
       }
       if (this.at('[')) {
@@ -1213,12 +1332,23 @@ export class Parser {
     return e
   }
 
+  private incompleteCall(): boolean {
+    return this.recover && !!this.callRanges && (this.at(';') || this.at('}') || this.atEof())
+  }
+
   private parseArgs(): Expr[] {
     const out: Expr[] = []
+    const start = this.callRanges && this.tokens[this.pos - 1].range?.end
+    const commas: number[] | undefined = start === undefined ? undefined : []
     if (!this.at(')')) {
       do {
         const t = this.peek()
         const previous = this.tokens[this.pos - 1]
+        if (this.recover && commas && (this.at(',') || this.at(')') || this.incompleteCall())) {
+          out.push({ kind: 'value', line: t.line, col: t.col })
+          if (this.at(',')) commas.push(t.range!.end)
+          continue
+        }
         if (this.recover && previous?.kind === 'op' && previous.text === ',' && (this.at(',') || this.at(')'))) {
           const extra = this.at(',') ? t : previous
           throw this.err('参数列表里有多余的逗号', '检查是否漏写了一个参数', this.removeToken(extra), extra)
@@ -1232,19 +1362,24 @@ export class Parser {
         } else if (t.kind === 'ident' && this.peek(1).text === ':') {
           this.next()
           this.next()
-          const value = this.parseExpr()
+          const value: Expr = this.recover && commas && (this.at(')') || this.at(',') || this.incompleteCall())
+            ? { kind: 'value', line: t.line, col: t.col } : this.parseExpr()
           out.push({ kind: 'named', name: t.text, value, line: t.line, col: t.col })
         } else {
           out.push(this.parseExpr())
         }
         const last = this.tokens[this.pos - 1]
         const next = this.peek()
+        if (commas && this.at(',')) commas.push(next.range!.end)
         if (this.recover && last?.range && ARGUMENT_LITERALS.has(last.kind) &&
             ARGUMENT_LITERALS.has(next.kind) && next.line === last.line) {
           const start = last.range.end
           throw this.err('两个参数之间缺少逗号', '用逗号分隔参数', { kind: 'insert', start, end: start, text: ',' })
         }
       } while (this.eat(','))
+    }
+    if (commas && start !== undefined && this.peek().range) {
+      this.callRanges!.set(out, { start, end: this.peek().range!.start + 1, commas })
     }
     return out
   }
@@ -1269,37 +1404,39 @@ export class Parser {
     if (!this.at(')')) {
       do {
         const type = this.parseType()
+        const { line, col } = this.peek()
         const name = this.expectIdent('Lambda 参数名')
-        params.push({ type, name, def: null })
+        params.push({ type, name, def: null, line, col })
       } while (this.eat(','))
     }
     this.expect(')', 'Lambda 参数表少了一个右括号')
     this.expect('=>', 'Lambda 参数表后面需要 =>')
-    const body: Expr | Stmt = this.at('{') ? this.parseBlock() : this.parseExpr()
+    const first = this.peek()
+    const body = this.at('{') ? this.parseBlock() : this.scoped(first, this.parseExpr())
     return { kind: 'lambda', params, body, line: open.line, col: open.col }
   }
 
   private looksLikeCast(): boolean {
     if (!this.at('(')) return false
-    let close = -1
-    for (let i = this.pos + 1; i < this.tokens.length; i++) {
-      if (this.tokens[i].text === ')') {
-        close = i
-        break
-      }
-    }
-    if (close < 0 || close === this.pos + 1) return false
-    const typeTokens = this.tokens.slice(this.pos + 1, close)
-    if (typeTokens.some((t) => ['+', '-', '*', '/', '%', '=', ',', ';', '?', ':', '??'].includes(t.text))) return false
-    if (typeTokens.some((t) => t.kind === 'op' && !['.', '<', '>', ',', '[', ']'].includes(t.text))) return false
+    const end = this.scanType(1)
+    if (end < 0 || this.peek(end).text !== ')') return false
+    const close = this.pos + end
+    const first = this.peek(1)
     const after = this.tokens[close + 1]
     if (after === undefined) return false
-    if (after.text === '[' && !typeTokens.some((t) => t.text === '[')) return false
+    // （有效）且（已付款）是逻辑表达式，仍允许（真假）或 这样的显式转换。
+    if (after.kind === 'ident' && (after.text === '且' || after.text === '或') && !PRIMITIVE_TYPES.has(first.text)) {
+      const right = this.tokens[close + 2]
+      if (after.line !== this.tokens[close].line || right && (right.kind === 'ident' || right.kind === 'keyword' ||
+          ARGUMENT_LITERALS.has(right.kind) || right.text === '(' || right.text === '!')) return false
+    }
+    if (after.text === '[' && this.peek(end - 1).text !== ']') return false
     if (after.kind === 'int' || after.kind === 'float' || after.kind === 'string') return true
     if (['(', '[', '新', '真', '假', '空', '自', '基'].includes(after.text)) return true
     if (after.kind === 'ident') return true
     if (after.text === '-' || after.text === '!') {
-      return ['整数', '长整数', '长小数', '浮点数', '文本', '真假', '字节', '有符号字节', '短整数', '无符号短整数', '无符号整数', '无符号长整数', '字符', '十进制'].includes(typeTokens[0]?.text ?? '')    }
+      return PRIMITIVE_TYPES.has(first.text) && first.text !== '任意' && first.text !== '无'
+    }
     return false
   }
 
@@ -1382,7 +1519,7 @@ export class Parser {
       if (this.at('(')) {
         this.next()
         args = this.parseArgs()
-        this.expect(')', '新 的括号没有闭合')
+        if (!this.incompleteCall()) this.expect(')', '新 的括号没有闭合')
       } else if (!this.at('{')) {
         throw this.err('新 后面需要一对括号，或者直接写对象初始化',
           '请补上 ()，例如 新 点()；也可以写成 新 点 { 字段 = 值 }')
@@ -1414,6 +1551,10 @@ export class Parser {
         segs.push({ kind: 'text', text: s.text })
       } else {
         const sub = new Parser([...s.tokens, { kind: 'eof', text: '', ...s.end }], this.diags, this.source, this.recover)
+        sub.inRecovery = this.inRecovery
+        sub.scopeRanges = this.scopeRanges
+        sub.namePositions = this.namePositions
+        sub.callRanges = this.callRanges
         const expr = sub.parseExpr()
         if (!sub.atEof()) {
           throw sub.err('插值里的表达式后面还有多余内容')
@@ -1431,13 +1572,19 @@ export function parse(src: string, withRanges = false, recover = false): { unit:
   return parseTokens(tokens, diags, recover, withRanges ? lexer.sourceText : undefined)
 }
 
-export function parseTokens(tokens: Token[], diags: Diagnostic[], recover: boolean, source?: string): { unit: CompilationUnit; diags: Diagnostic[] } {
+export function parseTokens(tokens: Token[], diags: Diagnostic[], recover: boolean, source?: string, bodies?: FunctionBody[],
+  editor?: Pick<Parser, 'scopeRanges' | 'namePositions' | 'callRanges' | 'typeParameterNames'>): { unit: CompilationUnit; diags: Diagnostic[] } {
   // 词法有错误时停止语法分析，避免生成由不完整词法单元引起的后续诊断。
   if (!recover && diags.some((d) => d.severity === 'error')) {
     return { unit: { usings: [], stmts: [], decls: [] }, diags }
   }
   const lexicalErrors = recover ? new Set(diags.filter((d) => d.severity === 'error').map((d) => d.line)) : null
   const parser = new Parser(tokens, diags, source, recover)
+  parser.functionBodies = bodies
+  parser.scopeRanges = editor?.scopeRanges
+  parser.namePositions = editor?.namePositions
+  parser.typeParameterNames = editor?.typeParameterNames
+  parser.callRanges = editor?.callRanges
   let unit: CompilationUnit = { usings: [], stmts: [], decls: [] }
   try {
     unit = parser.parseUnit()
@@ -1447,13 +1594,17 @@ export function parseTokens(tokens: Token[], diags: Diagnostic[], recover: boole
   return { unit, diags: lexicalErrors?.size ? diags.filter((d) => !d.syntax || !lexicalErrors.has(d.line)) : diags }
 }
 
-export function parseEditorImports(src: string): ImportDirective[] {
+export function parseEditorImports(src: string, withRanges = false): ImportDirective[] {
   const imports: ImportDirective[] = []
   const lexer = new Lexer(src)
   try {
-    new Parser([], [], undefined, false, () => lexer.nextToken()).parseImportPrefix(imports)
+    new Parser([], [], undefined, false, () => lexer.nextToken(withRanges)).parseImportPrefix(imports)
   } catch (error) {
     if (!(error instanceof ParseError)) throw error
+  }
+  if (withRanges) {
+    const error = lexer.diagnostics.find(d => d.severity === 'error')
+    if (error) return imports.filter(item => item.line < error.line)
   }
   return imports
 }

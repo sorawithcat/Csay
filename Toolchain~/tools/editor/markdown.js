@@ -174,7 +174,8 @@ function bindMarkdownView(editor) {
     element.addEventListener('keydown', function (event) {
       if (!event.ctrlKey || event.key.toLowerCase() !== 's') return;
       event.preventDefault();
-      if (view.tab.floating) saveTab(view.tab);
+      if (event.shiftKey) saveChangedTabs();
+      else if (view.tab.floating) saveTab(view.tab);
       else doSave(false);
     });
   }

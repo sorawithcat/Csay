@@ -38,13 +38,20 @@ static const char* csay_json_plain_end(const char* start) {
     return end;
 }
 
-static CsayStr csay_json_read_string(int keep) {
+/* 比较键时只移动尚未匹配的片段。即使已经不匹配，也必须校验到闭引号。 */
+static void csay_json_compare_part(CsayStr* rest, const char* data, int64_t n) {
+    if (n > rest->n || memcmp(rest->p, data, (size_t)n) != 0) rest->n = -1;
+    else { rest->p += n; rest->n -= n; }
+}
+
+static CsayStr csay_json_read_string(int keep, CsayStr* rest) {
     if (csay_json_p >= csay_json_end || *csay_json_p != '"') {
         csay_json_fail();
         return csay_lit("");
     }
     const char* start = ++csay_json_p;
     const char* plain = csay_json_plain_end(start);
+    if (rest) csay_json_compare_part(rest, start, plain - start);
     if (plain < csay_json_end && *plain == '"') {
         csay_json_p = plain + 1;
         return keep ? csay_json_span(start, plain) : csay_lit("");
@@ -98,7 +105,13 @@ static CsayStr csay_json_read_string(int keep) {
                         return csay_lit("");
                     }
                 }
+                if (cp >= 0xD800 && cp <= 0xDFFF) { csay_json_fail(); return csay_lit(""); }
                 if (keep) n += csay_encode_utf8(buf + n, cp);
+                if (rest && rest->n >= 0) {
+                    char bytes[4];
+                    int width = csay_encode_utf8(bytes, cp);
+                    csay_json_compare_part(rest, bytes, width);
+                }
                 continue;
             }
             if (esc == 'b') c = '\b';
@@ -115,21 +128,23 @@ static CsayStr csay_json_read_string(int keep) {
             if (c < 0x20) { csay_json_fail(); return csay_lit(""); }
         }
         if (keep) buf[n++] = (char)c;
+        if (rest && rest->n >= 0) csay_json_compare_part(rest, (const char*)&c, 1);
     }
     csay_json_fail();
     return csay_lit("");
 }
 
 static CsayStr csay_json_string(void) {
-    return csay_json_read_string(1);
+    return csay_json_read_string(1, NULL);
 }
 
-static void csay_json_skip_value(void);
+typedef struct CsayJsonPath CsayJsonPath;
+static void csay_json_visit(int depth, CsayJsonPath* path);
 
 static CsayStr csay_json_read_scalar(int keep) {
     if (csay_json_p >= csay_json_end) { csay_json_fail(); return csay_lit(""); }
     char c = *csay_json_p;
-    if (c == '"') return csay_json_read_string(keep);
+    if (c == '"') return csay_json_read_string(keep, NULL);
     if (c == 't' && csay_json_end - csay_json_p >= 4 &&
         memcmp(csay_json_p, "true", 4) == 0) {
         csay_json_p += 4;
@@ -186,43 +201,6 @@ static CsayStr csay_json_scalar(void) {
     return csay_json_read_scalar(1);
 }
 
-static void csay_json_skip_value(void) {
-    csay_json_ws();
-    if (csay_json_p >= csay_json_end) { csay_json_fail(); return; }
-    char c = *csay_json_p;
-    if (c == '{' || c == '[') {
-        char open = c;
-        char close = c == '{' ? '}' : ']';
-        csay_json_p++;
-        csay_json_ws();
-        if (csay_json_p < csay_json_end && *csay_json_p == close) {
-            csay_json_p++;
-            return;
-        }
-        for (;;) {
-            csay_json_ws();
-            if (open == '{') {
-                csay_json_read_string(0);
-                csay_json_ws();
-                if (csay_json_p >= csay_json_end || *csay_json_p != ':') { csay_json_fail(); return; }
-                csay_json_p++;
-            }
-            csay_json_skip_value();
-            csay_json_ws();
-            if (csay_json_p < csay_json_end && *csay_json_p == ',') {
-                csay_json_p++;
-                continue;
-            }
-            if (csay_json_p < csay_json_end && *csay_json_p == close) {
-                csay_json_p++;
-                return;
-            }
-            csay_json_fail();
-            return;
-        }
-    }
-    csay_json_read_scalar(0);
-}
 
 static void csay_json_parse_object(CsayMap* m) {
     csay_json_p++;
@@ -238,7 +216,7 @@ static void csay_json_parse_object(CsayMap* m) {
         CsayStr v;
         if (csay_json_p < csay_json_end &&
             (*csay_json_p == '{' || *csay_json_p == '[')) {
-            csay_json_skip_value();
+            csay_json_visit(1, NULL);
             v = csay_json_span(start, csay_json_p);
         } else {
             v = csay_json_scalar();
@@ -273,7 +251,7 @@ static void csay_json_parse_array(CsayMap* m) {
         CsayStr v;
         if (csay_json_p < csay_json_end &&
             (*csay_json_p == '{' || *csay_json_p == '[')) {
-            csay_json_skip_value();
+            csay_json_visit(1, NULL);
             v = csay_json_span(start, csay_json_p);
         } else {
             v = csay_json_scalar();
@@ -316,187 +294,146 @@ static void csay_json_path_fail(void) {
     csay_throw_error(csay_error(csay_lit("JSON 路径不存在"), CSAY_ERR_FORMAT));
 }
 
-/* 解析路径的一段。at 指向段首，返回时指向下一段，或 path.n。 */
-static void csay_json_path_next(CsayStr path, int64_t* at, CsayStr* key, int* is_index, int64_t* index) {
-    int64_t i = *at;
-    if (i >= path.n) csay_json_path_fail();
-    if (path.p[i] == '[') {
-        i++;
-        if (i >= path.n || path.p[i] < '0' || path.p[i] > '9') {
-            csay_json_path_fail();
-            return;
-        }
-        int64_t n = 0;
-        while (i < path.n && path.p[i] >= '0' && path.p[i] <= '9') {
-            n = n * 10 + (path.p[i] - '0');
-            if (n > 1000000000) { csay_json_path_fail(); return; }
-            i++;
-        }
-        if (i >= path.n || path.p[i] != ']') {
-            csay_json_path_fail();
-            return;
-        }
-        i++;
-        *is_index = 1;
-        *index = n;
-        *key = csay_lit("");
-    } else {
+typedef struct {
+    CsayStr key;
+    int64_t index;
+} CsayJsonPart;
+
+struct CsayJsonPath {
+    CsayJsonPart parts[64];
+    int count, matched, allow_index_key;
+    const char *start, *end;
+};
+
+static void csay_json_path(CsayJsonPath* path, CsayStr text) {
+    path->count = 0;
+    path->allow_index_key = 0;
+    int64_t i = 0;
+    while (i < text.n) {
+        if (path->count == 64) { csay_json_path_fail(); return; }
+        CsayJsonPart* part = &path->parts[path->count++];
+        part->index = -1;
         int64_t start = i;
-        while (i < path.n && path.p[i] != '.' && path.p[i] != '[') i++;
-        if (i == start) {
-            csay_json_path_fail();
-            return;
-        }
-        *key = csay_str(path.p + start, i - start);
-        *is_index = 0;
-        *index = 0;
-    }
-    if (i < path.n) {
-        if (path.p[i] == '.') {
+        if (text.p[i] == '[') {
             i++;
-            if (i >= path.n) { csay_json_path_fail(); return; }
-        } else if (path.p[i] != '[') {
-            csay_json_path_fail();
-            return;
+            if (i < text.n && text.p[i] == '"') {
+                csay_json_p = text.p + i;
+                csay_json_end = text.p + text.n;
+                part->key = csay_json_string();
+                i = csay_json_p - text.p;
+            } else {
+                if (i == text.n || text.p[i] < '0' || text.p[i] > '9') { csay_json_path_fail(); return; }
+                int64_t index = 0;
+                while (i < text.n && text.p[i] >= '0' && text.p[i] <= '9') {
+                    index = index * 10 + (text.p[i++] - '0');
+                    if (index > 2147483647) { csay_json_path_fail(); return; }
+                }
+                part->index = index;
+                part->key = csay_str(text.p + start, i - start + 1);
+            }
+            if (i == text.n || text.p[i++] != ']') { csay_json_path_fail(); return; }
+        } else {
+            while (i < text.n && text.p[i] != '.' && text.p[i] != '[') i++;
+            if (i == start) { csay_json_path_fail(); return; }
+            part->key = csay_str(text.p + start, i - start);
         }
+        if (i == text.n) break;
+        if (text.p[i] == '.') {
+            if (++i == text.n) { csay_json_path_fail(); return; }
+        } else if (text.p[i] != '[') { csay_json_path_fail(); return; }
     }
-    *at = i;
 }
+
 
 static int csay_json_key_matches(CsayStr key) {
-    if (csay_json_p < csay_json_end && *csay_json_p == '"') {
-        const char* start = csay_json_p + 1;
-        const char* end = csay_json_plain_end(start);
-        if (end < csay_json_end && *end == '"') {
-            csay_json_p = end + 1;
-            return csay_str_eq(csay_str(start, end - start), key);
-        }
-    }
-    return csay_str_eq(csay_json_string(), key);
+    csay_json_read_string(0, &key);
+    return key.n == 0;
 }
 
-/* 读取路径时校验整层并保留最后一个匹配；设置路径时使用第一个匹配。 */
-static int csay_json_find_value(CsayStr s, CsayStr key, int is_index, int64_t index, int read_all,
-                                const char** vstart, const char** vend) {
-    csay_json_p = s.p;
-    csay_json_end = s.p + s.n;
-    csay_json_ws();
-    char open = csay_json_p < csay_json_end ? *csay_json_p : 0;
-    if (open != '{' && open != '[') {
-        if (read_all) csay_json_fail();
-        return 0;
-    }
-    if (!read_all && open != (is_index ? '[' : '{')) return 0;
-    char close = open == '[' ? ']' : '}';
-    int found = 0;
-    int64_t ordinal = 0;
-    csay_json_p++;
-    csay_json_ws();
-    if (csay_json_p >= csay_json_end || *csay_json_p != close) {
-        for (;;) {
-            int match;
-            if (open == '{') {
-                match = csay_json_key_matches(key);
-                csay_json_ws();
-                if (csay_json_p >= csay_json_end || *csay_json_p != ':') {
-                    csay_json_fail();
-                    return 0;
-                }
-                csay_json_p++;
-                csay_json_ws();
-            } else {
-                match = is_index && index == ordinal++;
-            }
-            const char* a = csay_json_p;
-            csay_json_skip_value();
-            if (match) {
-                *vstart = a;
-                *vend = csay_json_p;
-                if (!read_all) return 1;
-                found = 1;
-            }
-            csay_json_ws();
-            if (csay_json_p < csay_json_end && *csay_json_p == close) break;
-            if (csay_json_p >= csay_json_end || *csay_json_p != ',') {
-                csay_json_fail();
-                return 0;
-            }
-            csay_json_p++;
-            csay_json_ws();
-        }
-    }
-    if (read_all) {
+/* 只在匹配的分支上跟踪路径，同时校验其余输入。同名字段以最后一个为准。 */
+static void csay_json_visit(int depth, CsayJsonPath* path) {
+    if (csay_json_p >= csay_json_end) { csay_json_fail(); return; }
+    const char* begin = csay_json_p;
+    char open = *begin;
+    int selected = path && (depth == path->count || open == '"');
+    if (open == '{' || open == '[') {
+        if (depth >= 64) { csay_json_fail(); return; }
+        CsayJsonPart* part = path && !selected ? &path->parts[depth] : NULL;
+        char close = open == '{' ? '}' : ']';
         csay_json_p++;
         csay_json_ws();
-        if (csay_json_p != csay_json_end) csay_json_fail();
+        int64_t ordinal = 0;
+        if (csay_json_p >= csay_json_end || *csay_json_p != close) {
+            for (;;) {
+                int hit = 0;
+                if (open == '{') {
+                    if (part && (part->index < 0 || path->allow_index_key)) hit = csay_json_key_matches(part->key);
+                    else csay_json_read_string(0, NULL);
+                    csay_json_ws();
+                    if (csay_json_p == csay_json_end || *csay_json_p++ != ':') { csay_json_fail(); return; }
+                    csay_json_ws();
+                } else {
+                    hit = part && part->index == ordinal;
+                    ordinal++;
+                }
+                if (hit) path->start = NULL;
+                csay_json_visit(depth + 1, hit ? path : NULL);
+                csay_json_ws();
+                if (csay_json_p == csay_json_end) { csay_json_fail(); return; }
+                if (*csay_json_p == close) break;
+                if (*csay_json_p++ != ',') { csay_json_fail(); return; }
+                csay_json_ws();
+            }
+        }
+        csay_json_p++;
+    } else {
+        csay_json_read_scalar(0);
     }
-    return found;
+    if (selected) {
+        path->start = begin;
+        path->end = csay_json_p;
+        path->matched = depth;
+    }
 }
 
-/* 路径里的 [0] 也可以是对象键；数组下标要求与表解析生成的键拼写一致。 */
-static int64_t csay_json_read_index(CsayStr key) {
-    if (key.n > 3 && key.p[1] == '0') return -1;
-    int64_t index = 0;
-    for (int64_t i = 1; i < key.n - 1; i++) {
-        int digit = key.p[i] - '0';
-        if (index > (INT64_MAX - digit) / 10) return -1;
-        index = index * 10 + digit;
-    }
-    return index;
+static void csay_json_locate(CsayStr s, CsayJsonPath* path, int depth) {
+    csay_json_p = s.p;
+    csay_json_end = s.p + s.n;
+    path->start = NULL;
+    csay_json_ws();
+    csay_json_visit(depth, path);
+    csay_json_ws();
+    if (csay_json_p != csay_json_end) csay_json_fail();
+    if (!path->start) csay_json_path_fail();
 }
 
-/* 按 a.b[0].c 读取嵌套值，内部沿原文范围下降，只复制最终返回的文本。 */
+static CsayStr csay_json_raw(CsayStr s, CsayStr path) {
+    CsayJsonPath query;
+    csay_json_path(&query, path);
+    csay_json_locate(s, &query, 0);
+    if (query.matched != query.count) csay_json_path_fail();
+    return csay_json_span(query.start, query.end);
+}
+
 static CsayStr csay_json_get(CsayStr s, CsayStr path) {
-    CsayStr cur = s;
-    int64_t at = 0;
-    while (at < path.n) {
-        int64_t first = at;
-        int is_index = path.p[at] == '[';
-        if (is_index) {
-            int64_t digits = ++at;
-            while (at < path.n && path.p[at] >= '0' && path.p[at] <= '9') at++;
-            if (at == digits || at >= path.n || path.p[at] != ']') {
-                csay_json_path_fail();
-                return csay_lit("");
-            }
-            at++;
-        } else {
-            while (at < path.n && path.p[at] != '.' && path.p[at] != '[') at++;
-            if (at == first) {
-                csay_json_path_fail();
-                return csay_lit("");
-            }
-        }
-        CsayStr key = csay_str(path.p + first, at - first);
-        int64_t index = is_index ? csay_json_read_index(key) : -1;
-        const char* start;
-        const char* end;
-        if (!csay_json_find_value(cur, key, is_index, index, 1, &start, &end)) {
-            csay_json_path_fail();
-            return csay_lit("");
-        }
-        if (at < path.n) {
-            if (path.p[at] == '.') {
-                at++;
-                if (at >= path.n) { csay_json_path_fail(); return csay_lit(""); }
-            } else if (path.p[at] != '[') {
-                csay_json_path_fail();
-                return csay_lit("");
-            }
-        }
-        if (*start == '"' || (at == path.n && *start != '{' && *start != '[')) {
-            // 允许继续沿解码后仍是 JSON 的字符串查找。
-            csay_json_p = start;
-            csay_json_end = end;
-            cur = csay_json_scalar();
-        } else if (at == path.n) {
-            return csay_json_span(start, end);
-        } else {
-            cur = csay_str(start, end - start);
-        }
+    CsayJsonPath query;
+    csay_json_path(&query, path);
+    query.allow_index_key = 1;
+    int depth = 0;
+    for (;;) {
+        csay_json_locate(s, &query, depth);
+        if (*query.start == '{' || *query.start == '[') return csay_json_span(query.start, query.end);
+        csay_json_p = query.start;
+        csay_json_end = query.end;
+        CsayStr result = csay_json_scalar();
+        if (query.matched == query.count) return result;
+        /* 旧版读取允许沿字符串内嵌的 JSON 继续查找，每次至少消耗一个路径段。 */
+        if (query.matched == depth) { csay_json_path_fail(); return csay_lit(""); }
+        depth = query.matched;
+        s = result;
     }
-    return cur;
 }
+
 
 static CsayStr csay_json_splice(CsayStr s, const char* a, const char* b, CsayStr value) {
     int64_t pre = (int64_t)(a - s.p);
@@ -510,41 +447,22 @@ static CsayStr csay_json_splice(CsayStr s, const char* a, const char* b, CsayStr
     return csay_str(q, n);
 }
 
-static void csay_json_validate_value(CsayStr value, int container) {
+static CsayStr csay_json_set(CsayStr s, CsayStr path, CsayStr value) {
+    CsayJsonPath query;
+    csay_json_path(&query, path);
+    csay_json_locate(s, &query, 0);
+    if (query.matched != query.count) csay_json_path_fail();
     csay_json_p = value.p;
     csay_json_end = value.p + value.n;
     csay_json_ws();
-    if (container && (csay_json_p == csay_json_end || (*csay_json_p != '[' && *csay_json_p != '{'))) {
-        csay_json_fail();
-        return;
-    }
-    csay_json_skip_value();
+    const char* begin = csay_json_p;
+    csay_json_visit(query.count, NULL);
+    const char* end = csay_json_p;
     csay_json_ws();
     if (csay_json_p != csay_json_end) csay_json_fail();
+    return csay_json_splice(s, query.start, query.end, csay_str(begin, end - begin));
 }
 
-/* 替换路径上的值；新值必须是合法 JSON 文本，例如 文本 要带引号。 */
-static CsayStr csay_json_set(CsayStr s, CsayStr path, CsayStr value) {
-    csay_json_validate_value(value, 0);
-    if (path.n == 0) return value;
-    csay_json_validate_value(s, 1);
-    int64_t at = 0;
-    CsayStr cur = s;
-    const char* a = NULL;
-    const char* b = NULL;
-    while (at < path.n) {
-        CsayStr key;
-        int is_index = 0;
-        int64_t index = 0;
-        csay_json_path_next(path, &at, &key, &is_index, &index);
-        if (!csay_json_find_value(cur, key, is_index, index, 0, &a, &b)) {
-            csay_json_path_fail();
-            return csay_lit("");
-        }
-        cur = csay_str(a, b - a);
-    }
-    return csay_json_splice(s, a, b, value);
-}
 
 /* 条目遍历：每个 键×值 组合一份结构和一个遍历函数 */
 
@@ -745,7 +663,27 @@ static CsayList* csay_map_entries_真假_真假(CsayMap* m) {
 }
 
 /* 同一输出缓冲区由整个值共享，容量不足时才扩大。 */
-typedef struct { char* data; int64_t len; int64_t cap; } CsayJsonWriter;
+typedef struct CsayJsonWriter CsayJsonWriter;
+typedef struct CsayJsonAncestor { const void* object; const struct CsayJsonAncestor* parent; } CsayJsonAncestor;
+typedef void (*CsayJsonFields)(CsayJsonWriter*, const void*, CsayInt);
+struct CsayJsonWriter {
+    char* data;
+    int64_t len, cap;
+    CsayJsonFields fields;
+    const CsayJsonAncestor* path;
+    int depth;
+};
+
+static void csay_json_enter(CsayJsonWriter* out) {
+    if (out->depth >= 64) csay_throw_error(csay_error(csay_lit("JSON 嵌套超过 64 层"), CSAY_ERR_FORMAT));
+    out->depth++;
+}
+
+static char* csay_json_buffer(int64_t size) {
+    char* data = (char*)csay_alloc(size);
+    if (!data) csay_throw_error(csay_error(csay_lit("写入 JSON 时内存不足"), CSAY_ERR_STATE));
+    return data;
+}
 
 static void csay_json_write(CsayJsonWriter* out, const char* data, int64_t n) {
     if (n == 0) return;
@@ -757,7 +695,7 @@ static void csay_json_write(CsayJsonWriter* out, const char* data, int64_t n) {
             if (cap > (INT64_MAX - 8) / 2) { cap = need; break; }
             cap *= 2;
         }
-        char* next = (char*)csay_alloc(cap);
+        char* next = csay_json_buffer(cap);
         if (out->len > 0) memcpy(next, out->data, (size_t)out->len);
         out->data = next;
         out->cap = cap;
@@ -797,7 +735,7 @@ static void csay_json_write_text(CsayJsonWriter* out, CsayStr text) {
 
 static CsayStr csay_json_text(CsayStr text) {
     int64_t cap = text.n + 3;
-    CsayJsonWriter out = {(char*)csay_alloc(cap), 0, cap};
+    CsayJsonWriter out = {csay_json_buffer(cap), 0, cap, NULL, NULL, 0};
     csay_json_write_text(&out, text);
     return csay_json_finish(&out);
 }
@@ -806,20 +744,58 @@ static CsayStr csay_json_bool(CsayBool v) {
     return v ? csay_lit("true") : csay_lit("false");
 }
 
-/* s/i/f/d/b/c 基本类型，l 列表，m 表（后跟键类型），
+/* s/i/u/f/d/b/c/D 基本类型，? 可空值，v 任意，o 对象，S 结构，l 列表，m 表（后跟键类型），
    a 裸数组，A 带长度头的数组；容器的剩余描述符表示其元素类型。 */
 static void csay_json_write_value(CsayJsonWriter* out, const void* v, int64_t n, int64_t elem, const char* d);
 
+/* 较长的整数序列只申请最终字符串。混合序列遇到其他类型就走通用写入。 */
+static int csay_json_integer_array(CsayJsonWriter* out, const void* data, int64_t len, char kind) {
+    int boxed = kind == '?' || kind == 'v';
+    if (!boxed && kind != 'i' && kind != 'u') return 0;
+    if (len > (INT64_MAX - 10) / 21) return 0;
+    const CsayAny* values = (const CsayAny*)data;
+    const CsayInt* ints = (const CsayInt*)data;
+    int64_t size = len + 2; /* 两侧括号、逗号和结尾零字节 */
+    for (int64_t i = 0; i < len; i++) {
+        if (boxed) {
+            if (values[i].tag == 0) { size += 4; continue; }
+            if (!csay_any_is_integer(values[i].tag)) return 0;
+        }
+        CsayInt v = boxed ? values[i].u.i : ints[i];
+        int negative = v < 0 && (boxed ? values[i].tag != 15 : kind != 'u');
+        size += csay_integer_length(negative ? 0 - (uint64_t)v : (uint64_t)v) + negative;
+    }
+    out->data = csay_json_buffer(size);
+    out->cap = size;
+    out->len = size - 1;
+    char* p = out->data + out->len;
+    *--p = ']';
+    for (int64_t i = len; i-- > 0;) {
+        if (i < len - 1) *--p = ',';
+        if (boxed && values[i].tag == 0) { p -= 4; memcpy(p, "null", 4); continue; }
+        CsayInt v = boxed ? values[i].u.i : ints[i];
+        int negative = v < 0 && (boxed ? values[i].tag != 15 : kind != 'u');
+        uint64_t n = negative ? 0 - (uint64_t)v : (uint64_t)v;
+        p = csay_write_digits(p, n, negative);
+    }
+    *--p = '[';
+    return 1;
+}
+
 static void csay_json_write_array(CsayJsonWriter* out, const void* data, int64_t len, int64_t elem, const char* desc) {
+    if (!out->depth && len >= 32 && csay_json_integer_array(out, data, len, *desc)) return;
+    csay_json_enter(out);
     csay_json_write(out, "[", 1);
     for (int64_t i = 0; i < len; i++) {
         if (i > 0) csay_json_write(out, ",", 1);
         csay_json_write_value(out, (const char*)data + i * elem, 0, 0, desc);
     }
     csay_json_write(out, "]", 1);
+    out->depth--;
 }
 
 static void csay_json_write_map(CsayJsonWriter* out, CsayMap* m, char key_kind, const char* desc) {
+    csay_json_enter(out);
     csay_json_write(out, "{", 1);
     int first = 1;
     for (int64_t i = 0; i < m->cap; i++) {
@@ -831,13 +807,46 @@ static void csay_json_write_map(CsayJsonWriter* out, CsayMap* m, char key_kind, 
         else if (key_kind == 'b') csay_json_write_text(out, csay_str_of_bool(*(const CsayBool*)key));
         else {
             char buf[32];
-            int len = csay_format_int(buf, sizeof buf, *(const CsayInt*)key);
+            int len = key_kind == 'u' ? csay_format_uint(buf, sizeof buf, *(const CsayInt*)key)
+                : csay_format_int(buf, sizeof buf, *(const CsayInt*)key);
             csay_json_write_text(out, csay_str(buf, len));
         }
         csay_json_write(out, ":", 1);
         csay_json_write_value(out, m->vals + i * m->valSize, 0, 0, desc);
     }
     csay_json_write(out, "}", 1);
+    out->depth--;
+}
+
+static void csay_json_record(CsayJsonWriter* out, const void* data, CsayInt tag) {
+    csay_json_enter(out);
+    csay_json_write(out, "{", 1);
+    out->fields(out, data, tag);
+    csay_json_write(out, "}", 1);
+    out->depth--;
+}
+
+static void csay_json_write_box(CsayJsonWriter* out, const CsayAny* a) {
+    switch (a->tag) {
+        case 0: csay_json_write(out, "null", 4); return;
+        case 2: csay_json_write_value(out, &a->u.f, 0, 0, "d"); return;
+        case 3: csay_json_write_value(out, &a->u.f32, 0, 0, "f"); return;
+        case 4: csay_json_write_value(out, &a->u.b, 0, 0, "b"); return;
+        case 5: csay_json_write_text(out, a->u.s); return;
+        case 6: csay_json_write_value(out, &a->u.i, 0, 0, "c"); return;
+        case 7:
+            if (!a->u.container.type->desc) {
+                csay_throw_error(csay_error(csay_lit("JSON 不支持此容器的元素类型"), CSAY_ERR_STATE));
+                return;
+            }
+            csay_json_write_value(out, &a->u.container.data, 0, 0, a->u.container.type->desc);
+            return;
+        case 8: csay_json_write(out, a->u.s.p, a->u.s.n); return;
+        case 15: csay_json_write_value(out, &a->u.i, 0, 0, "u"); return;
+    }
+    if (a->tag < 0) csay_json_write_value(out, &a->u.p, 0, 0, "o");
+    else if (csay_any_is_integer(a->tag)) csay_json_write_value(out, &a->u.i, 0, 0, "i");
+    else csay_json_record(out, a->u.p, -a->tag);
 }
 
 static void csay_json_write_value(CsayJsonWriter* out, const void* v, int64_t n, int64_t elem, const char* d) {
@@ -848,32 +857,72 @@ static void csay_json_write_value(CsayJsonWriter* out, const void* v, int64_t n,
         char buf[5];
         int len = csay_encode_utf8(buf, *(const CsayInt*)v);
         csay_json_write_text(out, csay_str(buf, len));
-    } else if (kind == 'i' || kind == 'f' || kind == 'd') {
+    } else if (kind == 'i' || kind == 'u' || kind == 'f' || kind == 'd') {
         char buf[64];
         int len = kind == 'i' ? csay_format_int(buf, sizeof buf, *(const CsayInt*)v)
+            : kind == 'u' ? csay_format_uint(buf, sizeof buf, *(const CsayInt*)v)
             : kind == 'f' ? csay_format_float32(buf, sizeof buf, *(const CsayFloat32*)v)
             : csay_format_float_text(buf, sizeof buf, *(const CsayFloat*)v);
         csay_json_write(out, buf, len);
     } else if (kind == 'b') {
         CsayStr boolean = csay_json_bool(*(const CsayBool*)v);
         csay_json_write(out, boolean.p, boolean.n);
+    } else if (kind == 'D') {
+        CsayStr number = csay_dec_to_text(*(const CsayDec*)v);
+        csay_json_write(out, number.p, number.n);
+    } else if (kind == '?' || kind == 'v') {
+        csay_json_write_box(out, (const CsayAny*)v);
+    } else if (kind == 'S') {
+        CsayInt tag = 0;
+        while (*d >= '0' && *d <= '9') tag = tag * 10 - (*d++ - '0');
+        csay_json_record(out, v, tag);
     } else if (kind == 'a') {
         csay_json_write_array(out, v, n, elem, d);
-    } else if (kind == 'A') {
-        const void* data = *(void* const*)v;
-        if (data == NULL) csay_json_write(out, "[]", 2);
-        else csay_json_write_array(out, data, csay_array_len(data), csay_array_elem(data), d);
-    } else if (kind == 'l') {
-        CsayList* list = *(CsayList* const*)v;
-        if (list == NULL) csay_json_write(out, "null", 4);
-        else csay_json_write_array(out, list->data, list->len, list->elem, d);
-    } else if (kind == 'm') {
-        CsayMap* map = *(CsayMap* const*)v;
-        if (map == NULL) csay_json_write(out, "null", 4);
-        else csay_json_write_map(out, map, *d, d + 1);
+    } else if (kind == 'o' || kind == 'A' || kind == 'l' || kind == 'm') {
+        void* data;
+        memcpy(&data, v, sizeof(data));
+        if (!data) {
+            if (kind == 'A') csay_json_write_array(out, NULL, 0, 0, d);
+            else csay_json_write(out, "null", 4);
+            return;
+        }
+        for (const CsayJsonAncestor* p = out->path; p; p = p->parent) {
+            if (p->object == data) {
+                csay_throw_error(csay_error(csay_lit("JSON 容器存在循环引用"), CSAY_ERR_STATE));
+                return;
+            }
+        }
+        CsayJsonAncestor here = {data, out->path};
+        out->path = &here;
+        if (kind == 'o') {
+            CsayInt tag;
+            memcpy(&tag, data, sizeof(tag));
+            csay_json_record(out, data, tag);
+        } else if (kind == 'A') {
+            csay_json_write_array(out, data, csay_array_len(data), csay_array_elem(data), d);
+        } else if (kind == 'l') {
+            CsayList* list = data;
+            csay_json_write_array(out, list->data, list->len, list->elem, d);
+        } else {
+            csay_json_write_map(out, data, *d, d + 1);
+        }
+        out->path = here.parent;
     } else {
         csay_json_write(out, "null", 4);
     }
+}
+
+static CsayStr csay_json_data(const void* v, const char* desc, CsayJsonFields fields) {
+    CsayJsonWriter out = {0};
+    out.fields = fields;
+    csay_json_write_value(&out, v, 0, 0, desc);
+    return csay_json_finish(&out);
+}
+
+static CsayStr csay_display_any(CsayAny a, CsayJsonFields fields) {
+    if (a.tag < 0 || a.tag == 7 || (a.tag >= 32 && a.tag % 2 != 0))
+        return csay_json_data(&a, "v", fields);
+    return csay_any_to_str(a);
 }
 
 static CsayStr csay_json_any(const void* v, int64_t n, int64_t elem, const char* desc) {

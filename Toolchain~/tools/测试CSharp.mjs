@@ -37,7 +37,10 @@ function runTests(work) {
 `)
   execFileSync('dotnet', ['restore', projectFile], { stdio: 'ignore' })
 
-  const files = readdirSync(testsDir).filter((f) => f.endsWith('.csay')).sort()
+  const all = readdirSync(testsDir).filter((f) => f.endsWith('.csay')).sort()
+  const selected = new Set(process.argv.slice(2))
+  for (const file of selected) if (!all.includes(file)) throw new Error(`找不到测试文件 tests/${file}`)
+  const files = selected.size ? all.filter(file => selected.has(file)) : all
   const skipped = []
   const failed = []
   let ran = 0
@@ -58,7 +61,7 @@ function runTests(work) {
       continue
     }
     const code = readFileSync(codePath, 'utf8')
-    if (!/public\s+static\s+void\s+Main\s*\(/.test(code)) {
+    if (!/public\s+static\s+(?:void|async\s+global::System\.Threading\.Tasks\.Task)\s+Main\s*\(/.test(code)) {
       skipped.push(file + '（无 Main）')
       continue
     }

@@ -5,6 +5,9 @@ var quickResults = document.getElementById('quickOpenResults');
 var quickFiles = [];
 var quickChoice = 0;
 var quickRequest = null;
+var symbolRequestController = null;
+var symbolSearchTimer = 0;
+var quickTitle = document.getElementById('quickOpenTitle');
 var quickFileLimit = 80;
 var quickFileOrder = new Intl.Collator('zh');
 var RECENT_FILES_KEY = 'csay.editor.recentFiles';
@@ -20,7 +23,14 @@ function rememberQuickFile(path) {
   try { localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(recentFiles)); } catch (e) {}
 }
 
+function cancelSymbolSearch() {
+  clearTimeout(symbolSearchTimer);
+  symbolRequestController?.abort();
+  symbolRequestController = null;
+}
+
 function closeQuickFiles() {
+  cancelSymbolSearch();
   quickOpen.hidden = true;
   quickRequest?.abort();
   quickRequest = null;
@@ -29,8 +39,46 @@ function closeQuickFiles() {
   cm.focus();
 }
 
+async function renderQuickSymbols(file, query) {
+  var controller = symbolRequestController = new AbortController();
+  try {
+    var response = await fetch('/api/symbols', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+      body: JSON.stringify({ file: file, workspace: TREE_ROOT || WORKSPACE, query: query, buffers: editorSourceBuffers() })
+    });
+    var data = await response.json();
+    if (controller !== symbolRequestController) return;
+    if (!response.ok) throw new Error(data.error);
+    renderQuickRows(data.items.map(function (item) {
+      return { path: item.file, name: (item.container ? item.container + '.' : '') + item.name,
+        folder: item.label + ' · ' + relPath(item.file) + ' · 第 ' + item.line + ' 行', line: item.line, col: item.col };
+    }), '没有匹配的符号');
+  } catch (error) {
+    if (controller === symbolRequestController) quickResults.textContent = error.message;
+  }
+}
+
 function renderQuickFiles() {
+  cancelSymbolSearch();
   var query = quickInput.value.trim().toLowerCase();
+  var local = /^[@＠]/.test(query);
+  if (local || /^[#＃]/.test(query)) {
+    quickTitle.textContent = local ? '当前文件符号' : '项目符号';
+    var file = local ? current()?.path : undefined;
+    if (local && (!file || !/\.csay$/i.test(file))) {
+      quickResults.textContent = '请先打开一个 Csay 文件';
+      return;
+    }
+    quickResults.textContent = '正在查找符号…';
+    symbolSearchTimer = setTimeout(function () { renderQuickSymbols(file, query.slice(1)); }, 35);
+    return;
+  }
+  quickTitle.textContent = '快速打开';
+  if (!quickFiles.length && !quickRequest) {
+    loadQuickFiles();
+    return;
+  }
+  query = query.replace(/^\.[\\/]/, '');
   var words = query.replace(/\\/g, '/').split(/\s+/).filter(Boolean);
   var rank = new Map(recentFiles.map(function (path, index) { return [path, index]; }));
   var recentPrefix = [];
@@ -49,6 +97,10 @@ function renderQuickFiles() {
     }
   }
   var files = recentPrefix.filter(Boolean).concat(prefix, recent.filter(Boolean), other).slice(0, quickFileLimit);
+  renderQuickRows(files, query ? '没有匹配的文件' : '暂无可打开的文件');
+}
+
+function renderQuickRows(files, empty) {
   quickResults.textContent = '';
   quickChoice = 0;
   files.forEach(function (file, index) {
@@ -60,20 +112,29 @@ function renderQuickFiles() {
     name.textContent = file.name;
     folder.textContent = file.folder;
     button.append(name, folder);
-    button.addEventListener('click', function () { closeQuickFiles(); openPath(file.path); });
+    button.addEventListener('click', function () {
+      closeQuickFiles();
+      if (file.line) openLocation(file.path, file.line, file.col);
+      else openPath(file.path);
+    });
     quickResults.appendChild(button);
   });
-  if (!files.length) quickResults.textContent = query ? '没有匹配的文件' : '暂无可打开的文件';
+  if (!files.length) quickResults.textContent = empty;
 }
 
-async function openQuickFiles() {
+function openQuickFiles(prefix) {
   quickRequest?.abort();
-  var request = quickRequest = new AbortController();
+  quickRequest = null;
   quickFiles = [];
   quickOpen.hidden = false;
-  quickInput.value = '';
-  quickResults.textContent = '正在读取文件…';
+  quickInput.value = typeof prefix === 'string' ? prefix : '';
   quickInput.focus();
+  renderQuickFiles();
+}
+
+async function loadQuickFiles() {
+  var request = quickRequest = new AbortController();
+  quickResults.textContent = '正在读取文件…';
   try {
     var response = await fetch('/api/workspace-files?dir=' + encodeURIComponent(TREE_ROOT || WORKSPACE), { signal: request.signal });
     var data = await response.json();
@@ -85,15 +146,16 @@ async function openQuickFiles() {
       return { path: path, label: label, name: name, pathKey: label.toLowerCase(), nameKey: name.toLowerCase(),
         folder: relPath(parentPath(path)) || '项目根目录' };
     }).sort(function (a, b) { return quickFileOrder.compare(a.label, b.label); });
-    renderQuickFiles();
+    if (!/^\s*[@＠#＃]/.test(quickInput.value)) renderQuickFiles();
   } catch (error) {
-    if (request === quickRequest) quickResults.textContent = error.message;
+    if (request === quickRequest && !/^\s*[@＠#＃]/.test(quickInput.value)) quickResults.textContent = error.message;
   }
 }
 
 quickInput.addEventListener('input', renderQuickFiles);
 quickOpen.addEventListener('click', function (e) { if (e.target === quickOpen) closeQuickFiles(); });
 quickOpen.addEventListener('keydown', function (e) {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Escape') { e.preventDefault(); closeQuickFiles(); return; }
   var rows = quickResults.querySelectorAll('button');
   if (!rows.length) return;

@@ -2,6 +2,7 @@
 // 用途：用「解析 → 打印 → 再解析」的往返比对验证解析器正确性。
 // 表达式括号依赖 paren 节点（解析时保留了所有显式括号），因此无需再做优先级加括号。
 
+import { patternBinding } from './ast.ts'
 import type {
   CompilationUnit, Decl, Member, Stmt, Expr, TypeRef, Param, Accessor, StringSeg, CaseClause,
 } from './ast.ts'
@@ -81,8 +82,8 @@ export function expr(e: Expr): string {
     case 'this': return '自'
     case 'base': return '基'
     case 'value': return '值'
-    case 'binary': return `${expr(e.left)} ${e.op} ${expr(e.right)}`
-    case 'unary': return `${e.op}${expr(e.operand)}`
+    case 'binary': return `${expr(e.left)} ${e.writtenOp ?? e.op} ${e.right.kind === 'name' && e.right.testType ? typeRef(e.right.testType) : expr(e.right)}`
+    case 'unary': return `${e.op}${e.op === '等待' ? ' ' : ''}${expr(e.operand)}`
     case 'postfix': return `${expr(e.operand)}${e.op}`
     case 'assign': return `${expr(e.target)} ${e.op} ${expr(e.value)}`
     case 'cond': return `${expr(e.cond)} ? ${expr(e.then)} : ${expr(e.else)}`
@@ -113,12 +114,19 @@ export function expr(e: Expr): string {
   }
 }
 
-function params(list: Param[]): string {
+export function params(list: Param[]): string {
   return list.map((p) => {
     const prefix = p.mode === 'ref' ? '引用 ' : p.mode === 'out' ? '输出 ' : ''
     const base = `${prefix}${typeRef(p.type)} ${p.name}`
     return p.def === null ? base : `${base} = ${expr(p.def)}`
   }).join(', ')
+}
+
+function resultType(fn: { ret: TypeRef; modifiers?: string[] }): string {
+  if (fn.modifiers?.includes('异步') && fn.ret.kind === 'named') {
+    return fn.ret.typeArgs.length ? typeRef(fn.ret.typeArgs[0]) : '无'
+  }
+  return typeRef(fn.ret)
 }
 
 function modifiers(list: string[]): string {
@@ -148,9 +156,14 @@ function stmtInline(s: Stmt): string {
     case 'expr': return `${expr(s.expr)};`
     case 'var': return `${typeRef(s.type)} ${s.name}${s.init === null ? '' : ' = ' + expr(s.init)};`
     case 'empty': return ';'
-    case 'localFunc': return `${s.modifiers?.length ? modifiers(s.modifiers) : ''}${s.implicitVoid ? '' : typeRef(s.ret) + ' '}${s.name}(${params(s.params)}) ${blockInline(s.body)}`
     default: return stmt(s, 0).replace(/\n\s*/g, ' ')
   }
+}
+
+function printBranch(s: Extract<Stmt, { kind: 'if' }>, depth: number): string {
+  const binding = patternBinding(s.then)
+  const body = binding && s.then.kind === 'block' ? { ...s.then, stmts: s.then.stmts.slice(1) } : s.then
+  return `(${expr(s.cond)}${binding ? ' ' + binding.name : ''})${blockBody(body, depth)}`
 }
 
 export function stmt(s: Stmt, depth: number): string {
@@ -174,14 +187,16 @@ export function stmt(s: Stmt, depth: number): string {
       return `${p}抛出 ${expr(s.value)};`
     case 'empty':
       return `${p};`
-    case 'localFunc':
-      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${s.implicitVoid ? '' : typeRef(s.ret) + ' '}${s.name}${typeParameters(s)}(${params(s.params)})${blockBody(s.body, depth, s.implicitVoid && s.params.length === 0 && !s.modifiers?.length)}`
+    case 'localFunc': {
+      const body = s.exprBody ? ` => ${expr(s.exprBody)};` : blockBody(s.body, depth, s.implicitVoid && s.params.length === 0 && !s.modifiers?.length)
+      return `${p}${s.modifiers?.length ? modifiers(s.modifiers) : ''}${s.implicitVoid ? '' : resultType(s) + ' '}${s.name}${typeParameters(s)}(${params(s.params)})${body}`
+    }
     case 'if': {
-      let out = `${p}若 (${expr(s.cond)})${blockBody(s.then, depth)}`
+      let out = `${p}若 ${printBranch(s, depth)}`
       let els = s.els
       while (els !== null) {
         if (els.kind === 'if') {
-          out += ` 否则若 (${expr(els.cond)})${blockBody(els.then, depth)}`
+          out += ` 否则若 ${printBranch(els, depth)}`
           els = els.els
         } else {
           out += ` 否则${blockBody(els, depth)}`
@@ -254,7 +269,7 @@ function member(m: Member, depth: number): string {
     case 'method': {
       const body = m.body === null ? ';' : m.exprBody != null ? ` => ${expr(m.exprBody)};` : blockBody(m.body, depth)
       const tps = typeParameters(m)
-      return `${p}${modifiers(m.modifiers)}${m.implicitVoid ? '' : typeRef(m.ret) + ' '}${m.name}${tps}(${params(m.params)})${body}`
+      return `${p}${modifiers(m.modifiers)}${m.implicitVoid ? '' : resultType(m) + ' '}${m.name}${tps}(${params(m.params)})${body}`
     }
     case 'ctor': {
       const base = m.baseArgs === null ? '' : ` : 基(${m.baseArgs.map(expr).join(', ')})`

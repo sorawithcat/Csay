@@ -30,9 +30,11 @@ export interface UnityAlias {
 
 export interface ProjectUnityAliases {
   path: string
+  preserveNamespaces: boolean
   types: Map<string, UnityAlias>
   declarations: Decl[]
   hintSource: string
+  sourceText: string
 }
 
 export class UnityAliasError extends Error {
@@ -40,7 +42,8 @@ export class UnityAliasError extends Error {
   constructor(file: string, message: string) { super(message); this.file = file }
 }
 
-export function readUnityAliases(file: string, beforeRead?: (path: string) => void): ProjectUnityAliases | undefined {
+export function readUnityAliases(file: string, beforeRead?: (path: string) => void,
+  previous?: ProjectUnityAliases): ProjectUnityAliases | undefined {
   const project = findUnityAssetProject(file)
   if (!project) return undefined
   const path = join(project.assets, UNITY_ALIAS_FILE)
@@ -68,16 +71,22 @@ export function readUnityAliases(file: string, beforeRead?: (path: string) => vo
     ? value.split(/\r\n?|\n/).map(line => `${indent}/// ${line}\n`).join('') : ''
 
   let data: unknown
+  let sourceText: string
   try {
     beforeRead?.(path)
-    data = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
+    sourceText = readFileSync(path, 'utf8').replace(/^\uFEFF/, '')
+    if (previous?.path === path && previous.sourceText === sourceText) return previous
+    data = JSON.parse(sourceText)
   } catch (error) {
     return fail(`无法读取 ${UNITY_ALIAS_FILE}（${(error as Error).message}）`)
   }
   const types = new Map<string, UnityAlias>()
   const source: string[] = []
   const specs = new Map<string, Map<string, Omit<UnityAliasMember, 'type' | 'params'>>>()
-  for (const entry of list(object(data, UNITY_ALIAS_FILE).类型, '类型')) {
+  const config = object(data, UNITY_ALIAS_FILE)
+  if (config.保留命名空间 !== undefined && typeof config.保留命名空间 !== 'boolean')
+    fail('「保留命名空间」应为 true 或 false')
+  for (const entry of list(config.类型, '类型')) {
     const spec = object(entry, '类型')
     const name = nameOf(spec.名称, '类型名称')
     if (types.has(name) || UNITY_PRELUDE_TYPES.has(name) || UNITY_PRELUDE_FUNCS.has(name) || BUILTIN_NAMES.has(name) || PRIMITIVE_TYPES.has(name)) {
@@ -131,5 +140,5 @@ export function readUnityAliases(file: string, beforeRead?: (path: string) => vo
       alias.members.set(member.name, { ...spec, type, ...(member.kind === 'method' ? { params: member.params } : {}) })
     }
   }
-  return { path, types, declarations: unit.decls, hintSource }
+  return { path, types, declarations: unit.decls, hintSource, sourceText, preserveNamespaces: config.保留命名空间 === true }
 }

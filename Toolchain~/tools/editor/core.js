@@ -22,10 +22,6 @@ var TREE_ROOT = '';
 var TREE = null;
 var SELECTED = null;
 var FILTER = '';
-var PROJECT = null;
-var PROJECT_PATH = '';
-var PROJECT_EXISTS = false;
-var LAST_PROJECT_ERROR = '';
 var SESSION_KEY = 'csay.editor.session.v1';
 var modalResolve = null;
 var modalInputMode = false;
@@ -130,25 +126,3 @@ function createDockEditor(host) {
 var mainEditor = createDockEditor(cmhost);
 var panelEditor = null;
 var cm = mainEditor;
-
-// 类型提示使用等长的代码副本，保留光标偏移和字面内容。
-function editorAnalysisText(text, maskLiterals) {
-  var punctuation = new RegExp('[' + Object.keys(csayCodeAliases).join('') + ']', 'g');
-  if (!maskLiterals && text.search(punctuation) < 0 && !/[０-９]/.test(text)) return text;
-  var state = CsayHighlight.startState();
-  return text.split('\n').map(function (line) {
-    var pieces = [];
-    for (var start = 0; start < line.length;) {
-      var { end, type } = CsayHighlight.readToken(line, start, state);
-      var value = line.slice(start, end);
-      var literal = type === 'string' || type === 'interpolation' || (maskLiterals && state.interpolations.length > 0);
-      if (type === 'comment' || literal) {
-        pieces.push(maskLiterals ? value.replace(/[^\t ]/g, ' ') : value);
-      } else {
-        pieces.push(type === 'number' ? CsayLexical.halfwidthNumber(value) : value.replace(punctuation, function (ch) { return csayCodeAliases[ch]; }));
-      }
-      start = end;
-    }
-    return pieces.join('');
-  }).join('\n');
-}

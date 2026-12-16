@@ -1,9 +1,9 @@
 // Csay 编辑器：界面设置保存在浏览器本地。
 var SETTINGS_KEY = 'csay.editor.settings';
 var SETTINGS = {
-  autoFormat: false, restoreTabs: true, checkUpdates: true, permanentDeleteByDefault: false, autoSuggest: true, tabCompletion: true, autoClose: true, hover: true,
+  autoFormat: false, restoreTabs: true, checkUpdates: true, permanentDeleteByDefault: false, autoSuggest: true, signatureHelp: true, tabCompletion: true, autoClose: true, hover: true,
   expandBracesOnEnter: true, convertCornerBraces: true,
-  lineNumbers: true, lineWrapping: false, rainbowBrackets: true, rainbowQuotes: true, braceGuides: true, fontSize: 14, tabSize: 4,
+  lineNumbers: true, lineWrapping: false, rainbowBrackets: true, rainbowQuotes: true, braceGuides: true, symbolHighlights: true, fontSize: 14, tabSize: 4,
   formatBrace: 'same', formatBlankLines: false, formatPreservePunctuation: false, sidebarPosition: 'left', panelPosition: 'bottom', tabOverflow: 'wrap'
 };
 var SETTINGS_SWITCHES = {
@@ -12,6 +12,7 @@ var SETTINGS_SWITCHES = {
   checkUpdates: 'setCheckUpdates',
   permanentDeleteByDefault: 'setPermanentDelete',
   autoSuggest: 'setAutoSuggest',
+  signatureHelp: 'setSignatureHelp',
   tabCompletion: 'setTabCompletion',
   autoClose: 'setAutoClose',
   expandBracesOnEnter: 'setExpandBracesOnEnter',
@@ -22,6 +23,7 @@ var SETTINGS_SWITCHES = {
   rainbowBrackets: 'setRainbowBrackets',
   rainbowQuotes: 'setRainbowQuotes',
   braceGuides: 'setBraceGuides',
+  symbolHighlights: 'setSymbolHighlights',
   formatBlankLines: 'setFormatBlankLines',
   formatPreservePunctuation: 'setFormatPreservePunctuation'
 };
@@ -55,6 +57,7 @@ function applyEditorSettings(editor) {
     box.style.fontSize = SETTINGS.fontSize + 'px';
     box.style.lineHeight = (SETTINGS.fontSize + 6) + 'px';
     editor.refresh();
+    scheduleSymbolHighlights(editor);
   });
 }
 

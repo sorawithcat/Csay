@@ -1,6 +1,6 @@
 import {
   chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
   type BigIntStats,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -37,22 +37,6 @@ function loadState(path: string, project: string): { text: string; old: Map<stri
   }
 }
 
-function replaceFile(staged: string, target: string, output?: BigIntStats): void {
-  if (process.platform !== 'win32' || !output?.isFile() || (output.mode & 0o200n) !== 0n) {
-    renameSync(staged, target)
-    return
-  }
-  const mode = Number(output.mode & 0o7777n)
-  chmodSync(target, mode | 0o200)
-  try {
-    renameSync(staged, target)
-  } catch (error) {
-    const current = lstatSync(target, { bigint: true, throwIfNoEntry: false })
-    if (current && sameFile(output, current)) chmodSync(target, mode)
-    throw error
-  }
-}
-
 function copySpecial(source: string, staged: string, input: BigIntStats): void {
   try {
     cpSync(source, staged, { recursive: true })
@@ -65,8 +49,8 @@ function copySpecial(source: string, staged: string, input: BigIntStats): void {
   }
 }
 
-export function syncProjectResources(project: string, resources: string[], buildDir: string, rebuild = false): void {
-  if (resources.length === 0 && !lstatSync(join(buildDir, stateName), { throwIfNoEntry: false })) return
+export function syncProjectResources(project: string, resources: string[], buildDir: string, rebuild = false,
+  observe?: (source: string, stat: BigIntStats) => void, publish?: () => void): void {
   mkdirSync(buildDir, { recursive: true })
   const outputRoot = realpathSync(buildDir)
   const statePath = join(outputRoot, stateName)
@@ -81,8 +65,47 @@ export function syncProjectResources(project: string, resources: string[], build
     return join(staging, String(++sequence) + '-' + basename(path))
   }
 
+  // 仅暂存本轮被替换或移除的资源。发布失败时逆序恢复，保留运行期间另写的文件。
+  const undo: (() => void)[] = []
+  let preserve = false
+  let refreshState = false
+  function reserve(target: string, output: BigIntStats): void {
+    const backup = stage(target)
+    renameSync(target, backup)
+    undo.push(() => {
+      if (lstatSync(target, { throwIfNoEntry: false })) throw new Error('回退路径已占用：' + target)
+      renameSync(backup, target)
+      const previous = state?.old.get(relative(outputRoot, target))
+      if (!previous || previous[1] !== fileMark(output)) return
+      // 移回旧文件可能改变 ctime，更新复制记录，避免下一次被误判为用户修改。
+      const restored = lstatSync(target, { bigint: true })
+      if (sameFile(output, restored) && previous[1] !== fileMark(restored)) {
+        previous[1] = fileMark(restored)
+        refreshState = true
+      }
+    })
+  }
+  function install(source: string, target: string, output?: BigIntStats): BigIntStats {
+    if (output) reserve(target, output)
+    renameSync(source, target)
+    const installed = lstatSync(target, { bigint: true })
+    undo.push(() => {
+      const current = lstatSync(target, { bigint: true, throwIfNoEntry: false })
+      if (!current) return
+      if (fileMark(installed) !== fileMark(current)) throw new Error('资源在发布后被修改：' + target)
+      rmSync(target)
+    })
+    return installed
+  }
+  function createDirectory(target: string): void {
+    mkdirSync(target)
+    undo.push(() => {
+      if (lstatSync(target, { throwIfNoEntry: false })?.isDirectory() && !readdirSync(target).length) rmdirSync(target)
+    })
+  }
   function sync(source: string, target: string): void {
     const input = lstatSync(source, { bigint: true })
+    if (!input.isSymbolicLink()) observe?.(source, input)
     const output = lstatSync(target, { bigint: true, throwIfNoEntry: false })
     const key = relative(outputRoot, target)
     const previous = published.get(key) ?? state?.old.get(key)
@@ -91,8 +114,8 @@ export function syncProjectResources(project: string, resources: string[], build
       if (output?.isFile() && previous && previous[1] !== fileMark(output)) {
         throw new Error('资源已改为目录，构建目录中的同名文件有改动，请先移走：' + target)
       }
-      if (output && !output.isDirectory()) rmSync(target, { recursive: true })
-      if (!output?.isDirectory()) mkdirSync(target)
+      if (output && !output.isDirectory()) reserve(target, output)
+      if (!output?.isDirectory()) createDirectory(target)
       const stale = new Set(output?.isDirectory() ? readdirSync(target) : [])
       for (const name of names) stale.delete(name)
       const caseAliases = stale.size > 0 ? new Map([...stale].map(name => [name.toLowerCase(), name])) : undefined
@@ -105,6 +128,7 @@ export function syncProjectResources(project: string, resources: string[], build
           const current = lstatSync(path, { bigint: true, throwIfNoEntry: false })
           if (old && current && sameFile(old, current)) {
             renameSync(from, path)
+            undo.push(() => renameSync(path, from))
             stale.delete(alias)
             caseAliases?.delete(name.toLowerCase())
           }
@@ -148,19 +172,12 @@ export function syncProjectResources(project: string, resources: string[], build
     }
 
     const staged = lstatSync(temporary, { bigint: true })
-    if (output && (!output.isFile() || !input.isFile())) {
-      rmSync(target, { recursive: true })
-      renameSync(temporary, target)
-    } else {
-      replaceFile(temporary, target, output)
-    }
+    const final = install(temporary, target, output)
     if (state && input.isFile()) {
-      const final = lstatSync(target, { bigint: true })
       if (final.isFile() && sameFile(staged, final)) published.set(key, [fileMark(input), fileMark(final)])
     }
   }
 
-  let complete = false
   try {
     for (const rel of resources) {
       const source = resolve(project, rel)
@@ -177,7 +194,9 @@ export function syncProjectResources(project: string, resources: string[], build
       if (!pathWithin(outputRoot, actualTarget) || pathWithin(actualSource, actualTarget) || pathWithin(actualTarget, actualSource)) {
         throw new Error('项目资源与构建输出路径重叠：' + rel)
       }
-      mkdirSync(dirname(target), { recursive: true })
+      const missing: string[] = []
+      for (let path = dirname(target); path !== parent; path = dirname(path)) missing.push(path)
+      for (const path of missing.reverse()) createDirectory(path)
       sync(source, target)
     }
 
@@ -190,25 +209,38 @@ export function syncProjectResources(project: string, resources: string[], build
         if (target === outputRoot || !pathWithin(outputRoot, target)) continue
         const output = lstatSync(target, { bigint: true, throwIfNoEntry: false })
         if (output?.isFile() && pathWithin(outputRoot, realpathSync(target))) {
-          if (fileMark(output) === previous[1]) rmSync(target)
+          if (fileMark(output) === previous[1]) reserve(target, output)
           else published.set(key, previous)
         }
       }
     }
-    complete = true
-  } finally {
-    try {
-      if (state) {
-        const files = complete ? published : new Map([...state.old, ...published])
-        const text = JSON.stringify({ format: stateFormat, project, files: [...files] })
-        if (text !== state.text) {
-          const temporary = stage(statePath)
-          writeFileSync(temporary, text, 'utf8')
-          renameSync(temporary, statePath)
-        }
+    if (state) {
+      const text = JSON.stringify({ format: stateFormat, project, files: [...published] })
+      if (text !== state.text) {
+        const temporary = stage(statePath)
+        writeFileSync(temporary, text, 'utf8')
+        install(temporary, statePath, lstatSync(statePath, { bigint: true, throwIfNoEntry: false }))
       }
-    } finally {
-      if (staging) rmSync(staging, { recursive: true, force: true })
     }
+    publish?.()
+  } catch (error) {
+    const failures: string[] = []
+    for (const revert of undo.reverse()) {
+      try { revert() } catch (failure) { failures.push(String(failure)) }
+    }
+    if (refreshState && state && !failures.length) {
+      try {
+        const temporary = stage(statePath)
+        writeFileSync(temporary, JSON.stringify({ format: stateFormat, project, files: [...state.old] }), 'utf8')
+        renameSync(temporary, statePath)
+      } catch (failure) { failures.push(String(failure)) }
+    }
+    if (failures.length) {
+      preserve = true
+      throw new Error(`${error}。部分资源无法还原，备份位于 ${staging}。${failures.join('，')}`)
+    }
+    throw error
+  } finally {
+    if (staging && !preserve) rmSync(staging, { recursive: true, force: true, maxRetries: 3 })
   }
 }

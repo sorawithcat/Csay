@@ -41,6 +41,7 @@ public static class CsayPlayer验证构建
         Set(probe, "dllRule", assembly);
         Set(probe, "componentSource", Asset("ComponentSource.txt"));
         Set(probe, "ruleSource", Asset("RuleSource.txt"));
+        Set(probe, "spinSource", Asset("SpinSource.txt"));
         if (!EditorSceneManager.SaveScene(scene, ScenePath)) throw new BuildFailedException("无法保存验收场景。");
         AssetDatabase.SaveAssets();
         Debug.Log("CSAY_PLAYER_SETUP_OK");
@@ -56,9 +57,15 @@ public static class CsayPlayer验证构建
         var output = path.Substring(option.Length);
         Directory.CreateDirectory(Path.GetDirectoryName(output));
         var setting = "Csay.PlayerCompiler." + Path.GetDirectoryName(Application.dataPath);
+        var slim = setting + ".Slim";
+        var hadSetting = EditorPrefs.HasKey(setting);
+        var hadSlim = EditorPrefs.HasKey(slim);
+        var previous = EditorPrefs.GetBool(setting);
+        var previousSlim = EditorPrefs.GetBool(slim);
         try
         {
             EditorPrefs.SetBool(setting, true);
+            EditorPrefs.SetBool(slim, false);
             var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
             {
                 scenes = new[] { ScenePath },
@@ -70,7 +77,13 @@ public static class CsayPlayer验证构建
                 throw new BuildFailedException("Csay 验收 Player 构建失败：" + report.summary.result);
             Debug.Log("CSAY_PLAYER_BUILD_OK");
         }
-        finally { EditorPrefs.DeleteKey(setting); }
+        finally
+        {
+            if (hadSetting) EditorPrefs.SetBool(setting, previous);
+            else EditorPrefs.DeleteKey(setting);
+            if (hadSlim) EditorPrefs.SetBool(slim, previousSlim);
+            else EditorPrefs.DeleteKey(slim);
+        }
     }
 
     private static TextAsset Asset(string file) => AssetDatabase.LoadAssetAtPath<TextAsset>("Assets/" + file)

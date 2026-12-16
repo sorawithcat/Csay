@@ -2,6 +2,7 @@
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { execFile, execFileSync } from 'node:child_process'
 import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -83,7 +84,10 @@ function entryNames(text) {
 }
 
 export async function createAndVerifyPackage(zipPath, stage) {
-  const expected = packageFiles(stage, true)
+  return archiveStage(zipPath, stage, packageFiles(stage, true))
+}
+
+async function archiveStage(zipPath, stage, expected) {
   const adaptive = expected.some(file =>
     packedAsset.test(file) && statSync(join(stage, file), { throwIfNoEntry: false })?.size >= 131072)
   let stdout
@@ -96,11 +100,35 @@ export async function createAndVerifyPackage(zipPath, stage) {
   return verifyEntries(expected, entryNames(stdout))
 }
 
+// 只和暂存目录比对 ZIP 无法发现暂存时漏掉的新模块。
+export function verifyToolchainFiles(files, windows = false) {
+  const root = fileURLToPath(new URL('../', import.meta.url))
+  const directories = ['src', 'tools', 'docs', 'examples']
+  const required = ['package.json']
+  if (windows) {
+    directories.push('editors/Unity/UPM~/Runtime', 'selfhost', 'tests')
+    required.push('install.ps1', 'uninstall.ps1', 'csay.bat', '编辑器.bat', '安装Csay.bat', '卸载Csay.bat',
+      '接入Unity.bat', 'editors/Unity/CsayImporter.cs', '项目.csayproj', 'README.md', 'LICENSE', 'tsconfig.json')
+  }
+  for (const folder of directories) {
+    for (const file of packageFiles(join(root, folder))) {
+      if (!/(^|\/)(?:\.[^/]+|node_modules|build|dist|release)(?:\/|$)/.test(file)) required.push(folder + '/' + file)
+    }
+  }
+  const staged = new Set(files)
+  const missing = required.filter(path => !staged.has(path))
+  if (missing.length) throw new Error('暂存目录缺少发行文件：' + missing.join('、'))
+}
+
 export function createAndVerifyWindowsInstaller(zipPath, stage) {
+  const expected = packageFiles(stage, true)
+  verifyToolchainFiles(expected, true)
   const file = join(stage, 'package.json')
   const manifest = JSON.parse(readFileSync(file, 'utf8'))
+  const current = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  if (manifest.version !== current.version) throw new Error('暂存目录与源码版本不一致。')
   writeFileSync(file, JSON.stringify({ ...manifest, name: 'csay' }, null, 2) + '\n')
-  return createAndVerifyPackage(zipPath, stage)
+  return archiveStage(zipPath, stage, expected)
 }
 
 export function packageFiles(root, rejectLinks = false) {

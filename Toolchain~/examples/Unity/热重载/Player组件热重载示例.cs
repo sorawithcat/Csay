@@ -9,20 +9,21 @@ public sealed class Player组件热重载示例 : MonoBehaviour
     [SerializeField] private Transform movingObject = null;
     private CsayHotBehaviour logic;
     private string source;
-    private string sourcePath;
     private string status;
-    private bool compiling;
+    private int revision;
     private bool compilerAvailable;
     private Vector2 scroll;
     private Vector3 origin;
 
-    private void Awake()
+    private void Start()
     {
         logic = GetComponent<CsayHotBehaviour>();
         compilerAvailable = CsayHotBehaviour.IsSupported && CsayPlayerCompiler.IsAvailable;
         if (!compilerAvailable) status = "游戏内编译需要随包编译器和 Windows 桌面 CoreCLR Player。";
-        sourcePath = Path.Combine(Application.persistentDataPath, "Csay", "热重载计数.csay");
-        try { source = File.Exists(sourcePath) ? File.ReadAllText(sourcePath) : initialSource?.text ?? ""; }
+        else status = CsayPlayerCompiler.HasBundledRoslyn
+            ? "已携带 C# 编译器，修改代码后点击「保存并编译」。"
+            : "精简编译器需要本机安装与 Player 匹配的 .NET SDK。";
+        try { source = File.Exists(logic.SourcePath) ? File.ReadAllText(logic.SourcePath) : initialSource?.text ?? ""; }
         catch (IOException ex) { status = ex.Message; }
         if (movingObject != null) origin = movingObject.localPosition;
     }
@@ -35,22 +36,32 @@ public sealed class Player组件热重载示例 : MonoBehaviour
 
     private async void Compile()
     {
-        compiling = true;
+        var request = ++revision;
         status = "正在编译…";
         try
         {
-            var result = await logic.CompileSourceAsync(sourcePath, source);
-            if (this != null) status = result.Success ? "编译完成。" : result.Output;
+            var result = await logic.CompileSourceAsync(source);
+            if (this == null || revision != request) return;
+            if (result.Success) await logic.WaitForCsayAsync();
+            if (this != null && revision == request)
+            {
+                var action = result.Reused ? "复用已有模块" : "编译完成";
+                status = result.Success ? $"{action}，耗时 {result.ElapsedMilliseconds:F1} 毫秒。" : result.Output;
+            }
         }
-        finally { compiling = false; }
+        catch (System.Exception ex)
+        {
+            if (this != null && revision == request) status = ex.Message;
+        }
     }
 
     private void OnGUI()
     {
+        if (logic == null) return;
         GUILayout.BeginArea(new Rect(20, 20, Mathf.Min(680, Screen.width - 40), Screen.height - 40));
         scroll = GUILayout.BeginScrollView(scroll);
         source = GUILayout.TextArea(source ?? "", GUILayout.MinHeight(210));
-        GUI.enabled = !compiling && compilerAvailable;
+        GUI.enabled = compilerAvailable;
         if (GUILayout.Button("保存并编译")) Compile();
         GUI.enabled = logic.IsReady;
         if (GUILayout.Button("增加次数")) logic.TryInvoke("增加", out _);

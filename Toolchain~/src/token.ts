@@ -32,7 +32,7 @@ export const KEYWORDS = new Set<string>([
  * 「值」只在属性的 写 { } 里代表被赋的新值（对应 C# 的 value）。
  * 中文里「值」太常用了，做成保留字会逼用户改变量名。
  */
-export const CONTEXTUAL_KEYWORDS = new Set<string>(['值'])
+export const CONTEXTUAL_KEYWORDS = new Set<string>(['值', '异步', '等待', '且', '或'])
 
 export type TokenKind =
   | 'keyword'   // 保留字

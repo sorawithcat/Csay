@@ -17,22 +17,69 @@ function setProblemVisibility(type, visible) {
   renderProblems();
 }
 
-function editorSourceBuffers(except) {
+function editorSourceBuffers(except, references, scope) {
   var buffers = Object.create(null);
   TABS.forEach(function (t) {
-    if (t !== except && t.dirty && !t.preview) buffers[t.path] = t.doc.getValue();
+    if (t === except || !t.dirty || t.preview || (scope && !under(t.path, scope))) return;
+    var checked = t.checkedDocument;
+    if (references && checked && checked.path === t.path && checked.text.length >= 512 && t.doc.isClean(checked.generation)) {
+      references.push(checked);
+    } else buffers[t.path] = t.doc.getValue();
   });
   return buffers;
 }
 
-async function requestSourceCheck(t, text, buffers, signal) {
-  var response = await fetch('/api/check', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file: t.path, text: text, buffers: buffers }), signal: signal
-  });
-  var data = await response.json();
-  if (!response.ok || data.error) throw new Error(data.error || '未收到诊断结果。');
-  return data;
+// 按 UTF-16 偏移比较最终文档，覆盖输入法、撤销以及一次操作里的多处替换。
+function editorTextEdit(before, after) {
+  var start = 0, end = before.length, last = after.length;
+  var limit = Math.min(end, last);
+  while (start + 1024 <= limit && after.slice(start, start + 1024) === before.slice(start, start + 1024)) start += 1024;
+  while (start < limit && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  while (end - start >= 1024 && last - start >= 1024 && after.slice(last - 1024, last) === before.slice(end - 1024, end)) {
+    end -= 1024;
+    last -= 1024;
+  }
+  while (end > start && last > start && before.charCodeAt(end - 1) === after.charCodeAt(last - 1)) {
+    end--;
+    last--;
+  }
+  return { start, end, insert: after.slice(start, last) };
+}
+
+async function requestSourceCheck(t, text, signal) {
+  return requestEditorSource(t, text, signal, '/api/check');
+}
+
+async function requestEditorSource(t, text, signal, endpoint, position, workspace, rename) {
+  var prior = t.checkedDocument;
+  var references = [];
+  var buffers = editorSourceBuffers(t, references, rename && workspace);
+  var body = { file: t.path, buffers, position, workspace, documentVersion: prior?.version || '', ...rename };
+  if (endpoint === '/api/check') {
+    body.sourceVersion = t.sourceContext?.version || '';
+    if (prior?.variableVersion && prior.path === t.path) body.variableVersion = prior.variableVersion;
+  }
+  if (references.length) body.bufferVersions = Object.fromEntries(references.map(item => [item.path, item.version]));
+  if (prior && prior.path === t.path && text.length >= 512) body.edit = prior.text === text
+    ? { start: 0, end: 0, insert: '' } : editorTextEdit(prior.text, text);
+  else body.text = text;
+  for (;;) {
+    var response = await fetch(endpoint, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: signal
+    });
+    var data = await response.json();
+    if (response.status === 409 && data.needText && (body.edit || body.bufferVersions)) {
+      for (var ref of references) buffers[ref.path] = ref.text;
+      delete body.bufferVersions;
+      delete body.edit;
+      body.text = text;
+      body.documentVersion = '';
+      continue;
+    }
+    if (!response.ok || data.error) throw new Error(data.error || '未收到编辑器服务的结果。');
+    return data;
+  }
 }
 
 function selectProblemTab(t) {
@@ -52,6 +99,8 @@ function clearProblemMarks(t) {
 
 function scheduleCheck(t) {
   if (!t || t.preview) return;
+  var editor = t.doc.getEditor();
+  if (editor) clearSymbolHighlights(editor);
   clearTimeout(t.checkTimer);
   t.checkRequest?.abort();
   var revision = t.checkRevision = (t.checkRevision || 0) + 1;
@@ -60,8 +109,11 @@ function scheduleCheck(t) {
     t.problems = { state: 'pending' };
     if (problemTab === t) renderProblems();
   }
-  var size = t.doc.indexFromPos({ line: t.doc.lastLine(), ch: Infinity });
-  t.checkTimer = setTimeout(function () { checkSourceTab(t, revision); }, size > 100000 ? 1200 : 350);
+  var size = t.docSize;
+  var delay = t.checkedDocument?.variableVersion
+    ? Math.min(350, Math.max(16, t.checkDuration))
+    : Math.max(40, Math.min(350, Math.max(size / 1500, t.checkDuration || 0)));
+  t.checkTimer = setTimeout(function () { checkSourceTab(t, revision); }, delay);
 }
 
 function queueEditorSourceCheck(t) {
@@ -81,11 +133,11 @@ function recheckDependencies(path, except, includeChildren) {
 }
 
 async function checkSourceTab(t, revision) {
-  if (!TABS.includes(t) || t.preview) return;
+  if (!TABS.includes(t) || t.preview || t.checkRevision !== revision) return;
+  var started = performance.now();
   var request = t.checkRequest = new AbortController();
   var path = t.path;
   var text = t.doc.getValue();
-  var buffers = editorSourceBuffers(t);
   var versions = new Map(TABS.filter(function (tab) { return tab !== t && !tab.preview; }).map(function (tab) {
     return [editorPathKey(tab.path), { tab: tab, generation: tab.doc.changeGeneration(), dirty: tab.dirty }];
   }));
@@ -93,9 +145,10 @@ async function checkSourceTab(t, revision) {
     return !request.signal.aborted && t.checkRevision === revision && t.path === path && !t.preview && TABS.includes(t);
   }
   try {
-    var data = await requestSourceCheck(t, text, buffers, request.signal);
+    var data = await requestSourceCheck(t, text, request.signal);
     if (!isCurrent()) return;
-    t.unitySource = data.unitySource;
+    var duration = performance.now() - started;
+    t.checkDuration = t.checkedDocument ? duration : Math.min(40, duration);
     t.checkFiles = new Set((data.files || []).map(editorPathKey));
     var changedDependency = TABS.some(function (tab) {
       if (tab === t || tab.preview || !t.checkFiles.has(editorPathKey(tab.path))) return false;
@@ -106,16 +159,29 @@ async function checkSourceTab(t, revision) {
       return entry.dirty && t.checkFiles.has(file) && !TABS.includes(entry.tab);
     });
     if (changedDependency || closedDependency) { scheduleCheck(t); return; }
-    var completionKey = Array.from(t.checkFiles).filter(function (file) { return file !== editorPathKey(path); }).map(function (file) {
-      var entry = versions.get(file);
-      return [file, entry?.generation, entry?.dirty];
-    });
-    var nextCompletionKey = JSON.stringify(completionKey);
-    if (t.completionDependencyKey !== nextCompletionKey) {
-      t.completionDependencyKey = nextCompletionKey;
-      if (completionKey.length || t.sourceContext?.files.length) refreshWorkspaceSources(t);
+    t.diskInputs = data.diskInputs || [];
+    t.unitySource = data.unitySource;
+    if (t.unitySource && typeof UNITY_FUNCTIONS === 'undefined') loadUnityHints();
+    // 语法未闭合时只保留上次有效表作为同步基准，补全和悬浮仍按当前正文计算。
+    var prior = t.checkedDocument?.path === path ? t.checkedDocument : null;
+    var variables = data.variableEdit === undefined
+      ? data.variables && new CsayVariableRows(data.variables)
+      : prior.rows.updated(data.variableEdit);
+    var generation = t.doc.changeGeneration();
+    t.checkedDocument = data.documentVersion && {
+      path, text, generation, version: data.documentVersion,
+      rows: variables || prior?.rows, variableVersion: data.variableVersion || prior?.variableVersion
+    };
+    t.checkedVariables = variables && { generation, values: variables };
+    if (data.sources) t.sourceContext = editorSourceContext(data.sources, t.sourceContext);
+    var editor = t.doc.getEditor();
+    if (data.sources && editor?.state.csaySignature?.tip && editor.state.csaySignature.revision !== revision) {
+      hideCallSignature(editor);
+      showCallSignature(editor, false);
     }
+    if (data.sources || t.checkedVariables) refreshCsayHintSources(editor);
     publishProblems(t, data.diags);
+    if (editor) scheduleSymbolHighlights(editor);
   } catch (error) {
     if (!isCurrent()) return;
     t.problems = { state: 'failed', error: error.message };
@@ -345,7 +411,7 @@ async function applyProblemFix(file, diagnostic) {
     if (!t || t.readOnly) return;
     var path = t.path;
     var text = t.doc.getValue();
-    var checked = await requestSourceCheck(t, text, editorSourceBuffers(t));
+    var checked = await requestSourceCheck(t, text);
     var fresh = checked.diags.find(function (entry) {
       return entry.quickFix && editorPathKey(problemFile(t, entry)) === editorPathKey(path)
         && entry.line === diagnostic.line && entry.col === diagnostic.col && entry.message === diagnostic.message;

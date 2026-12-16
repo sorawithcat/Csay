@@ -2,7 +2,9 @@
 // 容器、返回值或未知调用里。只用于抑制明显安全的区域调用警告，不追求精确。
 
 import type { CompilationUnit, Decl, Expr, Stmt } from './ast.ts'
+import { patternBinding } from './ast.ts'
 import { BUILTIN_NAMES } from './stdlib.ts'
+import { bodyVersion } from './source-cache.ts'
 
 interface FnInfo {
   name: string
@@ -13,6 +15,14 @@ interface FnInfo {
 type AliasMap = Map<string, Set<number>>
 type Effects = Map<string, Set<number>>
 
+type LocalEffects = {
+  direct?: Set<number>
+  forwards?: { callee: string; argument: number; parameter: number }[]
+}
+
+const localEffects = new WeakMap<object, LocalEffects>()
+const noNestedFunctions = new WeakSet<object>()
+
 interface EscapeFact {
   parameter: number
   summary: Set<number>
@@ -20,9 +30,9 @@ interface EscapeFact {
   callers?: { position: number; parameter: number }[]
 }
 
-function collectFuncs(decls: Decl[], stmts: Stmt[], out: FnInfo[]): void {
+function collectFuncs(decls: Decl[], stmts: Stmt[], out: FnInfo[], incremental: boolean): void {
   for (const d of decls) {
-    if (d.kind === 'namespace') collectFuncs(d.decls, [], out)
+    if (d.kind === 'namespace') collectFuncs(d.decls, [], out, incremental)
     else if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface') {
       for (const m of d.members) {
         if (m.kind === 'method' && m.body !== null) out.push({ name: m.name, params: m.params.map((p) => p.name), body: m.body })
@@ -33,7 +43,11 @@ function collectFuncs(decls: Decl[], stmts: Stmt[], out: FnInfo[]): void {
   for (const s of stmts) {
     if (s.kind === 'localFunc') {
       out.push({ name: s.name, params: s.params.map((p) => p.name), body: s.body })
-      collectFuncs([], [s.body], out)
+      const key = incremental && bodyVersion(s.body)
+      if (key && noNestedFunctions.has(key)) continue
+      const count = out.length
+      collectLocalFuncs(s.body, out)
+      if (key && count === out.length) noNestedFunctions.add(key)
     } else {
       collectLocalFuncs(s, out)
     }
@@ -75,18 +89,18 @@ function aliasesOf(e: Expr, aliases: AliasMap): ReadonlySet<number> {
   }
 }
 
-function analyze(
-  fn: FnInfo, summaries: Effects,
-  onForward: (callee: string, argument: number, parameter: number) => void,
-): Set<number> | undefined {
-  let escapes: Set<number> | undefined
+function analyze(fn: FnInfo, incremental: boolean): LocalEffects {
+  const key = incremental && bodyVersion(fn.body)
+  const previous = key && localEffects.get(key)
+  if (previous) return previous
+  const result: LocalEffects = {}
   const aliases: AliasMap = new Map()
   fn.params.forEach((p, i) => aliases.set(p, new Set([i])))
 
   function mark(sources: ReadonlySet<number>): void {
     if (sources.size === 0) return
-    escapes ??= new Set()
-    for (const parameter of sources) escapes.add(parameter)
+    result.direct ??= new Set()
+    for (const parameter of sources) result.direct.add(parameter)
   }
 
   function walkExpr(e: Expr): void {
@@ -111,13 +125,10 @@ function analyze(
         e.args.forEach(walkExpr)
         const name = e.callee.kind === 'name' ? e.callee.name : e.callee.kind === 'member' ? e.callee.name : null
         if (name === null) return
-        const known = summaries.has(name)
-        if (!known && BUILTIN_NAMES.has(name)) return
-        e.args.forEach((arg, index) => {
-          const sources = aliasesOf(arg, aliases)
-          if (known) {
-            for (const parameter of sources) onForward(name, index, parameter)
-          } else mark(sources)
+        e.args.forEach((arg, argument) => {
+          for (const parameter of aliasesOf(arg, aliases)) {
+            (result.forwards ??= []).push({ callee: name, argument, parameter })
+          }
         })
         return
       }
@@ -140,7 +151,12 @@ function analyze(
       case 'if': {
         walkExpr(s.cond)
         const before = new Map(aliases)
-        walkStmt(s.then)
+        const binding = patternBinding(s.then)
+        if (binding && s.then.kind === 'block' && s.cond.kind === 'binary') {
+          aliases.set(binding.name, new Set(aliasesOf(s.cond.left, aliases)))
+          for (const statement of s.then.stmts.slice(1)) walkStmt(statement)
+          aliases.delete(binding.name)
+        } else walkStmt(s.then)
         const thenMap = new Map(aliases)
         aliases.clear(); mergeInto(aliases, before)
         if (s.els !== null) walkStmt(s.els)
@@ -193,12 +209,13 @@ function analyze(
   }
 
   walkStmt(fn.body)
-  return escapes
+  if (key) localEffects.set(key, result)
+  return result
 }
 
-export function collectRegionEffects(unit: CompilationUnit): Effects {
+export function collectRegionEffects(unit: CompilationUnit, incremental = false): Effects {
   const funcs: FnInfo[] = []
-  collectFuncs(unit.decls, unit.stmts, funcs)
+  collectFuncs(unit.decls, unit.stmts, funcs, incremental)
   const summaries: Effects = new Map()
   for (const fn of funcs) if (!summaries.has(fn.name)) summaries.set(fn.name, new Set())
   const byName = new Map<string, (EscapeFact | undefined)[]>()
@@ -221,11 +238,17 @@ export function collectRegionEffects(unit: CompilationUnit): Effects {
   // 局部别名只取决于函数体。扫描一次，记录实参逃逸会传到哪些形参。
   funcs.forEach((fn, position) => {
     if (fn.params.length === 0) return
-    const direct = analyze(fn, summaries, (callee, argument, parameter) => {
+    const { direct, forwards } = analyze(fn, incremental)
+    // 可见函数会随引入关系和私有作用域变化，只复用转发关系，重新判断目标。
+    if (forwards) for (const { callee, argument, parameter } of forwards) {
+      if (!summaries.has(callee)) {
+        if (!BUILTIN_NAMES.has(callee)) publish(effectOf(fn.name, parameter), position)
+        continue
+      }
       const effect = effectOf(callee, argument)
       const callers = effect.callers ??= []
       callers.push({ position, parameter })
-    })
+    }
     if (direct) for (const parameter of direct) publish(effectOf(fn.name, parameter), position)
   })
 

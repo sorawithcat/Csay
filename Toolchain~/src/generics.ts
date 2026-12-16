@@ -1,34 +1,16 @@
-// 自定义泛型：编译期单态化。只支持类型参数写在类/结构/接口上，使用时显式给类型实参。
+// 按显式给出或已推断的类型实参展开泛型类、结构和接口。
 // 例如 类 盒子<T> 与 盒子<整数> 会生成一个独立的 盒子_整数 类型。
 
 import type {
   CompilationUnit, Decl, TypeRef, Expr, Stmt, Member, Accessor, Param,
 } from './ast.ts'
+import { mangle, typeKey } from './generic-infer.ts'
 
 type GenericDecl = Extract<Decl, { kind: 'class' | 'struct' | 'interface' }>
 type TypeEnv = Map<string, TypeRef>
 
 function named(name: string, line: number, col: number): TypeRef {
   return { kind: 'named', name, typeArgs: [], line, col }
-}
-
-function typeKey(t: TypeRef): string {
-  if (t.kind === 'array') return `${typeKey(t.elem)}[]`
-  if (t.typeArgs.length === 0) return t.name
-  return `${t.name}<${t.typeArgs.map(typeKey).join(',')}>`
-}
-
-function mangle(t: TypeRef): string {
-  if (t.kind === 'array') return `${mangle(t.elem)}_数组`
-  const base = t.name.replace(/\./g, '_')
-  if (t.typeArgs.length === 0) return base
-  return `${base}_${t.typeArgs.map(mangle).join('_')}`
-}
-
-function cloneType(t: TypeRef): TypeRef {
-  return t.kind === 'array'
-    ? { ...t, elem: cloneType(t.elem) }
-    : { ...t, typeArgs: t.typeArgs.map(cloneType) }
 }
 
 export function expandGenerics(unit: CompilationUnit): CompilationUnit {
@@ -50,11 +32,11 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
     for (const d of decls) {
       if (d.kind === 'namespace') collectBases(d.decls)
       else if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface') {
-        baseNames.set(d.name, d.bases.map((b) => b.name))
+        baseNames.set(d.name, d.bases.flatMap(b => b.kind === 'named' ? [b.name] : []))
       }
     }
   }
-  collectBases(unit.decls)
+  const constraints: { actual: TypeRef; expected: TypeRef; param: string }[] = []
 
   function satisfies(actual: TypeRef, constraint: TypeRef, seen: Set<string> = new Set()): boolean {
     if (typeKey(actual) === typeKey(constraint)) return true
@@ -70,7 +52,7 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
   const order: GenericDecl[] = []
   const usedNames = new Set<string>()
   for (const d of unit.decls) {
-    if (d.kind !== 'namespace' && d.typeParams === undefined) usedNames.add(d.name)
+    if (d.kind !== 'namespace' && !('typeParams' in d && d.typeParams?.length)) usedNames.add(d.name)
   }
 
   function rewriteType(t: TypeRef, env: TypeEnv = new Map()): TypeRef {
@@ -82,13 +64,6 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
       if (args.length !== (tpl.typeParams?.length ?? 0)) {
         throw new Error(`泛型「${t.name}」需要 ${tpl.typeParams?.length ?? 0} 个类型参数`)
       }
-      ;(tpl.typeParams ?? []).forEach((p, i) => {
-        for (const constraint of tpl.typeConstraints?.[p] ?? []) {
-          if (!satisfies(args[i], constraint)) {
-            throw new Error(`类型实参「${typeKey(args[i])}」不满足泛型参数「${p}」的约束「${typeKey(constraint)}」`)
-          }
-        }
-      })
       const key = `${tpl.name}<${args.map(typeKey).join(',')}>`
       let decl = made.get(key)
       if (decl === undefined) {
@@ -113,6 +88,12 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
     decl.name = name
     decl.typeParams = []
     decl.typeConstraints = undefined
+    // 基类也可能是稍后才生成的实例。先绑定本次实参，等所有基类都有具体名称再比较。
+    for (const [i, param] of (tpl.typeParams ?? []).entries()) {
+      for (const constraint of tpl.typeConstraints?.[param] ?? []) {
+        constraints.push({ actual: args[i], expected: rewriteType(constraint, env), param })
+      }
+    }
     decl.bases = decl.bases.map((b) => rewriteType(b, env))
     for (const m of decl.members) {
       if (m.kind === 'ctor' && m.name === tpl.name) m.name = name
@@ -167,6 +148,9 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
 
   function rewriteExpr(e: Expr, env: TypeEnv): void {
     switch (e.kind) {
+      case 'name':
+        if (e.testType) e.testType = rewriteType(e.testType, env)
+        return
       case 'string':
         for (const seg of e.segs) if (seg.kind === 'expr') rewriteExpr(seg.expr, env)
         return
@@ -175,6 +159,10 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
       case 'assign': rewriteExpr(e.target, env); rewriteExpr(e.value, env); return
       case 'cond': rewriteExpr(e.cond, env); rewriteExpr(e.then, env); rewriteExpr(e.else, env); return
       case 'call':
+        if (e.callee.kind === 'member' && e.callee.boundMember?.interfaceType) {
+          const owner = rewriteType(e.callee.boundMember.interfaceType, env)
+          if (owner.kind === 'named') e.methodOwner = owner.name
+        }
         rewriteExpr(e.callee, env)
         e.args.forEach((x) => rewriteExpr(x, env))
         if (e.listQuery && e.typeArgs !== undefined) e.typeArgs = e.typeArgs.map((t) => rewriteType(t, env))
@@ -254,5 +242,12 @@ export function expandGenerics(unit: CompilationUnit): CompilationUnit {
   unit.stmts.forEach((s) => rewriteTypeRefsInStmt(s, new Map()))
   unit.decls = unit.decls.map(rewriteDecl).filter((x): x is Decl => x !== null)
   for (const d of order) unit.decls.push(d)
+  if (constraints.length) {
+    collectBases(unit.decls)
+    for (const { actual, expected, param } of constraints) {
+      if (!satisfies(actual, expected))
+        throw new Error(`类型实参「${typeKey(actual)}」不满足泛型参数「${param}」的约束「${typeKey(expected)}」`)
+    }
+  }
   return unit
 }
