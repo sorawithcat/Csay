@@ -2,14 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 
 namespace Csay.Unity
 {
     [AddComponentMenu("Csay/可热重载组件")]
-    [DisallowMultipleComponent]
-    public sealed class CsayHotBehaviour : MonoBehaviour
+    public class CsayHotBehaviour : MonoBehaviour
     {
         [SerializeField] private string moduleName = "热重载计数";
         [SerializeField] private TextAsset initialModule = null;
@@ -19,31 +19,29 @@ namespace Csay.Unity
         {
             public readonly byte[] Bytes;
             public readonly object Instance;
+            public string Failure;
             public readonly Dictionary<string, MethodInfo> Methods;
             public readonly Dictionary<string, Action<float>> Messages;
             public readonly HashSet<string> PendingFrames;
-            private readonly Action closeFiles;
-            private readonly Action unload;
+            private readonly CsayComponentModule.Image image;
 
-            public Version(byte[] bytes)
+            public Version(byte[] bytes, CsayComponentModule.Image image)
             {
                 Bytes = bytes;
-                var assembly = CsayHotAssembly.OpenImage(bytes, out unload);
+                this.image = image;
                 try
                 {
-                    closeFiles = CsayHotAssembly.FileCleanup(assembly);
-                    var marker = CsayHotAssembly.ReadEntry(assembly).GetMethod("CsayHotComponentType", Type.EmptyTypes);
-                    var type = marker?.Invoke(null, null) as Type;
-                    if (type == null || type.Assembly != assembly || !type.IsClass || type.IsAbstract)
-                        throw new FormatException("请使用 .csaycomponent.dll 格式的 Csay 组件。");
+                    var type = image.Type;
+                    if (typeof(MonoBehaviour).IsAssignableFrom(type))
+                        throw new FormatException("请使用游戏对象的 AddCsay 方法直接挂载 MonoBehaviour。");
                     Methods = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
                     Messages = new Dictionary<string, Action<float>>(StringComparer.Ordinal);
                     PendingFrames = new HashSet<string>(StringComparer.Ordinal);
                     Instance = Activator.CreateInstance(type);
-                    foreach (var method in type.GetMethods(BindingFlags.Instance | BindingFlags.Public))
+                    foreach (var method in type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
                     {
-                        if (method.DeclaringType?.Assembly != assembly || method.IsSpecialName || method.ContainsGenericParameters) continue;
-                        if (!Methods.TryAdd(method.Name, method))
+                        if (method.DeclaringType?.Assembly != type.Assembly || method.IsSpecialName || method.ContainsGenericParameters) continue;
+                        if (method.IsPublic && !Methods.TryAdd(method.Name, method))
                             throw new FormatException($"热重载组件的方法「{method.Name}」必须使用唯一名称。");
                         if (method.Name == "唤醒" || method.Name == "启用" || method.Name == "启动" ||
                             method.Name == "禁用" || method.Name == "销毁" || method.Name == "重载后" ||
@@ -66,8 +64,7 @@ namespace Csay.Unity
                 }
                 catch
                 {
-                    try { closeFiles?.Invoke(); }
-                    finally { unload(); }
+                    image.Dispose();
                     throw;
                 }
             }
@@ -79,38 +76,42 @@ namespace Csay.Unity
 
             private static bool IsFrameMessage(string name) => name == "更新" || name == "固定更新" || name == "晚更新";
 
-            public void Dispose()
-            {
-                try { closeFiles(); }
-                finally { unload(); }
-            }
+            public void Dispose() => image.Dispose();
         }
 
         private Version current;
         private Version previous;
+        private bool previousPending;
+        private bool previousStarted;
+        private bool previousEnabled;
         private bool candidatePending;
         private bool restoringAtStartup;
         private bool enabledInScene;
         private bool started;
-        private bool compiling;
         private double nextPoll;
         private double nextRecoveryWrite;
-        private (DateTime Modified, long Length)? seenFile;
-        private (DateTime Modified, long Length)? seenDiagnostic;
+        private CsayModuleFiles files;
+        private long revision;
+        private long reloadRequest;
+        private long manualRequest;
+        private int compiling;
         private byte[] seenContents;
         private byte[] initialPayload;
         private byte[] lastGoodPayload;
         private string error;
         private string compilerError;
+        private string fileError;
         private string recoveryError;
         private bool destroyed;
 
         public static bool IsSupported => CsayHotAssembly.IsSupported;
         public bool IsReady => current != null;
+        public string ModuleName => moduleName;
         public string ModulePath { get; private set; }
-        public string LastError => compilerError ?? error ?? recoveryError;
+        public string SourcePath => ModulePath == null ? null : Path.Combine(Path.GetDirectoryName(ModulePath), moduleName + ".csay");
+        public string LastError => compilerError ?? fileError ?? error ?? recoveryError;
 
-        private void Awake()
+        protected virtual void Awake()
         {
             if (!IsSupported) { Report("组件热重载需要 Unity 7 或更新版的桌面 CoreCLR Player。"); return; }
             if (string.IsNullOrWhiteSpace(moduleName) || moduleName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
@@ -125,18 +126,18 @@ namespace Csay.Unity
             Debug.Log($"Csay 热重载组件文件：{ModulePath}", this);
         }
 
-        private void OnEnable() { enabledInScene = true; Message("启用"); }
-        private void Start()
+        protected void OnEnable() { enabledInScene = true; Message("启用"); }
+        protected void Start()
         {
             started = true;
             Message("启动");
             Confirm();
         }
-        private void OnDisable() { enabledInScene = false; Message("禁用"); SaveRecoveryModule(); }
-        private void FixedUpdate() => Message("固定更新", Time.fixedDeltaTime);
-        private void LateUpdate() => Message("晚更新", Time.deltaTime);
+        protected void OnDisable() { enabledInScene = false; Message("禁用"); SaveRecoveryModule(); }
+        protected void FixedUpdate() => Message("固定更新", Time.fixedDeltaTime);
+        protected void LateUpdate() => Message("晚更新", Time.deltaTime);
 
-        private void Update()
+        protected void Update()
         {
             if (restoringAtStartup)
             {
@@ -145,40 +146,108 @@ namespace Csay.Unity
                 if (restoringAtStartup) Confirm(startupFrame: true);
                 return;
             }
-            if (Time.realtimeSinceStartupAsDouble >= nextPoll)
-            {
-                nextPoll = Time.realtimeSinceStartupAsDouble + Mathf.Max(0.1f, pollSeconds);
-                ReloadFromDisk();
-            }
+            // 编译器先写 DLL，异步结果稍后才回到主线程。不能让轮询抢先应用尚未核对的结果。
+            if (compiling == 0 && Time.realtimeSinceStartupAsDouble >= nextPoll) Poll(false);
             Message("更新", Time.deltaTime);
+            // 只有业务方法的版本也必须在第一帧释放旧程序集。
+            if (candidatePending) Confirm();
         }
 
-        private void OnDestroy()
+        protected void OnDestroy()
         {
             destroyed = true;
             Message("销毁");
             Release(current);
             Release(previous);
             current = previous = null;
+            files?.Release();
+            files = null;
+        }
+
+        internal void BindModule(CsayComponentModule module)
+        {
+            moduleName = module.Name;
+            ModulePath = module.ModulePath;
+            initialPayload = module.Bytes;
+        }
+
+        internal void ActivateModule(CsayComponentModule.Image image = null)
+        {
+            if (!Replace(initialPayload, image: image))
+            {
+                enabled = false;
+                Destroy(this);
+                return;
+            }
+            nextPoll = Time.realtimeSinceStartupAsDouble + Mathf.Max(0.1f, pollSeconds);
         }
 
         public bool ReloadFromDisk()
         {
+            manualRequest = ++reloadRequest;
+            return Poll(true);
+        }
+
+        internal async Task<MonoBehaviour> ReloadSourceAsync(string source, CancellationToken cancellation)
+        {
+            if (destroyed || ModulePath == null || restoringAtStartup)
+                throw new InvalidOperationException("Csay 组件尚未就绪。");
+            var request = ++reloadRequest;
+            CsayComponentModule module;
+            compiling++;
+            try { module = await CsayComponentModule.CompileAsync(SourcePath, source, cancellation); }
+            finally { compiling--; }
+            if (request != reloadRequest)
+            {
+                if (manualRequest == reloadRequest) seenContents = module.Bytes;
+                throw new OperationCanceledException("编译期间该组件已收到更新的换版请求。");
+            }
+            cancellation.ThrowIfCancellationRequested();
+            ApplyModule(module);
+            return await WaitForFrame(cancellation);
+        }
+
+        internal void ReloadModule(CsayComponentModule module)
+        {
+            manualRequest = ++reloadRequest;
+            ApplyModule(module);
+        }
+
+        private void ApplyModule(CsayComponentModule module)
+        {
+            if (destroyed || ModulePath == null || restoringAtStartup)
+                throw new InvalidOperationException("Csay 组件尚未就绪。");
+            if (current == null && !isActiveAndEnabled && !started)
+            {
+                // 从未激活的动态组件尚无可迁移实例，留待首次 Awake 创建。
+                initialPayload = module.Bytes;
+                return;
+            }
+            if (!Replace(module.Bytes, retry: true) && error != null) throw new InvalidOperationException(error);
+        }
+
+        private bool Poll(bool force, bool observeOnly = false)
+        {
             if (ModulePath == null || destroyed || restoringAtStartup) return false;
+            files ??= CsayModuleFiles.Acquire(ModulePath);
             SaveRecoveryModule();
             try
             {
-                if (CsayHotScript.ReadChanged(ModulePath + ".error.txt", 4 * 1024 * 1024, ref seenDiagnostic, out var diagnostic))
+                files.Poll(CsayHotAssembly.MaximumBytes, pollSeconds, force, ref nextPoll);
+                fileError = null;
+                if (compilerError != files.Diagnostic)
                 {
-                    compilerError = diagnostic == null ? null : CsayHotScript.ReadText(diagnostic);
+                    compilerError = files.Diagnostic;
                     if (compilerError != null) Debug.LogError(compilerError, this);
                 }
-                return CsayHotScript.ReadChanged(ModulePath, CsayHotAssembly.MaximumBytes, ref seenFile, out var bytes) &&
-                    bytes != null && Replace(bytes);
+                if (!force && revision == files.Revision) return false;
+                revision = files.Revision;
+                return !observeOnly && files.Contents != null && Replace(files.Contents, retry: force);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is FormatException)
             {
-                Report(ex.Message);
+                if (fileError != ex.Message) Debug.LogError(ex.Message, this);
+                fileError = ex.Message;
                 return false;
             }
         }
@@ -208,7 +277,8 @@ namespace Csay.Unity
                 current.Bytes == initialPayload || Time.realtimeSinceStartupAsDouble < nextRecoveryWrite) return;
             try
             {
-                CsayHotScript.WriteRecoveryModule(ModulePath + ".last-good", current.Bytes);
+                files ??= CsayModuleFiles.Acquire(ModulePath);
+                files.SaveRecovery(current.Bytes);
                 lastGoodPayload = current.Bytes;
                 recoveryError = null;
             }
@@ -225,14 +295,20 @@ namespace Csay.Unity
             recoveryError = message;
         }
 
-        private bool Replace(byte[] bytes, bool validateOnFrames = true)
+        private bool Replace(byte[] bytes, bool validateOnFrames = true, CsayComponentModule.Image image = null, bool retry = false)
         {
-            if (seenContents != null && seenContents.AsSpan().SequenceEqual(bytes)) return false;
+            // 自动检查跳过已取消或已失败的版本，手动换版允许重试。
+            if (!retry && seenContents != null && seenContents.AsSpan().SequenceEqual(bytes)) return false;
             seenContents = bytes;
+            if (current != null && current.Bytes.AsSpan().SequenceEqual(bytes))
+            {
+                error = null;
+                return false;
+            }
             Version next = null;
             try
             {
-                next = new Version(bytes);
+                next = new Version(bytes, image ?? new CsayComponentModule.Image(bytes));
                 if (current == null)
                 {
                     next.Message("唤醒");
@@ -254,8 +330,15 @@ namespace Csay.Unity
                 Report("Csay 组件换版失败。" + (ex.InnerException ?? ex));
                 return false;
             }
-            if (candidatePending) Release(current);
-            else previous = current;
+            // 首次挂载也需要首帧验证。连续换版只淘汰中间候选，保留最早的可回退实例。
+            if (previous != null) Release(current);
+            else if (current != null)
+            {
+                previous = current;
+                previousPending = candidatePending;
+                previousStarted = started;
+                previousEnabled = enabledInScene;
+            }
             current = next;
             candidatePending = validateOnFrames;
             error = null;
@@ -264,10 +347,10 @@ namespace Csay.Unity
 
         private void Message(string name, float frame = 0)
         {
-            if (current == null || !current.Messages.ContainsKey(name)) return;
+            if (current == null || !current.Messages.TryGetValue(name, out var callback)) return;
             try
             {
-                current.Message(name, frame);
+                callback(frame);
                 if (candidatePending)
                 {
                     current.PendingFrames.Remove(name);
@@ -298,20 +381,62 @@ namespace Csay.Unity
             catch (TargetParameterCountException ex) { Report(ex.Message); return false; }
         }
 
-        public async Task<CsayPlayerCompileResult> CompileSourceAsync(string sourcePath, string text)
+        public Task<CsayPlayerCompileResult> CompileSourceAsync(string text, CancellationToken cancellation = default) =>
+            Compile(SourcePath, text ?? "", cancellation);
+
+        public Task<CsayPlayerCompileResult> CompileFileAsync(CancellationToken cancellation = default) =>
+            Compile(SourcePath, null, cancellation);
+
+        public Task<CsayPlayerCompileResult> CompileSourceAsync(string sourcePath, string text) =>
+            Compile(sourcePath, text ?? "", default);
+
+        private async Task<CsayPlayerCompileResult> Compile(string sourcePath, string text, CancellationToken cancellation)
         {
             if (ModulePath == null || destroyed) return new CsayPlayerCompileResult(false, error ?? "Csay 组件尚未就绪。");
             if (restoringAtStartup) return new CsayPlayerCompileResult(false, "正在启动上次确认的 Csay 组件，请稍后再编译。");
-            if (compiling) return new CsayPlayerCompileResult(false, "这个组件正在编译。");
-            compiling = true;
+            var request = ++reloadRequest;
+            CsayPlayerCompileResult result;
+            compiling++;
             try
             {
-                var result = await CsayPlayerCompiler.CompileSourceAsync(sourcePath, text, ModulePath);
-                if (!destroyed && result.Success && !ReloadFromDisk() && LastError != null)
-                    return new CsayPlayerCompileResult(false, LastError);
-                return result;
+                result = text == null
+                    ? await CsayPlayerCompiler.CompileFileAsync(sourcePath, ModulePath, cancellation)
+                    : await CsayPlayerCompiler.CompileSourceAsync(sourcePath, text, ModulePath, cancellation);
             }
-            finally { compiling = false; }
+            finally { compiling--; }
+            if (!result.Success) return result;
+            if (request != reloadRequest)
+            {
+                if (manualRequest == reloadRequest) Poll(true, observeOnly: true);
+                return result.LoadFailed("编译期间该组件已收到更新的换版请求。");
+            }
+            if (destroyed) return result.LoadFailed("已编译，但目标组件已销毁。");
+            if (!Poll(true) && LastError != null) return result.LoadFailed(LastError);
+            return result;
+        }
+
+        internal async Task<MonoBehaviour> WaitForFrame(CancellationToken cancellation)
+        {
+            var candidate = current;
+            if (candidate == null && !destroyed && !started && !isActiveAndEnabled && initialPayload != null) return this;
+            if (candidate == null) throw new InvalidOperationException(LastError ?? "Csay 组件尚未就绪。");
+            while (candidatePending && current == candidate && !destroyed && isActiveAndEnabled && Time.timeScale > 0)
+            {
+                if (cancellation.IsCancellationRequested)
+                {
+                    if (previous != null)
+                    {
+                        RestorePrevious();
+                        ResumePrevious();
+                    }
+                    cancellation.ThrowIfCancellationRequested();
+                }
+                await Task.Yield();
+            }
+            if (candidate.Failure != null) throw new InvalidOperationException(candidate.Failure);
+            if (destroyed || current != candidate)
+                throw new OperationCanceledException("换版期间组件已销毁或被更新的请求取代。");
+            return this;
         }
 
         private void Confirm(bool startupFrame = false)
@@ -324,23 +449,56 @@ namespace Csay.Unity
             SaveRecoveryModule();
         }
 
+        private void RestorePrevious()
+        {
+            var rejected = current;
+            current = previous;
+            previous = null;
+            candidatePending = current != null && previousPending;
+            restoringAtStartup = false;
+            Release(rejected);
+        }
+
+        private void ResumePrevious()
+        {
+            if (destroyed || current == null) return;
+            // Unity 只向宿主发送一次 Start。候选接收了它时，回退的实例还没启动。
+            var restored = current;
+            try
+            {
+                if (enabledInScene != previousEnabled) restored.Message(enabledInScene ? "启用" : "禁用");
+                if (current == restored && started && !previousStarted) restored.Message("启动");
+                if (current == restored) Confirm();
+            }
+            catch (Exception ex) { HandleCallFailure(ex); }
+        }
+
         private void HandleCallFailure(Exception failure)
         {
             if (candidatePending)
             {
-                var failed = current.Bytes;
+                var failed = current;
                 var useBundled = restoringAtStartup && previous == null && initialPayload != null;
-                Release(current);
-                current = previous;
-                previous = null;
-                candidatePending = false;
-                restoringAtStartup = false;
+                var hadPrevious = previous != null;
+                RestorePrevious();
                 if (useBundled)
                 {
                     Replace(initialPayload, false);
-                    seenContents = failed;
+                    seenContents = failed.Bytes;
                 }
-                Report((current == null ? "Csay 组件未能启动。" : "已恢复上一版 Csay 组件。") + failure);
+                failed.Failure = (current == null ? "Csay 组件未能启动。" : "已恢复上一版 Csay 组件。") + failure;
+                Report(failed.Failure);
+                if (hadPrevious)
+                {
+                    ResumePrevious();
+                    return;
+                }
+                // 场景里的宿主要保留以便后续重试。动态挂载失败则移除空宿主。
+                if (current == null && !destroyed && this is CsayAttachedBehaviour)
+                {
+                    enabled = false;
+                    Destroy(this);
+                }
             }
             else Report(failure.ToString());
         }

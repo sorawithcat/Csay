@@ -9,52 +9,42 @@ function renderProject() {
   document.getElementById('hint').textContent = 'Ctrl+S 保存' + (unity ? '' : ' · Ctrl+Enter 运行')
     + ' · F12 定义 · Shift+F12 引用 · Ctrl+N 新建';
 }
-function loadProject() {
-  if (!TREE_ROOT) return Promise.resolve(null);
-  PROJECT = null;
-  PROJECT_EXISTS = false;
-  renderProject();
-  if (currentUnityProject()) return Promise.resolve(null);
-  var dir = TREE_ROOT;
-  return fetch('/api/project?dir=' + encodeURIComponent(dir))
-    .then(function (r) { return r.json(); })
-    .then(function (d) {
-      if (TREE_ROOT !== dir || currentUnityProject()) return null;
-      if (d.error) { setStatus(d.error, 'err'); return null; }
-      PROJECT = d.project;
-      PROJECT_PATH = d.path;
-      PROJECT_EXISTS = !!d.exists;
-      renderProject();
-      return d;
-    })
-    .catch(function (e) { setStatus('读取项目失败：' + e, 'err'); return null; });
+var projectForm, projectRequest = 0;
+async function readProjectSettings(path, entry) {
+  var root = TREE_ROOT;
+  var url = '/api/project?dir=' + encodeURIComponent(root);
+  if (typeof path === 'string') url += '&path=' + encodeURIComponent(path);
+  if (entry) url += '&entry=' + encodeURIComponent(entry);
+  try {
+    var data = await (await fetch(url)).json();
+    if (TREE_ROOT !== root || currentUnityProject()) return null;
+    if (data.error) throw new Error(data.error);
+    if (typeof path === 'string' && !data.exists) throw new Error('项目文件不存在：' + path);
+    return data;
+  } catch (e) { setStatus('读取项目失败：' + e.message, 'err'); return null; }
 }
-function saveProject(project) {
-  return fetch('/api/project', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dir: TREE_ROOT, path: PROJECT_PATH, project: project })
-  })
-    .then(function (r) { return r.json(); })
-    .then(function (d) {
-      if (!d.ok) {
-        LAST_PROJECT_ERROR = d.error || '项目保存失败';
-        setStatus(LAST_PROJECT_ERROR, 'err');
-        return false;
-      }
-      PROJECT = d.project;
-      PROJECT_PATH = d.path;
-      PROJECT_EXISTS = true;
-      renderProject();
-      loadTree(TREE_ROOT);
-      setStatus('项目已保存：' + baseName(d.path), 'ok');
-      return true;
-    })
-    .catch(function (e) { LAST_PROJECT_ERROR = '项目保存失败：' + e; setStatus(LAST_PROJECT_ERROR, 'err'); return false; });
+async function saveProject(info, project) {
+  try {
+    var response = await fetch('/api/project', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir: info.dir, path: info.path, source: info.source, project: project })
+    });
+    var data = await response.json();
+    if (!data.ok) throw new Error(data.error || '项目保存失败');
+    if (under(info.path, TREE_ROOT)) await loadTree(TREE_ROOT);
+    setStatus('项目已保存：' + relPath(info.path), 'ok');
+    return true;
+  } catch (e) {
+    if (projectForm === info) document.getElementById('projError').textContent = e.message;
+    setStatus(e.message, 'err');
+    return false;
+  }
 }
 function chooseProjectEntry() {
-  nativePick('source', TREE_ROOT).then(function (p) {
-    if (!p) return;
-    document.getElementById('projEntry').value = relPath(p);
+  var info = projectForm;
+  return nativePick('source', info.dir).then(function (p) {
+    if (!p || info !== projectForm) return;
+    document.getElementById('projEntry').value = relPath(p, info.dir);
     document.getElementById('projError').textContent = '';
   });
 }
@@ -81,25 +71,30 @@ function parseTargets(text) {
   });
   return out;
 }
-function editProject() {
+async function editProject(path) {
   if (!TREE_ROOT) { setStatus('先打开一个文件夹', 'err'); return; }
+  var request = ++projectRequest;
+  projectForm = null;
+  unityNamespaceForm = null;
   var unity = currentUnityProject();
   var close = document.getElementById('projCancel');
   document.getElementById('projTitle').textContent = unity ? 'Unity 项目 · ' + unity.name : '项目设置';
   document.getElementById('projUnity').hidden = !unity;
   document.getElementById('projUnityAliases').hidden = !unity;
   document.getElementById('projStandalone').hidden = !!unity;
-  document.getElementById('projSave').hidden = !!unity;
+  document.getElementById('projSave').disabled = !!unity;
   close.textContent = unity ? '关闭' : '取消';
   if (unity) {
     document.getElementById('projUnityRoot').textContent = unity.root;
     projectModal.classList.remove('hidden');
     close.focus();
-    return;
+    return loadNamespaceSetting(unity);
   }
-  var base = PROJECT_EXISTS && PROJECT
-    ? PROJECT
-    : { name: baseName(TREE_ROOT) || 'Csay 项目', entry: '', output: baseName(TREE_ROOT) || '程序', version: '0.2.0', exclude: [], resources: [], dependencies: [], beforeBuild: '', afterBuild: '', targets: [] };
+  var info = await readProjectSettings(path);
+  if (!info || request !== projectRequest) return false;
+  projectForm = info;
+  var base = info.project;
+  document.getElementById('projTitle').textContent = '项目设置 · ' + relPath(info.path);
   document.getElementById('projName').value = base.name;
   document.getElementById('projEntry').value = base.entry;
   document.getElementById('projOutput').value = base.output;
@@ -113,10 +108,94 @@ function editProject() {
   document.getElementById('projError').textContent = '';
   projectModal.classList.remove('hidden');
   document.getElementById('projName').focus();
+  return true;
 }
 function closeProjectDialog() {
+  projectRequest++;
+  projectForm = null;
+  unityNamespaceForm = null;
   projectModal.classList.add('hidden');
   cm.focus();
+}
+var unityNamespaceForm;
+async function loadNamespaceSetting(project) {
+  var toggle = document.getElementById('projNamespaces');
+  var error = document.getElementById('projUnityError');
+  var state = unityNamespaceForm = { project: project, file: project.assets + '/Csay中文别名.json' };
+  toggle.checked = false;
+  toggle.disabled = true;
+  error.textContent = '';
+  try {
+    var data = await readEditorFile(state.file).catch(function (e) {
+      if (e.status !== 404) throw e;
+    });
+    if (state !== unityNamespaceForm) return;
+    if (data && (data.truncated || data.preview !== 'text')) throw new Error('无法读取完整配置。');
+    var config = data ? JSON.parse(data.content) : { 类型: [] };
+    if (!Array.isArray(config?.类型) || (config.保留命名空间 !== undefined && typeof config.保留命名空间 !== 'boolean'))
+      throw new Error('请在中文别名中检查「类型」列表和「保留命名空间」开关。');
+    state.data = data;
+    state.config = config;
+    toggle.checked = config.保留命名空间 === true;
+    toggle.disabled = false;
+    document.getElementById('projSave').disabled = false;
+  } catch (e) {
+    if (state === unityNamespaceForm) error.textContent = '读取 Csay中文别名.json 失败，' + e.message;
+  }
+}
+// 只改已解析配置的顶层开关。重新序列化整个文件会改变用户的排版和大整数。
+function namespaceSettingText(text, enabled) {
+  var depth = 0, valueAt = -1;
+  for (var match of text.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)) {
+    var token = match[0];
+    if (token === '{' || token === '[') depth++;
+    else if (token === '}' || token === ']') depth--;
+    else if (depth === 1 && JSON.parse(token) === '保留命名空间') {
+      var end = match.index + token.length;
+      var colon = /^\s*:\s*/.exec(text.slice(end));
+      if (colon) {
+        if (valueAt !== -1) throw new Error('配置中有多个「保留命名空间」，请先合并。');
+        valueAt = end + colon[0].length;
+      }
+    }
+  }
+  if (valueAt !== -1) return text.slice(0, valueAt) + text.slice(valueAt).replace(/^(true|false)/, String(enabled));
+  return text.replace(/^(\s*\{)(\s*)/, '$1$2"保留命名空间": ' + enabled + ',$2');
+}
+async function saveNamespaceSetting(project) {
+  var state = unityNamespaceForm;
+  var toggle = document.getElementById('projNamespaces');
+  if (!state || state.project.root !== project.root || toggle.disabled) return;
+  if (toggle.checked === (state.config.保留命名空间 === true)) { closeProjectDialog(); return; }
+  var save = document.getElementById('projSave');
+  var error = document.getElementById('projUnityError');
+  var opened = TABS.find(function (t) { return editorPathKey(t.path) === editorPathKey(state.file); });
+  if (opened && (opened.dirty || opened.pendingSave)) {
+    error.textContent = '请先保存或放弃 Csay中文别名.json 中的更改，再打开项目设置。';
+    return;
+  }
+  save.disabled = toggle.disabled = true;
+  try {
+    var request = state.data ? {
+      file: state.file, textFormat: state.data.textFormat, baseContent: state.data.content,
+      content: namespaceSettingText(state.data.content, toggle.checked)
+    } : { dir: project.root, preserveNamespaces: toggle.checked };
+    var response = await fetch(state.data ? '/api/save' : '/api/unity-aliases', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
+    });
+    var result = await response.json();
+    if (!response.ok || result.error) throw new Error(result.error || '配置保存失败。');
+    if (!state.data && !result.created) throw new Error('磁盘上已创建配置，请重新打开项目设置。');
+    if (state === unityNamespaceForm) closeProjectDialog();
+    if (opened && TABS.includes(opened)) await reloadEditorTab(opened, false);
+    refreshUnityAliasTabs(state.file);
+    if (result.created && currentUnityProject()?.root === project.root) await loadTree(TREE_ROOT);
+    if (result.timelineError) setStatus(result.timelineError, 'err');
+  } catch (e) {
+    if (state !== unityNamespaceForm) { setStatus(e.message, 'err'); return; }
+    error.textContent = e.message;
+    save.disabled = toggle.disabled = false;
+  }
 }
 async function openUnityAliases() {
   var project = currentUnityProject();
@@ -140,12 +219,12 @@ function refreshUnityAliasTabs(path) {
   if (baseName(path).toLowerCase() !== 'csay中文别名.json') return;
   TABS.forEach(function (tab) {
     if (!tab.unityProject || tab.preview || editorPathKey(parentPath(path)) !== editorPathKey(tab.unityProject.assets)) return;
-    refreshWorkspaceSources(tab);
     scheduleCheck(tab);
   });
 }
 function saveProjectForm() {
-  if (currentUnityProject()) return;
+  var unity = currentUnityProject();
+  if (unity) return saveNamespaceSetting(unity);
   var name = document.getElementById('projName').value.trim();
   var entry = document.getElementById('projEntry').value.trim();
   var output = document.getElementById('projOutput').value.trim();
@@ -165,33 +244,42 @@ function saveProjectForm() {
     error.textContent = String(e.message || e);
     return;
   }
-  saveProject({ name: name, entry: entry, output: output, version: version || '0.2.0', exclude: exclude, resources: resources, dependencies: dependencies, beforeBuild: beforeBuild, afterBuild: afterBuild, targets: targets }).then(function (ok) {
-    if (ok) closeProjectDialog();
-    else if (LAST_PROJECT_ERROR) error.textContent = LAST_PROJECT_ERROR;
+  var info = projectForm;
+  if (!info) return;
+  var first = info.project.targets[0];
+  if (first && targets.length) {
+    if (targets[0].entry === first.entry) targets[0].entry = entry;
+    if (targets[0].output === first.output) targets[0].output = output;
+  }
+  return saveProject(info, { name: name, entry: entry, output: output, version: version || '0.2.0', exclude: exclude, resources: resources, dependencies: dependencies, beforeBuild: beforeBuild, afterBuild: afterBuild, targets: targets }).then(function (ok) {
+    if (ok && projectForm === info) closeProjectDialog();
+    return ok;
   });
 }
-function setProjectEntry(path) {
-  if (!PROJECT) { editProject(); return; }
-  var targets = (PROJECT.targets || []).map(function (t) { return { name: t.name, entry: t.entry, output: t.output }; });
-  if (targets.length) targets[0].entry = relPath(path);
-  var p = { name: PROJECT.name, entry: relPath(path), output: PROJECT.output, version: PROJECT.version, exclude: PROJECT.exclude || [], resources: PROJECT.resources || [], dependencies: PROJECT.dependencies || [], beforeBuild: PROJECT.beforeBuild || '', afterBuild: PROJECT.afterBuild || '', targets: targets };
-  saveProject(p);
+async function setProjectEntry(path) {
+  var info = await readProjectSettings(null, path);
+  if (!info) return;
+  info.project.entry = relPath(path, info.dir);
+  if (info.project.targets.length) info.project.targets[0].entry = info.project.entry;
+  return saveProject(info, info.project);
 }
-function packageProject() {
+async function packageProject(path) {
   if (currentUnityProject()) return;
-  if (!PROJECT || !PROJECT_EXISTS || !PROJECT.entry) {
+  var info = await readProjectSettings(path);
+  if (!info) return;
+  if (!info.exists || !info.project.entry) {
     setStatus('先配置项目入口，再打包', 'err');
-    editProject();
+    editProject(path);
     return;
   }
   setStatus('正在保存并打包…');
   tab('o');
   showOutput('正在编译并打包…', true);
-  saveAll().then(function (ok) {
+  return saveAll().then(function (ok) {
     if (!ok) { setStatus('保存失败，已停止打包', 'err'); return; }
     return fetch('/api/package', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dir: TREE_ROOT, project: PROJECT })
+      body: JSON.stringify({ dir: info.dir, path: info.path, source: info.source, project: info.project })
     }).then(function (r) { return r.json(); }).then(function (d) {
       if (!d.ok) {
         showOutput('<span class="errline">' + esc(d.error || '打包失败') + '</span>', false);
@@ -297,10 +385,13 @@ function removeTabsUnder(path) {
 }
 function renameNode(node) {
   if (!node) return;
-  askText('重命名', '新名称：', node.name).then(function (name) {
+  return askText('重命名', '新名称：', node.name).then(function (name) {
     if (!name || name === node.name) return;
-    var openFiles = TABS.map(function (t) { return { path: t.path, text: t.doc.getValue() }; });
-    fetch('/api/rename', {
+    var openFiles = TABS.filter(function (t) { return !t.preview; }).map(function (t) {
+      return { path: t.path, text: t.dirty ? t.doc.getValue() : undefined };
+    });
+    var snapshots = new Map(openFiles.map(function (item) { return [editorPathKey(item.path), item]; }));
+    return fetch('/api/rename', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ path: node.path, name: name, workspace: TREE_ROOT, openFiles: openFiles })
     })
@@ -310,13 +401,24 @@ function renameNode(node) {
         var needsReview = false;
         var changes = d.changes || [];
         changes.forEach(function (change) {
-          var t = TABS.find(function (tab) { return tab.path === change.file; });
+          var t = TABS.find(function (tab) { return editorPathKey(tab.path) === editorPathKey(change.file); });
           if (!t) return;
+          var saved = change.before.replace(/^\uFEFF/, '');
           var currentText = t.doc.getValue();
-          if (change.buffer === undefined || currentText !== change.buffer ||
-              t.savedContent !== change.before.replace(/^\uFEFF/, '')) { needsReview = true; return; }
+          var snapshot = snapshots.get(editorPathKey(t.path));
+          var expected = snapshot?.text ?? saved.replace(/\r\n?/g, '\n');
+          if (!snapshot || t.pendingSave || currentText !== expected || t.savedContent !== saved) { needsReview = true; return; }
           t.savedContent = change.after.replace(/^\uFEFF/, '');
-          if (change.buffer !== change.nextBuffer) replaceTabText(t, change.nextBuffer);
+          if (change.edits.length) {
+            // 把多处引路径合成一次撤销，只替换第一处到最后一处之间的文本。
+            var bom = Number(currentText.startsWith('\uFEFF'));
+            var start = change.edits[0].start + bom, end = start, next = '';
+            for (var edit of change.edits) {
+              next += currentText.slice(end, edit.start + bom) + edit.quoted;
+              end = edit.end + bom;
+            }
+            t.doc.replaceRange(next, t.doc.posFromIndex(start), t.doc.posFromIndex(end), 'renameImports');
+          }
           syncTabDirty(t);
         });
         for (var t of TABS) {
@@ -331,14 +433,16 @@ function renameNode(node) {
           else refreshTabFileView(t);
           scheduleCheck(t);
         }
+        recheckDependencies(node.path, null, true);
+        recheckDependencies(d.path, null, true);
         moveDebugBreakpoints(node.path, d.path);
         if (current()) FILE = current().path;
         renderTabs(); updateTitle();
         if (timelineTab) selectTimelineFile(timelineTab);
         SELECTED = null;
-        loadTree(TREE_ROOT).then(function () {
-          var updated = changes.filter(function (change) { return change.before !== change.after; }).length;
-          var message = updated ? '已重命名并更新 ' + updated + ' 个文件的引路径' : '已重命名';
+        return loadTree(TREE_ROOT).then(function () {
+          var updated = d.updated ?? changes.filter(function (change) { return change.before !== change.after; }).length;
+          var message = updated ? '已重命名并更新 ' + updated + ' 个文件的引用路径' : '已重命名';
           if (d.timelineError) setStatus(d.timelineError, 'err');
           else setStatus(needsReview ? message + '。刚编辑过的标签请核对引路径。' : message, needsReview ? '' : 'ok');
         });

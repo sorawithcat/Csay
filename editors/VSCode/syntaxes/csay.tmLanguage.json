@@ -15,10 +15,14 @@
         { "name": "string.quoted.single.csay", "begin": "'", "end": "'|$", "patterns": [{ "include": "#escape" }] },
         { "name": "string.quoted.single.csay", "begin": "‘", "end": "’|$", "patterns": [{ "include": "#escape" }] },
         { "name": "string.quoted.single.csay", "begin": "＇", "end": "＇|$", "patterns": [{ "include": "#escape" }] },
-        { "name": "storage.type.csay", "match": "(?<![\\w\\p{Han}])(?:无符号长整数|无符号短整数|无符号整数|有符号字节|长整数|短整数|浮点数|长小数|整数|字节|文本|字符|真假|任意|无|列表|表|动作|函数)(?![\\w\\p{Han}])" },
-        { "name": "storage.modifier.csay", "match": "(?<![\\w\\p{Han}])(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|常|密封)(?![\\w\\p{Han}])" },
-        { "name": "keyword.control.csay", "match": "(?<![\\w\\p{Han}])(?:类|结构|接口|枚举|委托|命名空间|引|若|否则若|否则|选择|情况|默认|循环|遍历|只要|做|在|返回|跳出|跳过|区域|使用|试|捕获|最终|抛出|新|取|写)(?![\\w\\p{Han}])" },
+        { "name": "storage.type.csay", "match": "(?<![\\w\\p{Han}])(?:无符号长整数|无符号短整数|无符号整数|有符号字节|长整数|短整数|浮点数|长小数|整数|字节|文本|字符|真假|任意|无|列表|表|动作|函数|任务|取消源|取消异常|超时异常)(?![\\w\\p{Han}])" },
+        { "name": "storage.modifier.csay", "match": "(?<![\\w\\p{Han}])(?:公开|私有|保护|内部|静态|只读|抽象|虚拟|覆盖|常|密封|异步)(?![\\w\\p{Han}])" },
+        { "name": "keyword.control.csay", "match": "(?<![\\w\\p{Han}])(?:类|结构|接口|枚举|委托|命名空间|引|若|否则若|否则|选择|情况|默认|循环|遍历|只要|做|在|返回|跳出|跳过|区域|使用|试|捕获|最终|抛出|新|取|写|等待)(?![\\w\\p{Han}])" },
         { "name": "constant.language.csay", "match": "(?<![\\w\\p{Han}])(?:真|假|空|自|基)(?![\\w\\p{Han}])" },
+        {
+          "match": "(?:(?<=[\\w\\p{Han}０-９])(?<!\\b(?:真假|整数|文本|字符|字节|任意|动作|函数|任务|返回|等待|抛出|情况))(?<!\\b无)(?<!\\b(?:长整数|长小数|浮点数|短整数))(?<!\\b(?:无符号整数|有符号字节))(?<!\\b(?:无符号长整数|无符号短整数))[ \\t　]+|(?<=[)）\\]］】”\"＂])[ \\t　]*)([且或])(?![\\w\\p{Han}])(?=[ \\t　]*(?:$|[\\w\\p{Han}（(！!０-９-]))",
+          "captures": { "1": { "name": "keyword.operator.logical.csay" } }
+        },
         { "name": "constant.numeric.csay", "match": "(?<![\\w\\p{Han}])[0-9０-９]+(?:[.．][0-9０-９]+)?" },
         { "name": "entity.name.function.csay", "match": "[A-Za-z_\\p{Han}][A-Za-z_0-9\\p{Han}]*(?=[ \\t]*[(（])" }
       ]

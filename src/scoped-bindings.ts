@@ -7,8 +7,8 @@ export class ScopedBindings<T extends string | object> {
     this.parent = parent
   }
 
-  get(name: string): T | undefined {
-    for (let scope: ScopedBindings<T> | undefined = this; scope; scope = scope.parent) {
+  get(name: string, stopBefore?: ScopedBindings<T>): T | undefined {
+    for (let scope: ScopedBindings<T> | undefined = this; scope && scope !== stopBefore; scope = scope.parent) {
       const found = scope.values?.get(name)
       if (found !== undefined) return found
     }

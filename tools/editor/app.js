@@ -7,6 +7,8 @@ document.getElementById('btnOpen').addEventListener('click', function (e) {
     menuItem('打开文件', openFileDialog, false, 'Ctrl+Shift+O'),
     menuItem('打开文件夹', openFolder, false, 'Ctrl+O'),
     menuItem('快速打开', openQuickFiles, false, 'Ctrl+P'),
+    menuItem('当前文件符号', function () { openQuickFiles('@'); }, false, 'Ctrl+P @'),
+    menuItem('项目符号', function () { openQuickFiles('#'); }, false, 'Ctrl+P #'),
     menuItem('重新打开已关闭的标签', reopenClosedTab)
   ]);
 });
@@ -73,6 +75,7 @@ function bindDockEditor(editor) {
 
 var dockEditorKeys = {
   'Ctrl-S': function () { doSave(false); },
+  'Shift-Ctrl-S': saveChangedTabs,
   'Ctrl-,': function () { openSettings(); },
   'Ctrl-Enter': function () { doRun(); },
   'F5': function () { doRun(); },
@@ -80,7 +83,7 @@ var dockEditorKeys = {
   'F9': function (editor) { toggleDebugBreakpoint(editor.state.csayTab, editor.getCursor().line); },
   'Ctrl-N': function () { newFile(); },
   'Ctrl-O': function () { openFolder(); },
-  'Ctrl-Shift-O': function () { openFileDialog(); },
+  'Shift-Ctrl-O': function () { openFileDialog(); },
   'Ctrl-W': function () { if (ACTIVE >= 0) closeTab(ACTIVE); },
   'Ctrl-/': function () { if (!cm.getOption('readOnly')) cm.execCommand('toggleComment'); },
   'Ctrl-Space': function (editor) { showCsayHint(editor); },
@@ -120,6 +123,9 @@ var resumeEditorUpdate = document.getElementById('resumeEditorUpdate');
 var editorPageStorageKey = SESSION_KEY + '.page';
 var editorPage = null;
 var checkingEditorPage = null;
+var diskCheckPending = false;
+var editorEvents = null;
+var editorEventsWorkspace = '';
 var editorSessionTimer = 0;
 
 function editorUpdateBlocked() {
@@ -196,7 +202,12 @@ function checkEditorSession() {
   }).catch(function () {
     // 服务切换期间，等下一次轮询恢复连接。
   }).finally(function () {
-    if (checkingEditorPage === page) checkingEditorPage = null;
+    if (checkingEditorPage !== page) return;
+    checkingEditorPage = null;
+    if (diskCheckPending && page === editorPage) {
+      diskCheckPending = false;
+      checkEditorSession();
+    }
   });
 }
 
@@ -209,6 +220,7 @@ function startEditorSession() {
     sessionStorage.setItem(editorPageStorageKey, editorPage);
   } catch (error) {}
   editorPage ||= crypto.randomUUID();
+  connectEditorEvents();
   checkEditorSession();
   editorSessionTimer = setInterval(checkEditorSession, 2000);
 }
@@ -218,11 +230,15 @@ if (editorInstance) {
   window.addEventListener('pageshow', startEditorSession);
   window.addEventListener('focus', checkEditorSession);
   document.addEventListener('visibilitychange', function () {
+    connectEditorEvents();
     if (!document.hidden) checkEditorSession();
   });
   window.addEventListener('pagehide', function () {
     if (!editorPage) return;
     clearInterval(editorSessionTimer);
+    editorEvents?.close();
+    editorEvents = null;
+    diskCheckPending = false;
     var payload = new Blob([JSON.stringify({ page: editorPage, closed: true })], { type: 'application/json' });
     editorPage = null;
     try { sessionStorage.removeItem(editorPageStorageKey); } catch (error) {}
@@ -243,17 +259,23 @@ var initial = launchParams.get('file') || '';
 var initialWorkspace = launchParams.get('workspace') || '';
 var initialLine = Number(launchParams.get('line')) || 0;
 var initialColumn = Number(launchParams.get('column')) || 1;
-var editorEvents = null;
-var editorEventsWorkspace = '';
 var openRequests = Promise.resolve();
 function connectEditorEvents() {
+  if (!editorPage) return;
   var unity = currentUnityProject();
   var workspace = unity && TREE.editorEvents ? unity.assets : '';
-  if (workspace === editorEventsWorkspace) return;
-  if (editorEvents) editorEvents.close();
+  // 后台标签可能暂停心跳。保留事件连接，让服务能区分休眠和页面异常关闭。
+  if (editorEvents?.readyState === EventSource.CLOSED && !document.hidden) editorEvents = null;
+  if (editorEvents && workspace === editorEventsWorkspace) return;
+  editorEvents?.close();
   editorEventsWorkspace = workspace;
-  editorEvents = workspace ? new EventSource('/api/editor-events?workspace=' + encodeURIComponent(workspace)) : null;
-  if (editorEvents) editorEvents.onmessage = function (event) {
+  editorEvents = new EventSource('/api/editor-events?page=' + editorPage + '&' + (workspace ? 'workspace=' + encodeURIComponent(workspace) : 'disk=1'));
+  editorEvents.addEventListener('disk', function () {
+    if (document.hidden && !workspace) return;
+    if (checkingEditorPage === editorPage) diskCheckPending = true;
+    else checkEditorSession();
+  });
+  if (workspace) editorEvents.onmessage = function (event) {
     var request = JSON.parse(event.data);
     openRequests = openRequests.then(function () {
       if (editorEventsWorkspace !== workspace) return;

@@ -12,7 +12,7 @@
   <span class="logo">Csay</span>
   <span id="folderTitle"></span>
   <span class="spacer"></span>
-  <button id="btnSave">保存</button>
+  <button id="btnSave" title="Ctrl+S 保存当前文件，Ctrl+Shift+S 保存全部更改">保存</button>
   <button id="btnOpen">打开</button>
   <button id="btnRun" class="primary">▶ 运行</button>
   <button id="btnDebug">调试</button>
@@ -110,6 +110,7 @@
         <div class="debug-inspect">
           <section><h3>调用栈</h3><div id="debugStack"></div></section>
           <section><h3>局部变量</h3><dl id="debugVariables"></dl></section>
+          <section><h3>监视 <button id="debugAddWatch" type="button" title="添加监视表达式" aria-label="添加监视表达式">＋</button></h3><div id="debugWatches"></div></section>
           <section><h3>断点</h3><div id="debugBreakpoints"></div></section>
         </div>
         <details id="debugOutputBox" open><summary>调试输出</summary><pre id="debugOutput"></pre></details>
@@ -155,7 +156,7 @@
 <div id="quickOpen" hidden>
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="quickOpenTitle">
     <h3 id="quickOpenTitle">快速打开</h3>
-    <input id="quickOpenInput" aria-label="文件名或路径" placeholder="文件名或路径" autocomplete="off">
+    <input id="quickOpenInput" aria-label="文件名、路径或符号" placeholder="文件名或路径　@ 当前文件符号　# 项目符号" autocomplete="off">
     <div id="quickOpenResults"></div>
   </div>
 </div>
@@ -190,6 +191,9 @@
     <div id="projUnity" hidden>
       <p id="projUnityRoot"></p>
       <p class="proj-note">Csay 脚本工作区为 Assets。保存后由 Unity 导入，运行和打包也在 Unity 中完成。</p>
+      <label><input type="checkbox" id="projNamespaces" disabled> 生成 C# 时保留命名空间</label>
+      <p class="proj-note">允许不同命名空间使用同名类型。切换后，已有 C# 引用可能需要更新。请检查场景和预制体的组件引用。</p>
+      <div id="projUnityError" class="proj-error" role="alert"></div>
     </div>
     <div id="projStandalone">
     <div class="proj-form">
@@ -329,6 +333,13 @@
           </div>
           <div class="settings-row">
             <div class="settings-copy">
+              <label class="settings-label" for="setSignatureHelp">自动提示调用参数</label>
+              <p id="signatureHelpText">输入左括号、逗号或参数名后的冒号时突出当前参数。按 Ctrl+Shift+Space 查看或切换重载。</p>
+            </div>
+            <label class="settings-switch"><input id="setSignatureHelp" type="checkbox" aria-describedby="signatureHelpText"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
               <label class="settings-label" for="setTabCompletion">Tab 智能补全</label>
               <p id="tabCompletionHelp">候选尚未弹出时，Tab 可补全当前名称或显示多个候选。空白处用 Tab 缩进。</p>
             </div>
@@ -414,6 +425,13 @@
               <p id="setBraceGuidesHelp">用浅虚线标示多行代码块的起止范围。</p>
             </div>
             <label class="settings-switch"><input id="setBraceGuides" type="checkbox" aria-describedby="setBraceGuidesHelp"><span class="settings-slider"></span></label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-copy">
+              <label class="settings-label" for="setSymbolHighlights">高亮当前符号</label>
+              <p id="setSymbolHighlightsHelp">光标停在名字上时，区分当前文件中的读取位置与声明、写入位置。</p>
+            </div>
+            <label class="settings-switch"><input id="setSymbolHighlights" type="checkbox" aria-describedby="setSymbolHighlightsHelp"><span class="settings-slider"></span></label>
           </div>
           <h4 class="settings-group-title">工作区布局</h4>
           <div class="settings-row">
@@ -512,10 +530,13 @@
 <script src="/editor/csay-highlight.cjs"></script>
 <script src="/editor/core.js"></script>
 <script src="/editor/layout.js"></script>
+<script src="/editor/symbols.js"></script>
 <script src="/editor/settings.js"></script>
 <script src="/editor/hints-data.js"></script>
+<script src="/editor/type-members.cjs"></script>
+<script src="/editor/variable-rows.cjs"></script>
 <script src="/editor/syntax.js"></script>
-<script src="/editor/hints.js" data-name-match="/editor/name-match.js" data-unity-hints="/editor/unity-hints.js"></script>
+<script src="/editor/hints.js" data-name-match="/editor/name-match.js" data-unity-hints="/editor/unity-hints.js" data-pinyin="/editor/pinyin.js"></script>
 <script src="/editor/hover.js"></script>
 <script src="/editor/editing.js"></script>
 <script src="/editor/markdown.js"></script>
@@ -527,8 +548,7 @@
 <script src="/editor/file-drop.js"></script>
 <script src="/editor/project.js"></script>
 <script src="/editor/menus.js"></script>
-<script src="/editor/symbols.js"></script>
-<script src="/editor/debug.js"></script>
+<script src="/editor/debug.js" data-debug-expressions="/editor/debug-expressions.js"></script>
 <script src="/editor/timeline-edits.cjs"></script>
 <script src="/editor/timeline-diff.js"></script>
 <script src="/editor/drafts.js"></script>

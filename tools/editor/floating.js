@@ -291,7 +291,6 @@ function createFloatEditor(t) {
     selectProblemTab(t);
     selectTimelineFile(t);
     if (!t.problems) scheduleCheck(t);
-    if (!t.sourceContext) refreshWorkspaceSources(t);
   });
   editor.getWrapperElement().addEventListener('contextmenu', function (event) {
     var pos = editor.coordsChar({ left: event.clientX, top: event.clientY }, 'window');
@@ -305,6 +304,8 @@ function createFloatEditor(t) {
 
   editor.setOption('extraKeys', {
     'Ctrl-S': function () { if (t.readOnly) setStatus('当前标签为只读预览。'); else saveTab(t); },
+    'Shift-Ctrl-S': saveChangedTabs,
+    'F2': renameSymbol,
     'Ctrl-Enter': function () { setStatus('浮动面板中请停靠后再运行', 'err'); },
     'Ctrl-Space': function (editor) { showCsayHint(editor); },
     'Ctrl-.': fixProblemAtCursor,

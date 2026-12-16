@@ -3,7 +3,18 @@
 
 import { UNITY_PRELUDE_FUNCS, UNITY_PRELUDE_TYPES } from './unity-prelude.ts'
 import type { ProjectUnityAliases, UnityAliasMember } from './unity-aliases.ts'
-import { UNITY_JSON } from './unity-json.ts'
+import { unityCalls, unityVectorCalls } from './unity-calls.ts'
+import { JSON_READER, JSON_WRITER, UNITY_JSON_STRING } from './unity-json.ts'
+import { canQueryInPlace, freshList, iterationSource, isJsonDataField, containerShape } from './stdlib.ts'
+import { isYieldCall, lambdaReferences, patternBinding } from './ast.ts'
+import { createsHotTasks, HOT_ASYNC_CS } from './hot-async.ts'
+import { needsWaitChain, taskWaitRuntime } from './task-waits.ts'
+import type { HotTable } from './hot-formulas.ts'
+import { planTextLoops } from './text-loops.ts'
+import { integerLiteralType, signedMinimum } from './numeric-types.ts'
+import { ScopedBindings } from './scoped-bindings.ts'
+import { caseBounds, isLiteralCase, selectionGroups } from './selection.ts'
+import { substType } from './method-generics.ts'
 import { builtinCallable, callableTypeError } from './callable-types.ts'
 import type {
   CompilationUnit, Decl, Expr, Member, Modifier, Param, Stmt, TypeRef,
@@ -41,7 +52,7 @@ function mapCSharpIdentifiers(node: unknown): unknown {
   for (const key of Object.keys(source)) {
     const value = source[key]
     let mapped = value
-    if ((key === 'name' || key === 'retType') && typeof value === 'string') mapped = csharpIdentifier(value)
+    if ((key === 'name' || key === 'retType' || key === 'methodOwner' || key === 'constOwner') && typeof value === 'string') mapped = csharpIdentifier(value)
     else if (key === 'typeParams' && Array.isArray(value)) {
       mapped = mapChangedItems(value, csharpIdentifier)
     } else if (key === 'typeConstraints' && value && typeof value === 'object') {
@@ -57,6 +68,7 @@ function mapCSharpIdentifiers(node: unknown): unknown {
 }
 
 type ClassLike = Extract<Decl, { kind: 'class' | 'struct' | 'interface' }>
+type Signature = { params: Param[]; ret: TypeRef }
 
 const PRIM: Record<string, string> = {
   '字节': 'byte', '有符号字节': 'sbyte',
@@ -72,7 +84,7 @@ const ASSIGN_CASTS = new Set(['byte', 'sbyte', 'short', 'ushort', 'uint', 'ulong
 const ERRORS: Record<string, string> = {
   '异常': 'Exception', '参数异常': 'ArgumentException',
   '状态异常': 'InvalidOperationException', '文件异常': 'IOException',
-  '越界异常': 'IndexOutOfRangeException', '格式异常': 'FormatException',
+  '越界异常': 'IndexOutOfRangeException', '格式异常': 'FormatException', '取消异常': 'OperationCanceledException', '超时异常': 'TimeoutException',
 }
 
 const CONTAINERS: Record<string, string> = {
@@ -482,6 +494,7 @@ export interface CSharpOptions {
   entry?: boolean
   /** 生成脚本文件时跳过这些声明（Unity 预置类型） */
   skipDecls?: Set<string>
+  importedDecls?: Decl[]
   /** Unity 入口类名，默认 Csay入口 */
   entryName?: string
   /** Unity 工程内的 .csay 路径，用于将 C# 编译诊断映射回源码。 */
@@ -491,38 +504,92 @@ export interface CSharpOptions {
   unityImports?: string[]
   unityUi?: boolean
   unityAliases?: ProjectUnityAliases['types']
+  preserveNamespaces?: boolean
   /** 生成供 Unity Player 加载的独立 .NET Standard 模块。 */
   hotEntry?: string
   hotComponent?: string
+  hotFrames?: ReadonlySet<string>
+  hotTables?: ReadonlyMap<string, HotTable>
 }
 
 function isInterface(decl: Decl): boolean {
   return decl.kind === 'interface'
 }
 
-/** 命名空间只影响可见性，不影响生成的 C# 类型名。 */
-function flatten(decls: Decl[], out: Decl[]): void {
+/** 组件 DLL 中的类型名直接用于反射和跨版本状态迁移。 */
+function flatten(decls: Decl[], out: Decl[], prefix?: string): void {
   for (const d of decls) {
-    if (d.kind === 'namespace') flatten(d.decls, out)
-    else out.push(d)
+    if (d.kind === 'namespace') flatten(d.decls, out, prefix === undefined ? undefined : prefix + d.name + '.')
+    else out.push(prefix ? { ...d, name: prefix + d.name } : d)
+  }
+}
+
+function qualifiedCSharpType(name: string): string {
+  return name.includes('.') ? 'global::' + name : name
+}
+
+// 只处理本生成器产生的固定运行时。按完整标识符保留重载、嵌套类型及其传递依赖。
+function indexHotRuntime(runtime: string) {
+  const header = 'public static class Csay运行时\n{\n'
+  const start = runtime.indexOf(header)
+  const end = runtime.indexOf('\n}\n', start)
+  const decimal = runtime.slice(0, start)
+  const random = runtime.slice(end + 3)
+  const identifiers = (code: string) => code.match(/[\p{L}_][\p{L}\p{N}_]*/gu) ?? []
+  const members = runtime.slice(start + header.length, end).split(/\n(?=    [^\s{}])/).map(code => {
+    const signature = code.split(/[\n(;]| =/, 1)[0].replace(/<[^<>]+>$/, '')
+    const name = signature.slice(signature.lastIndexOf(' ') + 1)
+    return { name, code }
+  })
+  const graph = new Map<string, Set<string>>()
+  for (const { name } of members) graph.set(name, new Set())
+  for (const { name, code } of members) {
+    const uses = graph.get(name)!
+    for (const id of identifiers(code)) {
+      if (graph.has(id) || id === 'Csay十进制' || id === '随机运行时') uses.add(id)
+    }
+  }
+  graph.get('打开文件')?.add('CloseHotFiles')
+  return (program: string, component: boolean) => {
+    const used = new Set(identifiers(program))
+    // 中间版本即使不读取任意字段，也要让下次换版能取回数组和列表的区别。
+    if (component) used.add('容器形状')
+    for (const name of used) {
+      const dependencies = graph.get(name)
+      if (dependencies) for (const id of dependencies) used.add(id)
+    }
+    const code = members.filter(m => used.has(m.name)).map(m => m.code)
+    if (!used.has('CloseHotFiles')) code.push('    public static void CloseHotFiles() {}')
+    return (used.has('Csay十进制') ? decimal : '') + header + code.join('\n') + '\n}\n' +
+      (used.has('随机运行时') ? random : '')
   }
 }
 
 export class CSharpGen {
   private out: string[] = []
+  private emittedAwait = false
+  private terminalMain = false
+  private waitBodies?: Set<Stmt>
+  private waitLink?: string
   private indent = 0
   private unit: CompilationUnit
   private decls: Decl[] = []
   private typeKind = new Map<string, string>()
+  private jsonOwners = new Map<string, ClassLike>()
   private typeName = new Map<string, string>()
   private genericTypes = new Set<string>()
   private constFields = new Map<string, Expr>()
   private memberTypes = new Map<string, TypeRef>()
-  private localTypes = new Map<string, TypeRef>()
+  private readonly topTypes = new ScopedBindings<TypeRef>()
+  private localTypes = this.topTypes
+  private nextPattern = 0
   private expressionTypes?: WeakMap<Expr, string | null>
+  private setterType?: string
+  private iterationTypes = new Map<string, string | undefined>()
+  private textLoops: ReturnType<typeof planTextLoops>
   private captureAliases = new Map<string, string>()
   private captureSeq = 0
-  private suppressCapture = false
+  private snapshotLambda?: Expr
   private unity: boolean
   private emitRuntimeCode: boolean
   private emitEntryCode: boolean
@@ -533,17 +600,28 @@ export class CSharpGen {
   private skipDecls: Set<string>
   private entryName: string
   private sourcePath: string | undefined
+  private lastSimple?: { path: string; line: number; end: number }
   private hotEntry: string | undefined
+  private hotFrames?: Set<string>
+  private hotTables?: Map<string, HotTable>
   private hotComponent: string | undefined
+  private hotAsync = false
+  private preserveNamespaces: boolean
+  private hotUnityMembers?: Set<string>
+  private static hotRuntime = new Map<string, ReturnType<typeof indexHotRuntime>>()
+  private static hotHelpers = new Map<boolean, { name?: string; code: string }[]>()
   private captured = false
   private fresh = 0
   private emittedLambdas = 0
 
-  private funcParams = new Map<string, TypeRef[][]>()
-  private genericFunctionReturns = new Map<string, TypeRef>()
+  private functions = new Map<string, Signature[]>()
   private unityFunctionNames = new Map<string, string>()
-  private methodParams = new Map<string, Map<string, TypeRef[][]>>()
-  private ctorDefaults = new Map<string, (Expr | null)[][]>()
+  private methods = new Map<string, Map<string, Signature[]>>()
+  private importedTypes?: Map<string, ClassLike>
+  private importedMethods?: WeakSet<Signature[]>
+  private constructors = new Map<string, { owner: ClassLike; signatures: Param[][] }>()
+  private structFields = new Map<ClassLike, Extract<Member, { kind: 'field' }>[]>()
+  private structDefaults = new Set<ClassLike>()
 
   constructor(unit: CompilationUnit, options: CSharpOptions = {}) {
     unit = mapCSharpIdentifiers(unit) as CompilationUnit
@@ -560,49 +638,141 @@ export class CSharpGen {
     this.entryName = csharpIdentifier(options.entryName ?? 'Csay入口')
     this.sourcePath = options.sourcePath && !/["\r\n]/.test(options.sourcePath) ? options.sourcePath : undefined
     this.hotEntry = options.hotEntry
-    this.hotComponent = options.hotComponent
+    const asyncBodies: Stmt[] = []
+    if (options.hotFrames?.size) this.hotFrames = new Set([...options.hotFrames].map(csharpIdentifier))
+    if (options.hotTables?.size) this.hotTables = new Map([...options.hotTables].map(([name, table]) => [csharpIdentifier(name), table]))
+    this.hotComponent = options.hotComponent && csharpIdentifier(options.hotComponent)
+    this.preserveNamespaces = !!this.hotComponent || !!options.preserveNamespaces
+    this.textLoops = planTextLoops(unit, !this.unity && !this.hotEntry)
+    if (this.unity && this.hotComponent) this.hotUnityMembers = new Set()
     for (const s of unit.stmts) {
       if (s.kind !== 'localFunc') continue
       if (s.genericInstance) {
-        this.genericFunctionReturns.set(s.name, s.ret)
         if (this.unity) this.unityFunctionNames.set(s.name, `${this.entryName}__${s.name}`)
       }
-      const list = this.funcParams.get(s.name) ?? []
-      list.push(s.params.map((p) => p.type))
-      this.funcParams.set(s.name, list)
+      const list = this.functions.get(s.name) ?? []
+      list.push(s)
+      this.functions.set(s.name, list)
+      if (this.hotComponent && s.modifiers?.includes('异步')) this.hotAsync = true
+      if (s.modifiers?.includes('异步')) asyncBodies.push(s.body)
     }
-    flatten(unit.decls, this.decls)
+    flatten(unit.decls, this.decls, this.preserveNamespaces ? '' : undefined)
+    if (options.importedDecls?.length) {
+      const imported: Decl[] = []
+      flatten(options.importedDecls, imported, this.preserveNamespaces ? '' : undefined)
+      for (const d of imported) {
+        const name = csharpIdentifier(d.name)
+        this.typeKind.set(name, d.kind)
+        if (name.includes('.')) this.typeKind.set(qualifiedCSharpType(name), d.kind)
+        if (d.kind === 'class') this.jsonOwners.set(name, d)
+        if (d.kind === 'struct' || d.kind === 'class' || d.kind === 'interface')
+          (this.importedTypes ??= new Map()).set(name, d)
+      }
+      if (!this.preserveNamespaces) for (const d of options.importedDecls) this.collectNames(d, '')
+    }
     for (const d of this.decls) {
       this.typeKind.set(d.name, d.kind)
+      if (d.name.includes('.')) this.typeKind.set(qualifiedCSharpType(d.name), d.kind)
       this.typeName.set(d.name, d.name)
       if ((d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface') && (d.typeParams?.length ?? 0) > 0) {
         this.genericTypes.add(d.name)
       }
       if (d.kind === 'class' || d.kind === 'struct' || d.kind === 'interface') {
-        const methods = new Map<string, TypeRef[][]>()
+        if (d.kind !== 'interface') this.jsonOwners.set(d.name, d)
+        this.importedTypes?.delete(d.name)
+        this.indexSignatures(d, d.name, false)
         for (const m of d.members) {
-          if (m.kind === 'method' || m.kind === 'ctor') {
-            const list = methods.get(m.name) ?? []
-            list.push(m.params.map((p) => p.type))
-            methods.set(m.name, list)
-          }
-          if (m.kind === 'ctor') {
-            const list = this.ctorDefaults.get(d.name) ?? []
-            list.push(m.params.map((p) => p.def))
-            this.ctorDefaults.set(d.name, list)
-          }
+          if (this.hotComponent && m.kind === 'method' && m.modifiers.includes('异步')) this.hotAsync = true
+          if (m.kind === 'method' && m.body && m.modifiers.includes('异步')) asyncBodies.push(m.body)
           if (m.kind === 'field') this.memberTypes.set(m.name, m.type)
           else if (m.kind === 'method' || m.kind === 'ifaceMethod') this.memberTypes.set(m.name, m.ret)
           else if (m.kind === 'prop' || m.kind === 'ifaceProp') this.memberTypes.set(m.name, m.type)
           if (m.kind === 'field' && m.modifiers.includes('常') && m.init !== null) {
-            this.constFields.set(m.name, m.init)
+            this.constFields.set(d.name + '.' + m.name, m.init)
           }
         }
-        this.methodParams.set(d.name, methods)
       }
     }
-    // 限定名只保留最后一段；Csay 的声明在语义层已经保证同名不冲突。
-    for (const d of unit.decls) this.collectNames(d, '')
+    const customYield = this.functions.has('让出') || this.memberTypes.has('让出')
+    for (const body of asyncBodies) {
+      if (needsWaitChain(body, customYield)) (this.waitBodies ??= new Set()).add(body)
+    }
+    this.hotAsync = !!this.hotComponent && this.decls.some(d => d.name === this.hotComponent && this.isUnityBehaviour(d)) &&
+      (this.hotAsync || createsHotTasks(unit))
+    if (!this.preserveNamespaces) for (const d of unit.decls) this.collectNames(d, '')
+  }
+
+  // 分文件生成时按需加载声明。被引文件可能包含数百个与当前脚本无关的方法。
+  private loadImportedType(name: string): void {
+    const types = this.importedTypes
+    if (!types) return
+    const decl = types.get(name)
+    if (!decl) return
+    types.delete(name)
+    this.indexSignatures(decl, name, true)
+  }
+
+  private methodSignatures(owner: string, name: string): Signature[] | undefined {
+    const imported = this.importedTypes?.get(owner)
+    // 只调用一个外部方法时，直接收集它的重载。需要第二个名字时再建立整张索引。
+    if (imported) {
+      const prior = this.methods.get(owner)
+      if (!prior) {
+        const group: Signature[] = []
+        for (const m of imported.members) {
+          if ((m.kind === 'method' || m.kind === 'ifaceMethod') &&
+              (m.name === name || (name.includes('λ') && csharpIdentifier(m.name) === name))) {
+            group.push(mapCSharpIdentifiers({ params: m.params, ret: m.ret }) as Signature)
+          }
+        }
+        if (!group.length) return
+        this.methods.set(owner, new Map([[name, group]]))
+        return group
+      }
+      if (prior.has(name)) return prior.get(name)
+    }
+    this.loadImportedType(owner)
+    const group = this.methods.get(owner)?.get(name)
+    if (group && this.importedMethods?.delete(group)) {
+      for (let i = 0; i < group.length; i++) {
+        const { params, ret } = group[i]
+        group[i] = mapCSharpIdentifiers({ params, ret }) as Signature
+      }
+    }
+    return group
+  }
+
+  private indexSignatures(d: ClassLike, name: string, imported: boolean): void {
+    const methods = new Map<string, Signature[]>()
+    const constructors: Param[][] = []
+    // 不引 Unity API 的普通组件 DLL 也由 Player 的 C# 8 编译器构建。
+    const structure = (this.unity || !!this.hotEntry) && d.kind === 'struct'
+    let noArgs = false
+    for (const m of d.members) {
+      if (m.kind === 'method' || m.kind === 'ifaceMethod') {
+        const key = imported ? csharpIdentifier(m.name) : m.name
+        const list = methods.get(key) ?? []
+        list.push(m)
+        if (list.length === 1) {
+          methods.set(key, list)
+          if (imported) (this.importedMethods ??= new WeakSet()).add(list)
+        }
+      } else if (m.kind === 'ctor') {
+        constructors.push(imported ? mapCSharpIdentifiers(m.params) as Param[] : m.params)
+        if (structure && !m.params.length) {
+          noArgs = true
+          if (m.body.kind !== 'block' || m.body.stmts.length) this.structDefaults.add(d)
+        }
+      } else if (structure && m.kind === 'field' && m.init && !m.modifiers.includes('静态') && !m.modifiers.includes('常')) {
+        const fields = this.structFields.get(d) ?? []
+        fields.push(m)
+        this.structFields.set(d, fields)
+      }
+    }
+    if (noArgs && this.structFields.has(d)) this.structDefaults.add(d)
+    const key = name + '/' + (d.typeParams?.length ?? 0)
+    if (constructors.length) this.constructors.set(key, { owner: d, signatures: constructors })
+    this.methods.set(name, methods)
   }
 
   private collectNames(d: Decl, prefix: string): void {
@@ -632,14 +802,16 @@ export class CSharpGen {
     this.push('using System.Collections;')
     if (!this.unity && !this.hotEntry) {
       this.push('using System.Text.Json;')
-      this.push('using System.Text.Json.Nodes;')
     }
     this.push('using System.Text.RegularExpressions;')
     if (this.unity) this.push('#if !UNITY_WEBGL || UNITY_EDITOR')
     this.push('using System.Diagnostics;')
     if (this.unity) this.push('#endif')
     this.push('using System.Runtime.InteropServices;')
-    if (this.unity) {
+    if (this.unity && this.hotComponent) {
+      this.push('using UnityEngine;')
+      this.push('using static 入口;')
+    } else if (this.unity) {
       this.push('using UnityEngine;')
       this.push('#if UNITY_6000_0_OR_NEWER || UNITY_7000_0_OR_NEWER')
       this.push('using CsayPhysicsMaterial = UnityEngine.PhysicsMaterial;')
@@ -649,7 +821,9 @@ export class CSharpGen {
       this.push('using CsayPhysicsMaterialCombine = UnityEngine.PhysicMaterialCombine;')
       this.push('#endif')
     }
-    if (this.unity && this.emitEntryCode) {
+    if (!this.unity && this.emitEntryCode && this.functions.size && this.decls.length)
+      this.push('using static 入口;')
+    if (this.unity && this.emitEntryCode && !this.hotComponent) {
       this.push(`using static ${this.unityGlobals};`)
       for (const imported of this.unityImports) this.push(`using static ${imported};`)
     }
@@ -658,13 +832,67 @@ export class CSharpGen {
 
   generate(): string {
     this.emitImports()
-    if (this.emitRuntimeCode) this.emitRuntime()
+    // 分文件生成时运行时只读预置声明，不能用当前文件有无等待决定是否提供共享类型。
+    const shared = this.unity && !this.hotEntry
+    if (this.emitRuntimeCode && shared) this.push(taskWaitRuntime(true))
+    const runtimeAt = this.out.length
+    const runtimeKey = `${!!this.waitBodies}/${this.hotAsync}`
+    if (this.emitRuntimeCode) {
+      if (!this.hotEntry) this.emitRuntime()
+      else {
+        // ALC 各自持有文件句柄，只有生成的 C# 文本可跨编译复用。
+        if (!CSharpGen.hotRuntime.has(runtimeKey)) {
+          const unity = this.unity
+          this.unity = false
+          const start = this.out.length
+          this.emitRuntime()
+          CSharpGen.hotRuntime.set(runtimeKey, indexHotRuntime(this.out.splice(start).join('\n')))
+          this.unity = unity
+        }
+        this.out.push('')
+      }
+    }
     for (const d of this.decls) {
       if (this.skipDecls.has(d.name)) continue
-      this.withHotSource(d.sourceFile, () => this.emitDecl(d))
+      if (this.hotUnityMembers && !d.sourceFile) this.emitDecl(d)
+      else this.withHotSource(d.sourceFile, () => this.emitDecl(d))
     }
     if (this.emitEntryCode) this.emitEntry()
+    if (this.hotAsync) this.push(HOT_ASYNC_CS)
+    if (this.emitRuntimeCode && !shared && this.waitBodies) this.push(taskWaitRuntime(false, !this.unity && !this.hotEntry))
+    if (this.emitRuntimeCode && this.hotUnityMembers?.size) this.emitHotUnityHelpers(this.hotUnityMembers)
+    if (this.emitRuntimeCode && this.hotEntry)
+      this.out[runtimeAt] = CSharpGen.hotRuntime.get(runtimeKey)!(this.out.slice(runtimeAt + 1).join('\n'), !!this.hotComponent)
     return this.out.join('\n') + '\n'
+  }
+
+  private emitHotUnityHelpers(used: Set<string>): void {
+    if (used.has('设更新模式')) used.add('固定动画更新')
+    let parts = CSharpGen.hotHelpers.get(this.unityUi)
+    if (!parts) {
+      // 只按本生成器输出的顶层成员切分，保留同名重载与包围它们的版本指令。
+      const start = this.out.length
+      this.emitUnityHelpers()
+      const lines = this.out.splice(start)
+      parts = []
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]
+        const method = /^    public static [^(]+ ([^ (]+)\(/.exec(line)
+        if (method) {
+          const first = i
+          if (lines[i + 1] === '    {') {
+            while (i < lines.length && lines[i] !== '    }') i++
+          }
+          parts.push({ name: method[1], code: lines.slice(first, i + 1).join('\n') })
+        } else if (line.startsWith('    public const AnimatorUpdateMode ')) {
+          parts.push({ name: '固定动画更新', code: line })
+        } else if (line.startsWith('    private static ')) {
+          parts.push({ name: '取实例ID', code: line })
+        } else parts.push({ code: line })
+      }
+      CSharpGen.hotHelpers.set(this.unityUi, parts)
+    }
+    for (const part of parts) if (!part.name || used.has(part.name)) this.out.push(part.code)
   }
 
   generateUnityFiles(): { name: string; code: string }[] {
@@ -680,12 +908,23 @@ export class CSharpGen {
       files.push({ name: `${name}.cs`, code: this.out.join('\n') + '\n' })
     }
     const declarations = this.decls.filter(d => !this.skipDecls.has(d.name) && !UNITY_PRELUDE_TYPES.has(d.name))
+    // MonoScript 通过短文件名寻找组件。普通同名类可以共享全局脚本。
+    const scripts = new Map<string, Decl>()
     for (const decl of declarations) {
-      if (decl.kind === 'class') emitFile(decl.name, () => this.emitDecl(decl))
+      if (decl.kind !== 'class') continue
+      const key = decl.name.slice(decl.name.lastIndexOf('.') + 1).toLowerCase()
+      const previous = scripts.get(key)
+      if (previous && !this.preserveNamespaces)
+        throw new CSharpUnsupported(`Unity 输出文件名冲突：「${decl.name}」`)
+      if (previous && this.isUnityBehaviour(previous) && this.isUnityBehaviour(decl))
+        throw new CSharpUnsupported(`「${previous.name}」和「${decl.name}」需要相同的组件文件名，请将两个组件分别放在不同文件夹的 .csay 文件中。`)
+      if (!previous || this.isUnityBehaviour(decl)) scripts.set(key, decl)
     }
+    const separate = new Set(scripts.values())
+    for (const decl of separate) emitFile(decl.name.slice(decl.name.lastIndexOf('.') + 1), () => this.emitDecl(decl))
     emitFile('Csay全局', () => {
       for (const decl of declarations) {
-        if (decl.kind !== 'class') this.emitDecl(decl)
+        if (!separate.has(decl)) this.emitDecl(decl)
       }
       this.emitUnityGlobals()
     })
@@ -702,7 +941,10 @@ export class CSharpGen {
   }
 
   private sourceLine(line: number): void {
-    if (this.sourcePath && !this.captured && line > 0) this.push(`#line ${line} "${this.sourcePath}"`)
+    if (!this.sourcePath || this.captured || line <= 0) return
+    // 相邻方法之间没有生成代码时，下一条映射直接覆盖上一条。
+    if (this.hotEntry && this.out.at(-1)?.trimStart() === '#line default') this.out.pop()
+    this.push(`#line ${line} "${this.sourcePath}"`)
   }
 
   private withHotSource(file: string | undefined, emit: () => void): void {
@@ -732,12 +974,12 @@ export class CSharpGen {
     return `${prefix}${this.fresh++}`
   }
 
-  private isDelegateType(t: string | null): boolean {
+  private isDelegateType(t: string | null | undefined): boolean {
     const name = (t ?? '').replace(/^委托:/, '')
     return this.typeKind.get(name) === 'delegate' || /^global::System\.(?:Action|Func)(?:<|$)/.test(name)
   }
 
-  private isInterfaceType(t: string | null): boolean {
+  private isInterfaceType(t: string | null | undefined): boolean {
     return this.typeKind.get(t ?? '') === 'interface'
   }
 
@@ -752,7 +994,10 @@ export class CSharpGen {
       const base = this.resolveType({ ...t, name: t.name.slice(0, -1) })
       return `${base}?`
     }
-    const name = this.typeName.get(t.name) ?? t.name.split('.').pop() ?? t.name
+    const name = this.typeName.get(t.name) ?? (this.preserveNamespaces ? t.name : t.name.split('.').pop() ?? t.name)
+    if (name === '任务' && !this.typeKind.has(name))
+      return 'global::System.Threading.Tasks.Task' + (t.typeArgs.length ? '<' + this.resolveType(t.typeArgs[0]) + '>' : '')
+    if (name === '取消源' && !this.typeKind.has(name)) return 'global::System.Threading.CancellationTokenSource'
     const signature = builtinCallable(t, this.typeKind.has(name))
     if (signature) {
       const invalid = callableTypeError(signature)
@@ -761,6 +1006,8 @@ export class CSharpGen {
       if (signature.kind === 'Func') args.push(this.resolveType(signature.ret))
       return `global::System.${signature.kind}${args.length ? '<' + args.join(', ') + '>' : ''}`
     }
+    if (this.hotUnityMembers && name === '物理材质') return 'UnityEngine.PhysicsMaterial'
+    if (this.hotUnityMembers && name === '摩擦组合') return 'UnityEngine.PhysicsMaterialCombine'
     if (this.unity && UNITY_TYPES[name] !== undefined) return UNITY_TYPES[name]
     if (this.unity && UNITY_ENUM_MEMBERS[name] !== undefined) return UNITY_ENUM_MEMBERS[name][0]
     const unityAlias = this.unityAliases?.get(name)
@@ -782,13 +1029,13 @@ export class CSharpGen {
     const args = t.typeArgs.length === 0
       ? ''
       : `<${t.typeArgs.map((x) => this.resolveType(x)).join(', ')}>`
-    return `${name}${args}`
+    return `${qualifiedCSharpType(name)}${args}`
   }
 
-  private typeParams(d: ClassLike): string {
+  private typeParams(d: ClassLike, bases: string): string {
     const ps = d.typeParams ?? []
-    if (ps.length === 0) return ''
-    let out = `<${ps.join(', ')}>`
+    if (ps.length === 0) return bases
+    let out = `<${ps.join(', ')}>${bases}`
     for (const p of ps) {
       const cs = d.typeConstraints?.[p]
       if (cs !== undefined && cs.length > 0) {
@@ -840,24 +1087,92 @@ export class CSharpGen {
   }
 
   private setLocalType(name: string, type: TypeRef): void {
+    this.captureAliases.delete(name)
     if (this.localTypes.get(name) === type) return
     this.localTypes.set(name, type)
     this.expressionTypes = undefined
   }
 
+  private withLocals(emit: () => void): void {
+    const outer = this.localTypes
+    const aliases = this.captureAliases
+    if (aliases.size) this.captureAliases = new Map(aliases)
+    this.localTypes = outer.child()
+    try {
+      emit()
+    } finally {
+      this.localTypes = outer
+      this.captureAliases = aliases
+      this.expressionTypes = undefined
+    }
+  }
+
+  private decimalValue(value: string, type?: string): string {
+    if (type === 'Csay十进制') return value
+    if (type === 'double' || type === 'float') return `Csay十进制.从双精度(${value})`
+    return `Csay十进制.从长((${type === 'ulong' ? 'ulong' : 'long'})(${value}))`
+  }
+
+  private castForTarget(expr: Expr, value: string, type?: string): string {
+    if (!type) return value
+    if (type === 'float') return `(float)(${value})`
+    if (type === 'long' || type === 'int') {
+      const source = this.exprType(expr)
+      if (source !== 'ulong' && !(type === 'int' && (source === 'long' || source === 'uint'))) return value
+    } else if (!ASSIGN_CASTS.has(type)) return value
+    return `unchecked((${type})(${value}))`
+  }
+
   private arg(a: Expr, expected?: string, rendered?: string): string {
-    if (a.kind === 'named') return `${a.name}: ${this.expr(a.value, expected)}`
+    if (a.kind === 'named') return `${a.name}: ${this.arg(a.value, expected)}`
     if (a.kind === 'byref') return `${a.mode === 'ref' ? 'ref' : 'out'} ${this.expr(a.expr)}`
     const value = rendered === undefined || a.kind === 'int' || a.kind === 'float' || a.kind === 'array'
       ? this.expr(a, expected) : rendered
     if (expected === 'Csay十进制') {
-      const type = this.exprType(a)
-      if (type === 'Csay十进制') return value
       if (a.kind === 'float' || a.kind === 'int') return value
-      if (type === 'double' || type === 'float') return `Csay十进制.从双精度(${value})`
-      return `Csay十进制.从长((long)(${value}))`
+      return this.decimalValue(value, this.exprType(a))
     }
-    return expected !== undefined && ASSIGN_CASTS.has(expected) ? `(${expected})(${value})` : value
+    return this.castForTarget(a, value, expected)
+  }
+
+  private constructorArgs(type: TypeRef | undefined, source: Expr[], overload?: number): string[] {
+    if (type?.kind !== 'named') return source.map(a => this.arg(a))
+    const name = this.typeName.get(type.name) ?? type.name
+    this.loadImportedType(name)
+    const group = this.constructors.get(name + '/' + type.typeArgs.length)
+    const params = group?.signatures[overload ?? 0]
+    if (!group || !params) return source.map(a => this.arg(a))
+    if (!params.length && this.structDefaults.has(group.owner))
+      return [`default(${this.resolveType(type)}.λ无参)`]
+    // C# 的 new 结构() 可能绕过带默认值的构造器。显式传值才能执行 Csay 选中的初始化逻辑。
+    if (!source.length && group.owner.kind === 'struct' && params.every(p => p.def !== null))
+      source = params.map(p => p.def!)
+    const names = group.owner.typeParams
+    const env = names?.length && names.length === type.typeArgs.length
+      ? new Map(names.map((name, i) => [name, type.typeArgs[i]])) : undefined
+    return this.signatureArgs(source, params, overload !== undefined, env)
+  }
+
+  private signatureArgs(source: Expr[], params: Param[], overloaded: boolean, env?: Map<string, TypeRef>): string[] {
+    // 多个候选都允许省略实参时，C# 自行重选可能产生 CS0121。展开选中签名的默认值。
+    const supplied = overloaded && source.length < params.length ? new Set<Param>() : undefined
+    const args = source.map((a, i) => {
+      const p = a.kind === 'named' ? params.find(p => p.name === a.name)! : params[i]
+      supplied?.add(p)
+      const value = a.kind === 'named' ? a.value : a
+      const prefix = a.kind === 'named' ? a.name + ': ' : ''
+      if (value.kind === 'byref') return prefix + this.arg(value)
+      const expected = this.resolveType(env ? substType(p.type, env) : p.type)
+      const rendered = this.arg(value, expected)
+      return prefix + (overloaded ? `(${expected})(${rendered})` : rendered)
+    })
+    // 保留显式实参的求值顺序，命名实参后只能追加带名称的默认值。
+    if (supplied) for (const p of params) {
+      if (supplied.has(p)) continue
+      const expected = this.resolveType(env ? substType(p.type, env) : p.type)
+      args.push(`${p.name}: (${expected})(${this.arg(p.def!, expected)})`)
+    }
+    return args
   }
 
   private baseList(d: ClassLike): string {
@@ -887,7 +1202,9 @@ export class CSharpGen {
     if ((d.typeParams?.length ?? 0) > 0 || d.modifiers.includes('抽象')) return false
     return d.members.some((m) => {
       if (m.kind !== 'method' || m.modifiers.includes('静态')) return false
-      if (UNITY_LIFECYCLE[m.name] === undefined || this.resolveType(m.ret) !== 'void') return false
+      if (UNITY_LIFECYCLE[m.name] === undefined) return false
+      const result = this.resolveType(m.ret)
+      if (result !== 'void' && !(m.modifiers.includes('异步') && result === 'global::System.Threading.Tasks.Task')) return false
       if (m.params.length === 0) return true
       if (!UNITY_COLLISION_LIFECYCLE.has(m.name) || m.params.length !== 1) return false
       const t = this.resolveType(m.params[0].type)
@@ -896,10 +1213,18 @@ export class CSharpGen {
   }
 
   private emitDecl(d: Decl): void {
+    const dot = d.name.lastIndexOf('.')
+    if (dot < 0) return this.emitType(d, d.name)
+    this.open('namespace ' + d.name.slice(0, dot))
+    this.emitType(d, d.name.slice(dot + 1))
+    this.close()
+  }
+
+  private emitType(d: Decl, shortName: string): void {
     this.sourceLine(d.line)
     if (this.unity && (Object.hasOwn(UNITY_TYPES, d.name) || Object.hasOwn(UNITY_ENUM_MEMBERS, d.name))) return
     if (d.kind === 'enum') {
-      this.push(`${this.typeModifiers(d.modifiers)}enum ${d.name}`)
+      this.push(`${this.typeModifiers(d.modifiers)}enum ${shortName}`)
       this.push('{')
       this.indent++
       for (const item of d.items) {
@@ -912,21 +1237,236 @@ export class CSharpGen {
       return
     }
     if (d.kind === 'delegate') {
-      this.push(`${this.typeModifiers(d.modifiers)}delegate ${this.resolveType(d.ret)} ${d.name}(${this.params(d.params)});`)
+      this.withLocals(() => this.push(`${this.typeModifiers(d.modifiers)}delegate ${this.resolveType(d.ret)} ${shortName}(${this.params(d.params)});`))
       this.push('')
       return
     }
     if (d.kind === 'namespace') return
     const kw = d.kind === 'class' ? 'class' : d.kind === 'struct' ? 'struct' : 'interface'
     const behaviour = this.isUnityBehaviour(d)
-    const bases = behaviour && d.bases.length === 0 ? ' : MonoBehaviour' : this.baseList(d)
-    this.open(`${this.typeModifiers(d.modifiers)}${kw} ${d.name}${this.typeParams(d)}${bases}`)
-    if (d.kind === 'class' && !d.modifiers.includes('静态')) {
-      this.push(`public T __Csay克隆<T>() where T : class => (T)MemberwiseClone();`)
+    let bases = behaviour && d.bases.length === 0 ? ' : MonoBehaviour' : this.baseList(d)
+    const data = !behaviour && d.kind !== 'interface' && !d.modifiers.includes('静态') &&
+      !(this.unity && UNITY_PRELUDE_TYPES.has(d.name))
+    if (data) bases += (bases ? ', ' : ' : ') + 'global::Csay运行时.IJSON对象'
+    const sealed = d.kind === 'class' && d.modifiers.includes('密封') ? 'sealed ' : ''
+    this.open(`${this.typeModifiers(d.modifiers)}${sealed}${kw} ${shortName}${this.typeParams(d, bases)}`)
+    // C# 8 的结构不能声明无参构造器或实例字段初值。空结构沿用零初始化，
+    // 需要执行初始化时用专用参数明确选中构造器，保留对象初始化器的执行顺序。
+    if (this.structDefaults.has(d)) this.push('public readonly struct λ无参 { }')
+    const fields = this.structFields.get(d)
+    if (fields) {
+      this.push('private readonly struct λ字段 { }')
+      this.open(`private ${shortName}(λ字段 λ) : this()`)
+      for (const field of fields) {
+        this.sourceLine(field.line)
+        const value = this.hotComponent ? `λ初值λ${field.name}()` : this.initText(field.init!, this.resolveType(field.type))
+        this.push(`this.${field.name} = ${value};`)
+      }
+      this.close()
     }
-    for (const m of d.members) this.emitMember(m, d, behaviour)
+    if (data) this.emitJsonFields(d)
+    if (d.kind === 'class' && !d.modifiers.includes('静态')) {
+      const inherited = d.bases.some(b => b.kind === 'named' && this.typeKind.get(b.name) === 'class' &&
+        !this.skipDecls.has(this.typeName.get(b.name) ?? b.name) && !(this.unity && UNITY_PRELUDE_TYPES.has(b.name)))
+      if (!inherited) {
+        let result = '__Csay副本'
+        while (d.typeParams?.includes(result)) result += '_'
+        this.push(`public ${result} __Csay克隆<${result}>() where ${result} : class => (${result})MemberwiseClone();`)
+      }
+    }
+    for (const m of d.members) this.withLocals(() => this.emitMember(m, d, behaviour))
+    if (behaviour && this.hotComponent === d.name) this.emitHotAttachment(d)
     this.close()
     this.push('')
+  }
+
+  // 显式接口不占用用户的成员名，也不需要在 Player 中反射查找字段。
+  private emitJsonFields(owner: ClassLike): void {
+    this.open('void global::Csay运行时.IJSON对象.写字段(ref global::Csay运行时.JSON字段 __字段)')
+    const seen = new Set<string>()
+    const owners = new Set<ClassLike>()
+    let current: ClassLike | undefined = owner
+    while (current && !owners.has(current)) {
+      owners.add(current)
+      for (const field of current.members) {
+        if (field.kind === 'ctor') continue
+        const name = csharpIdentifier(field.name)
+        // 派生类的私有字段或属性也能遮住基类字段，不能借基类的可见性读出它们。
+        if (seen.has(name)) continue
+        seen.add(name)
+        if (field.kind !== 'field' || !field.modifiers.includes('公开') ||
+            field.modifiers.includes('静态') || field.modifiers.includes('常')) continue
+        if (!isJsonDataField(field.type, name => this.typeKind.get(this.typeName.get(name) ?? name))) continue
+        const key = name.replace(/λ([0-9a-f]+)λ/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+        const value = field.type.kind === 'named' && field.type.name === '文本' ? `this.${name} ?? ""` : `this.${name}`
+        const method = field.type.kind === 'array' ? '添加数组' : '添加'
+        this.push(`__字段.${method}(${JSON.stringify(key)}, ${value});`)
+      }
+      const bases: TypeRef[] = current.bases
+      current = undefined
+      for (const base of bases) {
+        if (base.kind !== 'named') continue
+        const name = csharpIdentifier(base.name)
+        const qualified = this.typeName.get(name) ?? (this.preserveNamespaces ? name : name.split('.').pop()!)
+        current = this.jsonOwners.get(qualified)
+        if (current) break
+      }
+    }
+    this.close()
+  }
+
+  private hotInvocation(call: string, async: boolean): string {
+    if (!this.hotAsync) return `${async ? 'await ' : ''}${call};`
+    if (!async) return `using (__Csay工作.Enter()) ${call};`
+    // 绑定只覆盖同步入口。跨 await 持有线程变量会把同一帧的其他调用也归到这个实例。
+    return `global::System.Threading.Tasks.Task __Csay回调; using (__Csay工作.Enter()) __Csay回调 = ${call}; await __Csay回调;`
+  }
+
+  private emitHotAttachment(d: ClassLike): void {
+    // 生成的挂载逻辑不沿用最后一条用户语句的行号。回调入口单独映射到方法声明。
+    if (this.sourcePath) this.push('#line default')
+    const componentType = qualifiedCSharpType(d.name)
+    if (this.hotAsync) {
+      this.push('[global::System.NonSerialized] private readonly global::__Csay调度.Scope __Csay工作 = new global::__Csay调度.Scope();')
+      this.push(`public static void __Csay暂停任务(MonoBehaviour target, bool pause) => ((${componentType})target).__Csay工作.Pause(pause);`)
+      this.push(`public static void __Csay结束任务(MonoBehaviour target) => ((${componentType})target).__Csay工作.Stop();`)
+    }
+    // AddComponent 在活跃对象上同步唤醒。先停住候选实例，迁移后才接收生命周期消息。
+    this.push('[global::System.ThreadStatic] private static bool __Csay换版中;')
+    this.push('[global::System.ThreadStatic] private static global::System.Action<global::System.Exception> __Csay挂载中;')
+    this.push('private bool __Csay已唤醒, __Csay已启动;')
+    this.push('[global::System.NonSerialized] private bool __Csay暂缓;')
+    this.open('public void __Csay暂缓唤醒(bool pause)')
+    this.push('__Csay暂缓 = pause;')
+    this.push('if (!pause && didAwake && !__Csay已唤醒) Awake();')
+    this.close()
+    this.push('[global::System.NonSerialized] private global::System.Action<global::System.Exception> __Csay确认;')
+    this.push('[global::System.NonSerialized] private int __Csay待验证;')
+    const handler = (name: string, frame = false) => d.members.find((m): m is Extract<Member, {kind: 'method'}> =>
+      m.kind === 'method' && m.name === name && !m.modifiers.includes('静态') && (frame || !m.params.length))
+    const destroy = handler('销毁')
+    const trackFirstMount = destroy || handler('唤醒')
+    if (trackFirstMount) this.push('[global::System.NonSerialized] private bool __Csay初次挂载;')
+    const callbacks = ['唤醒', '启用', '启动', '更新', '固定更新', '晚更新']
+    const asyncFrame = callbacks.some(name => handler(name, true)?.modifiers.includes('异步'))
+    if (asyncFrame) this.push('[global::System.NonSerialized] private int __Csay验证中;')
+    let pending = 0
+    for (const [index, name] of callbacks.entries()) {
+      const frame = index >= 3
+      const method = handler(name, frame)
+      if (!method && name !== '唤醒' && name !== '启动') continue
+      const async = !!method?.modifiers.includes('异步')
+      const args = method?.params.length ?? 0
+      if (method && (this.resolveType(method.ret) !== (async ? 'global::System.Threading.Tasks.Task' : 'void') ||
+          (args > 0 && (async || args !== 1 || this.resolveType(method.params[0].type) !== 'float'))))
+        throw new CSharpUnsupported(`「${name}」应为无返回值的实例方法${frame ? '，可接收一个浮点数时间参数' : ''}。`)
+      const delta = name === '固定更新' ? 'fixedDeltaTime' : 'deltaTime'
+      const bit = 1 << index
+      pending |= bit
+      this.open(`private ${async ? 'async ' : ''}void ${UNITY_LIFECYCLE[name]}()`)
+      if (name === '唤醒') {
+        this.push('if (__Csay换版中) { enabled = false; return; }')
+        this.push('if (__Csay挂载中 != null) __Csay开始挂载();')
+        this.push('if (__Csay暂缓) return;')
+      }
+      if (name === '唤醒' || name === '启动') {
+        this.push(`if (__Csay已${name}) { __Csay通过(${bit}); return; }`)
+        this.push(`__Csay已${name} = true;`)
+      }
+      if (method) {
+        if (async) {
+          // 同一异步回调可能重叠，后一次提前结束不能代替第一次通过验证。
+          this.push(`bool first = (__Csay待验证 & ${bit}) != 0 && (__Csay验证中 & ${bit}) == 0;`)
+          this.push(`if (first) __Csay验证中 |= ${bit};`)
+        }
+        this.sourceLine(method.line)
+        const call = `${name}(${args ? 'UnityEngine.Time.' + delta : ''})`
+        this.push(`try { ${this.hotInvocation(call, async)} }`)
+        if (this.sourcePath) this.push('#line default')
+        this.open('catch (global::System.Exception error)')
+        if (this.hotAsync) this.push('if (__Csay工作.Stopped) { if (error is global::__Csay调度.Scope.Retired) return; throw; }')
+        this.push('if (__Csay确认 == null) throw;')
+        this.push('var notify = __Csay确认; __Csay确认 = null;')
+        if (destroy) this.push('__Csay待提交 = true;')
+        if (name === '唤醒') this.push('if (__Csay初次挂载) enabled = false;')
+        this.push('notify(error); return;')
+        this.close()
+        if (this.hotAsync && async) this.push('if (__Csay工作.Stopped) return;')
+      }
+      this.push(`${async ? 'if (first) ' : ''}__Csay通过(${bit});`)
+      this.close()
+    }
+    // 活跃对象在 AddComponent 内执行 Awake，未激活对象则在返回后直接登记。
+    this.open('private void __Csay开始挂载()')
+    this.push('__Csay确认 = __Csay挂载中; __Csay挂载中 = null;')
+    this.push(`__Csay待验证 = ${pending};`)
+    if (trackFirstMount) this.push('__Csay初次挂载 = true;')
+    this.close()
+    this.open('public static MonoBehaviour __Csay挂载(UnityEngine.GameObject target, global::System.Action<global::System.Exception> confirm)')
+    this.push('var outer = __Csay挂载中; __Csay挂载中 = confirm;')
+    this.open('try')
+    this.push(`var component = (${componentType})target.AddComponent(typeof(${componentType}));`)
+    this.push('if (component != null && __Csay挂载中 != null) component.__Csay开始挂载();')
+    this.push('return component;')
+    this.close()
+    this.push('finally { __Csay挂载中 = outer; }')
+    this.close()
+    this.open('private void __Csay通过(int bit)')
+    this.push('if (__Csay确认 == null || (__Csay待验证 &= ~bit) != 0) return;')
+    this.push('var notify = __Csay确认; __Csay确认 = null; notify(null);')
+    this.close()
+    if (destroy) {
+      this.push('[global::System.NonSerialized] private bool __Csay待提交;')
+      const async = destroy.modifiers.includes('异步')
+      this.sourceLine(destroy.line)
+      const stop = this.hotAsync ? '__Csay工作.Stop(); ' : ''
+      this.push(`private ${async ? 'async ' : ''}void OnDestroy() { ${stop}if (!__Csay待提交 && !__Csay暂缓 && (__Csay初次挂载 || __Csay确认 == null)) ${async ? 'await ' : ''}销毁(); }`)
+      if (this.sourcePath) this.push('#line default')
+    } else if (this.hotAsync) this.push('private void OnDestroy() => __Csay工作.Stop();')
+    const reload = handler('重载后')
+    if (reload?.kind === 'method' && (reload.modifiers.includes('异步') || this.resolveType(reload.ret) !== 'void'))
+      throw new CSharpUnsupported('「重载后」必须是同步、无返回值的实例方法。')
+    this.open('public static MonoBehaviour __Csay换版(MonoBehaviour previous, global::System.Action<MonoBehaviour> migrate, global::System.Action<global::System.Exception> confirm)')
+    this.push(`${componentType} next;`)
+    this.push('__Csay换版中 = true;')
+    this.push(`try { next = (${componentType})previous.gameObject.AddComponent(typeof(${componentType})); }`)
+    this.push('finally { __Csay换版中 = false; }')
+    this.push('if (next == null) throw new global::System.InvalidOperationException("Unity 未能创建新版组件。");')
+    if (destroy) this.push('next.__Csay待提交 = true;')
+    this.open('try')
+    this.push('next.enabled = false;')
+    this.push('migrate(next);')
+    this.push('next.__Csay已唤醒 |= previous.didAwake;')
+    this.push('next.__Csay已启动 |= previous.didStart;')
+    if (reload) {
+      this.sourceLine(reload.line)
+      this.push(this.hotAsync ? 'using (next.__Csay工作.Enter()) next.重载后();' : 'next.重载后();')
+      if (this.sourcePath) this.push('#line default')
+    }
+    if (destroy) this.push('next.__Csay待提交 = false;')
+    this.push(`next.__Csay待验证 = next.didAwake ? ${pending & ~1} : ${pending};`)
+    this.push('next.__Csay确认 = confirm;')
+    this.push('return next;')
+    this.close()
+    this.push(`catch { ${this.hotAsync ? 'next.__Csay工作.Stop(); ' : ''}UnityEngine.Object.Destroy(next); throw; }`)
+    this.close()
+  }
+
+  // 首次挂起后才能拿到返回的 Task。单独生成内部异步方法，保留原签名和结构体的 this。
+  private emitWaitBody(mods: string, result: string, name: string, params: Param[], parameters: string,
+    body: Stmt, innerMods: string): void {
+    const link = this.next('λ等待')
+    const inner = this.next(name + 'λ执行')
+    const type = 'global::__Csay任务.等待链'
+    this.open(`${mods}${result} ${name}(${parameters})`)
+    this.push(`var ${link} = new ${type}();`)
+    this.push(`return ${link}.绑定(${inner}(${[link, ...params.map(p => p.name)].join(', ')}));`)
+    this.close()
+    this.push(`${innerMods}async ${result} ${inner}(${type} ${link}${parameters ? ', ' + parameters : ''})`)
+    const outer = this.waitLink
+    this.waitLink = link
+    try { this.emitStmt(body) }
+    finally { this.waitLink = outer }
   }
 
   private emitMember(m: Member, owner: ClassLike, behaviour: boolean): void {
@@ -937,23 +1477,61 @@ export class CSharpGen {
         throw new CSharpUnsupported(`常字段「${m.name}」缺少初始值`)
       }
       const mods = iface ? '' : this.memberModifiers(m, true)
-      const init = m.init === null ? '' : ` = ${this.expr(m.init, this.resolveType(m.type))}`
-      if (behaviour && !m.modifiers.includes('公开') && !m.modifiers.includes('静态') &&
+      const type = this.resolveType(m.type)
+      const instance = !m.modifiers.includes('静态') && !m.modifiers.includes('常')
+      const inConstructor = instance && this.structFields.has(owner)
+      let value = m.init === null || (inConstructor && !this.hotComponent) ? null : this.initText(m.init, type)
+      // 嵌套状态换版时只执行缺失字段的初值，不能重跑业务构造函数。
+      if (this.hotComponent && !behaviour && instance && value !== null) {
+        const factory = 'λ初值λ' + m.name
+        this.push(`private static ${type} ${factory}() => ${value};`)
+        value = inConstructor ? null : factory + '()'
+      }
+      const runtimeOnly = m.type.kind === 'named' && ['任务', '取消源'].includes(m.type.name) && !this.typeKind.has(m.type.name)
+      if (behaviour && !runtimeOnly && !m.modifiers.includes('公开') && !m.modifiers.includes('静态') &&
           !m.modifiers.includes('常') && !m.modifiers.includes('只读')) {
         this.push('[SerializeField]')
       }
-      this.push(`${mods}${this.resolveType(m.type)} ${m.name}${init};`)
+      if (this.hotComponent && instance) {
+        const shape = containerShape(m.type)
+        if (shape) this.push(`[global::入口.CsayContainerShapeAttribute("${shape}")]`)
+      }
+      this.push(`${mods}${type} ${m.name}${value === null ? '' : ' = ' + value};`)
       return
     }
     if (m.kind === 'method') {
       const mods = iface ? '' : this.memberModifiers(m, false)
-      const isLifecycle = behaviour && !m.modifiers.includes('静态') && this.resolveType(m.ret) === 'void' &&
+      const asyncMethod = m.modifiers.includes('异步') && m.body !== null
+      const result = this.resolveType(m.ret)
+      const isLifecycle = behaviour && !m.modifiers.includes('静态') &&
+        (result === 'void' || (asyncMethod && result === 'global::System.Threading.Tasks.Task')) &&
         UNITY_LIFECYCLE[m.name] !== undefined &&
         (m.params.length === 0 || (UNITY_COLLISION_LIFECYCLE.has(m.name) && m.params.length === 1))
-      const methodName = isLifecycle ? UNITY_LIFECYCLE[m.name] : m.name
-      const head = `${mods}${this.resolveType(m.ret)} ${methodName}(${this.params(m.params)})`
+      const wrapped = isLifecycle && this.hotComponent === owner.name &&
+        ['唤醒', '启用', '启动', '更新', '固定更新', '晚更新', '销毁'].includes(m.name)
+      const scoped = isLifecycle && this.hotAsync && this.hotComponent === owner.name &&
+        (UNITY_COLLISION_LIFECYCLE.has(m.name) || m.name === '禁用')
+      const methodName = isLifecycle && !asyncMethod && !wrapped && !scoped ? UNITY_LIFECYCLE[m.name] : m.name
+      const parameters = this.params(m.params)
+      if (isLifecycle && !wrapped && (asyncMethod || scoped)) {
+        const args = m.params.map(p => p.name).join(', ')
+        const head = `private ${asyncMethod ? 'async ' : ''}void ${UNITY_LIFECYCLE[m.name]}(${parameters})`
+        const call = `${m.name}(${args})`
+        if (scoped) {
+          this.open(head)
+          if (m.name !== '禁用') this.push('if (__Csay工作.Suspended) return;')
+          this.push(`try { ${this.hotInvocation(call, asyncMethod)} } catch (global::__Csay调度.Scope.Retired) { }`)
+          this.close()
+        } else this.push(`${head} => await ${call};`)
+      }
+      if (m.body && this.waitBodies?.has(m.body)) {
+        return this.emitWaitBody(mods, result, methodName, m.params, parameters, m.body,
+          m.modifiers.includes('静态') ? 'private static ' : 'private ')
+      }
+      const head = `${mods}${asyncMethod ? 'async ' : ''}${result} ${methodName}(${parameters})`
       if (m.exprBody !== undefined && m.exprBody !== null) {
-        this.push(`${head} => ${this.expr(m.exprBody)};`)
+        const expr = m.exprBody.kind === 'unary' && m.exprBody.op === '等待' ? this.exprStmt(m.exprBody) : this.expr(m.exprBody)
+        this.push(`${head} => ${this.castForTarget(m.exprBody, expr, result)};`)
         return
       }
       if (m.body === null) {
@@ -976,12 +1554,15 @@ export class CSharpGen {
       if (!iface && !m.modifiers.some((x) => x === '公开' || x === '私有' || x === '保护' || x === '内部')) {
         mods = 'public '
       }
-      let initializer = m.baseArgs === null ? '' : ` : base(${m.baseArgs.map((x) => this.arg(x)).join(', ')})`
-      if (this.unity && owner.kind === 'struct') {
-        if (m.params.length === 0) throw new CSharpUnsupported('Unity C# 8 不支持显式无参结构构造器')
-        initializer = ' : this()'
+      const parameters = !m.params.length && this.structDefaults.has(owner) ? 'λ无参 λ' : this.params(m.params)
+      const base = owner.bases.find(b => b.kind === 'named' && this.typeKind.get(b.name) !== 'interface')
+      let initializer = m.baseArgs === null && m.baseOverload === undefined ? ''
+        : ` : base(${this.constructorArgs(base, m.baseArgs ?? [], m.baseOverload).join(', ')})`
+      if ((this.unity || this.hotEntry) && owner.kind === 'struct') {
+        if (!m.params.length && !this.structDefaults.has(owner)) return
+        initializer = this.structFields.has(owner) ? ' : this(default(λ字段))' : ' : this()'
       }
-      this.push(`${mods}${m.name}(${this.params(m.params)})${initializer}`)
+      this.push(`${mods}${m.name}(${parameters})${initializer}`)
       this.emitStmt(m.body)
       return
     }
@@ -989,7 +1570,7 @@ export class CSharpGen {
       const mods = iface ? '' : this.memberModifiers(m, false)
       const type = this.resolveType(m.type)
       if (m.exprBody !== undefined && m.exprBody !== null) {
-        this.push(`${mods}${type} ${m.name} => ${this.expr(m.exprBody)};`)
+        this.push(`${mods}${type} ${m.name} => ${this.castForTarget(m.exprBody, this.expr(m.exprBody), type)};`)
         return
       }
       this.push(`${mods}${type} ${m.name}`)
@@ -999,7 +1580,9 @@ export class CSharpGen {
         this.push(`${a.kind}${iface ? ';' : ''}`)
         if (!iface) {
           this.indent++
+          this.setterType = a.kind === 'set' ? type : undefined
           this.emitStmt(a.body)
+          this.setterType = undefined
           this.indent--
         }
       }
@@ -1021,8 +1604,11 @@ export class CSharpGen {
     this.push('private Csay十进制(decimal v, bool 已量化) { 值 = 已量化 ? v : 截断(v); }')
     this.push('public static Csay十进制 从文本(string s) => new Csay十进制(decimal.Parse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture), true);')
     this.push('public static Csay十进制 从长(long v) => new Csay十进制((decimal)v, true);')
+    this.push('public static Csay十进制 从长(ulong v) => new Csay十进制((decimal)v, true);')
     this.push('public static Csay十进制 从双精度(double v) => new Csay十进制((decimal)v, false);')
     this.push('public static implicit operator Csay十进制(long v) => 从长(v);')
+    this.push('public static implicit operator Csay十进制(ulong v) => 从长(v);')
+    this.push('public static explicit operator ulong(Csay十进制 v) => v.值 < 0 ? unchecked(0UL - (ulong)(-v.值)) : (ulong)v.值;')
     this.push('public static explicit operator long(Csay十进制 v) => (long)decimal.Truncate(v.值);')
     this.push('public static explicit operator double(Csay十进制 v) => (double)v.值;')
     this.push('public static Csay十进制 operator +(Csay十进制 a, Csay十进制 b) => new Csay十进制(a.值 + b.值, false);')
@@ -1054,142 +1640,33 @@ export class CSharpGen {
     this.close()
   }
 
-  private emitDotNetJson(): void {
-    this.open('private static JsonNode JSON根(string json)')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('var root = JsonNode.Parse(json);')
-    this.push('if (root is JsonObject || root is JsonArray) return root;')
-    this.push('throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
+
+  private emitTerminalTimer(): void {
+    const threading = 'global::System.Threading'
+    const task = threading + '.Tasks.Task'
+    // Task.Delay 的取消通知可延至线程池。终端的组合状态要在请求取消返回前更新。
+    this.open('private sealed class 终端计时 : global::System.IDisposable')
+    this.push(`private readonly ${threading}.Timer timer;`)
+    this.push(`private readonly ${threading}.CancellationToken token;`)
+    this.push(`private readonly ${threading}.CancellationTokenRegistration registration;`)
+    this.push(`private readonly ${task}CompletionSource<bool> signal = new ${task}CompletionSource<bool>();`)
+    this.push(`public ${task} 结果 => signal.Task;`)
+    this.push(`public ${threading}.CancellationToken 令牌 => token;`)
+    this.open(`public 终端计时(int ms, ${threading}.CancellationTokenSource source)`)
+    this.push('token = source?.Token ?? default;')
+    this.push('if (token.CanBeCanceled) registration = token.Register(state => ((终端计时)state).取消(), this);')
+    this.push('if (signal.Task.IsCompleted) return;')
+    this.push('if (ms == 0) { signal.TrySetResult(true); return; }')
+    this.push(`timer = new ${threading}.Timer(state => ((终端计时)state).到期(), this, ms, -1);`)
+    // 构造期间外部线程也可取消，回调当时可能尚未看到 timer 字段。
+    this.push('if (signal.Task.IsCompleted) timer.Dispose();')
     this.close()
-    this.open('private static JsonNode JSON取节点(JsonNode node, List<object> tokens)')
-    this.push('foreach (var token in tokens)')
-    this.push('{')
-    this.indent++
-    this.push('if (token is int index)')
-    this.push('{')
-    this.indent++
-    this.push('if (!(node is JsonArray array) || index < 0 || index >= array.Count) throw new FormatException();')
-    this.push('node = array[index];')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('if (!(node is JsonObject obj) || !obj.TryGetPropertyValue((string)token, out node)) throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('return node;')
+    this.push('private void 取消() { if (signal.TrySetCanceled(token)) timer?.Dispose(); }')
+    this.push('private void 到期() { if (signal.TrySetResult(true)) Dispose(); }')
+    this.open('public void Dispose()')
+    this.push('timer?.Dispose();')
+    this.push('registration.Dispose();')
     this.close()
-    this.open('private static string JSON字段值(JsonElement value)')
-    this.push('if (value.ValueKind == JsonValueKind.String) return value.GetString() ?? "";')
-    this.push('if (value.ValueKind == JsonValueKind.True) return "真";')
-    this.push('if (value.ValueKind == JsonValueKind.False) return "假";')
-    this.push('return value.GetRawText();')
-    this.close()
-    this.open('public static Dictionary<string, string> JSON解析(string json)')
-    this.push('var map = new Dictionary<string, string>();')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('using var doc = JsonDocument.Parse(json);')
-    this.push('var root = doc.RootElement;')
-    this.push('if (root.ValueKind == JsonValueKind.Object)')
-    this.push('{')
-    this.indent++
-    this.push('foreach (var prop in root.EnumerateObject())')
-    this.push('{')
-    this.indent++
-    this.push('map[prop.Name] = JSON字段值(prop.Value);')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('else if (root.ValueKind == JsonValueKind.Array)')
-    this.push('{')
-    this.indent++
-    this.push('int index = 0;')
-    this.push('foreach (var item in root.EnumerateArray())')
-    this.push('{')
-    this.indent++
-    this.push('map["[" + index + "]"] = JSON字段值(item);')
-    this.push('index++;')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('else throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.push('return map;')
-    this.close()
-    this.open('public static string JSON取值(string json, string path)')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('using var doc = JsonDocument.Parse(json);')
-    this.push('var node = doc.RootElement;')
-    this.push('if (node.ValueKind != JsonValueKind.Object && node.ValueKind != JsonValueKind.Array) throw new FormatException();')
-    this.push('foreach (var token in JSON标记(path))')
-    this.push('{')
-    this.indent++
-    this.push('if (token is int index)')
-    this.push('{')
-    this.indent++
-    this.push('if (node.ValueKind != JsonValueKind.Array || index < 0 || index >= node.GetArrayLength()) throw new FormatException();')
-    this.push('node = node[index];')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('if (node.ValueKind != JsonValueKind.Object || !node.TryGetProperty((string)token, out node)) throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.indent--
-    this.push('}')
-    this.push('if (node.ValueKind == JsonValueKind.String) return node.GetString() ?? "";')
-    this.push('return node.GetRawText();')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.close()
-    this.open('public static string JSON设置(string json, string path, string value)')
-    this.push('var root = JSON根(json);')
-    this.push('var tokens = JSON标记(path);')
-    this.push('JsonNode replacement;')
-    this.push('try')
-    this.push('{')
-    this.indent++
-    this.push('using var doc = JsonDocument.Parse(value);')
-    this.push('replacement = JsonNode.Parse(value);')
-    this.indent--
-    this.push('}')
-    this.push('catch (JsonException) { throw new FormatException(); }')
-    this.push('var parent = JSON取节点(root, tokens.GetRange(0, tokens.Count - 1));')
-    this.push('var last = tokens[tokens.Count - 1];')
-    this.push('if (last is int index)')
-    this.push('{')
-    this.indent++
-    this.push('if (!(parent is JsonArray array) || index < 0 || index >= array.Count) throw new FormatException();')
-    this.push('array[index] = replacement;')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('if (!(parent is JsonObject obj) || !obj.ContainsKey((string)last)) throw new FormatException();')
-    this.push('obj[(string)last] = replacement;')
-    this.indent--
-    this.push('}')
-    this.push('return root.ToJsonString(JSON选项);')
     this.close()
   }
 
@@ -1201,6 +1678,191 @@ export class CSharpGen {
       this.push('#endif')
     }
     this.open(this.unity ? 'public static partial class Csay运行时' : 'public static class Csay运行时')
+    // 保留 C# 调用方看到的原对象。只有装箱时可能丢失类型区别的容器需要登记。
+    this.push('private static readonly global::System.Runtime.CompilerServices.ConditionalWeakTable<object, string> 容器形状 = new global::System.Runtime.CompilerServices.ConditionalWeakTable<object, string>();')
+    // 隔离捕获 shape 的闭包，重复装箱命中时不创建闭包对象。
+    this.push('private static void 登记容器(object value, string shape) => 容器形状.GetValue(value, _ => shape);')
+    this.open('public static T 记容器<T>(T value, string shape) where T : class')
+    this.push('if (value != null && !容器形状.TryGetValue(value, out _)) 登记容器(value, shape);')
+    this.push('return value;')
+    this.close()
+    this.open('public static bool 匹配容器<T>(object value, string shape, out T result) where T : class')
+    this.push('if (value is T item && (容器形状.TryGetValue(value, out var stored) ? stored : "") == shape) { result = item; return true; }')
+    this.push('result = null;')
+    this.push('return false;')
+    this.close()
+    this.open('public static T 取容器<T>(object value, string shape) where T : class')
+    this.push('if (value == null) return null;')
+    this.push('if (匹配容器<T>(value, shape, out var result)) return result;')
+    this.push('throw new InvalidCastException("任意中的值与目标容器类型不匹配");')
+    this.close()
+    const terminal = !this.unity && !this.hotEntry
+    const trackGroups = this.unity || !!this.waitBodies
+    this.open('public static global::System.Threading.Tasks.Task 延时(long ms, global::System.Threading.CancellationTokenSource source = null)')
+    this.push('if (ms < 0 || ms > int.MaxValue) throw new ArgumentException("延时毫秒数超出范围");')
+    if (terminal) this.push('if (source != null && ms > 0 && !source.IsCancellationRequested) return new 终端计时((int)ms, source).结果;')
+    this.push('return global::System.Threading.Tasks.Task.Delay((int)ms, source?.Token ?? default);')
+    this.close()
+    this.open('public static async global::System.Threading.Tasks.Task 让出()')
+    this.push('await global::System.Threading.Tasks.Task.Yield();')
+    this.close()
+    const task = 'global::System.Threading.Tasks.Task'
+    const cancellation = 'global::System.Threading.CancellationTokenSource'
+    this.open(`public static void 请求取消(${cancellation} source)`)
+    this.push('if (source == null) throw new InvalidOperationException("取消源为空");')
+    if (terminal) {
+      // Cancel 可以在调用栈上触发回调，先让已经挂起的等待方回到自己的队列。
+      this.push('var context = global::System.Threading.SynchronizationContext.Current;')
+      this.push('global::System.Threading.SynchronizationContext.SetSynchronizationContext(null);')
+      this.push('try { source.Cancel(); }')
+      this.push('finally { global::System.Threading.SynchronizationContext.SetSynchronizationContext(context); }')
+    } else this.push('source.Cancel();')
+    this.close()
+    if (terminal) {
+      this.emitTerminalTimer()
+      // 只同步传递运行时内部的完成通知。用户等待仍由终端队列调度。
+      this.open('private readonly struct 组合通知 : global::System.Runtime.CompilerServices.INotifyCompletion')
+      this.push(`private readonly ${task} input;`)
+      this.push(`public 组合通知(${task} input) { this.input = input; }`)
+      this.push('public 组合通知 GetAwaiter() => this;')
+      this.push('public bool IsCompleted => input.IsCompleted;')
+      this.push('public void GetResult() => input.GetAwaiter().GetResult();')
+      // ExecuteSynchronously 在调用栈过深时会改用线程池。只在嵌套通知时入队，
+      // 最外层完成前排空，用户代码仍留在原来的同步上下文中。
+      this.push('[global::System.ThreadStatic] private static bool running;')
+      const queue = `Queue<(${task} source, object target)>`
+      this.push(`[global::System.ThreadStatic] private static ${queue} pending;`)
+      this.open(`private static void 完成(${task} source, object target)`)
+      this.open(`if (target is ${task}CompletionSource signal)`)
+      this.push('signal.SetFromTask(source);')
+      if (trackGroups) this.push('if (signal.Task.AsyncState is global::__Csay任务.等待链.单项 state) state.Link = null;')
+      this.close()
+      this.push('else ((global::System.Action)target)();')
+      this.close()
+      this.open(`private static void 传递(${task} source, object target)`)
+      this.open('if (running)')
+      this.push(`(pending ??= new ${queue}()).Enqueue((source, target));`)
+      this.push('return;')
+      this.close()
+      this.push('running = true;')
+      this.open('try')
+      this.push('完成(source, target);')
+      this.open('while (pending != null && pending.Count != 0)')
+      this.push('var next = pending.Dequeue();')
+      this.push('完成(next.source, next.target);')
+      this.close()
+      this.close()
+      this.push('finally { running = false; pending = null; }')
+      this.close()
+      this.push(`private static readonly global::System.Action<${task}, object> deliver = 传递;`)
+      this.push('private void 订阅(object target) => input.ContinueWith(deliver, target,')
+      this.push(`    global::System.Threading.CancellationToken.None, ${task}ContinuationOptions.ExecuteSynchronously, ${task}Scheduler.Default);`)
+      this.push('public void OnCompleted(global::System.Action step) => 订阅(step);')
+      this.open(`public ${task} 转交(object state)`)
+      this.push(`var signal = new ${task}CompletionSource(state);`)
+      this.push('if (input.IsCompleted) 完成(input, signal); else 订阅(signal);')
+      this.push('return signal.Task;')
+      this.close()
+      this.close()
+    }
+    const notify = (input: string) => terminal ? `await new 组合通知(${input});` : `await ${input}.ConfigureAwait(false);`
+    for (const typed of [false, true]) {
+      const item = typed ? task + '<T>' : task
+      const suffix = typed ? '<T>' : ''
+      this.open(`public static ${item} 限时等待${suffix}(${item} input, long ms, ${cancellation} source = null)`)
+      this.push('if (input == null) throw new ArgumentException("等待的任务为空");')
+      this.push('if (ms < 0 || ms > int.MaxValue) throw new ArgumentException("延时毫秒数超出范围");')
+      this.push('return input.IsCompleted ? input : 等待结果(input, (int)ms, source);')
+      this.close()
+      if (terminal) {
+        this.open(`private static ${item} 等待结果${suffix}(${item} input, int ms, ${cancellation} source)`)
+        this.push(`var signal = new ${task}CompletionSource${suffix}();`)
+        this.push('var timer = new 终端计时(ms, source);')
+        this.push(`var first = ${task}.WhenAny(input, timer.结果);`)
+        this.open('void 完成()')
+        this.push('timer.Dispose();')
+        this.push('if (first.GetAwaiter().GetResult() == input) signal.SetFromTask(input);')
+        this.push('else if (timer.结果.IsCanceled) signal.SetCanceled(timer.令牌);')
+        this.push('else signal.SetException(new TimeoutException("等待任务超时"));')
+        this.close()
+        this.push('if (first.IsCompleted) 完成(); else new 组合通知(first).OnCompleted(完成);')
+        this.push('return signal.Task;')
+      } else {
+        this.open(`private static async ${item} 等待结果${suffix}(${item} input, int ms, ${cancellation} source)`)
+        this.push(this.hotAsync ? 'using var timer = global::__Csay调度.Scope.Timer(source);' :
+          `using var timer = source == null ? new ${cancellation}() : ${cancellation}.CreateLinkedTokenSource(source.Token);`)
+        this.push(`var delay = ${task}.Delay(ms, timer.Token);`)
+        this.push(`var first = ${task}.WhenAny(input, delay);`)
+        this.push(notify('first'))
+        this.open('if (first.GetAwaiter().GetResult() == delay)')
+        this.push('delay.GetAwaiter().GetResult();')
+        this.push('throw new TimeoutException("等待任务超时");')
+        this.close()
+        this.push('timer.Cancel();')
+        this.push((typed ? 'return ' : '') + 'input.GetAwaiter().GetResult();')
+      }
+      this.close()
+      this.open(`public static ${task}<${item}> 任一完成${suffix}(IEnumerable<${item}> tasks)`)
+      this.push('if (tasks == null) throw new ArgumentException("任务集合为空");')
+      this.push(`if (tasks is ICollection<${item}> group && group.Count == 0) throw new ArgumentException("任一完成至少需要一个任务");`)
+      if (trackGroups || this.hotAsync) {
+        this.push(`var snapshot = tasks as ${item}[] ?? global::System.Linq.Enumerable.ToArray(tasks);`)
+        const first = this.hotAsync ? 'global::__Csay调度.Scope.First(snapshot)' : `${task}.WhenAny(snapshot)`
+        this.push(trackGroups ? `try { return global::__Csay任务.等待链.组合(${first}, snapshot, true); }` : `try { return ${first}; }`)
+      } else this.push(`try { return ${task}.WhenAny(tasks); }`)
+      this.push('catch (ArgumentException ex) { throw new ArgumentException("任务集合中有空任务", ex); }')
+      this.close()
+      const result = typed ? task + '<List<T>>' : task
+      this.open(`public static ${result} 全部完成${suffix}(IEnumerable<${item}> tasks)`)
+      this.push('if (tasks == null) throw new ArgumentException("任务集合为空");')
+      this.push(`var snapshot = tasks as ${item}[] ?? global::System.Linq.Enumerable.ToArray(tasks);`)
+      this.push(`${task} done;`)
+      if (terminal && !typed) {
+        const state = trackGroups ? 'global::__Csay任务.等待链.来源(snapshot)' : 'null'
+        this.push('if (snapshot.Length == 1 && snapshot[0] != null)')
+        this.push(`    return new 组合通知(snapshot[0]).转交(${state});`)
+      }
+      this.push(this.hotAsync ? 'try { done = global::__Csay调度.Scope.All(snapshot); }' :
+        `try { done = ${task}.WhenAll((${task}[])snapshot); }`)
+      this.push('catch (ArgumentException ex) { throw new ArgumentException("任务集合中有空任务", ex); }')
+      this.push(trackGroups ? 'return global::__Csay任务.等待链.组合(等待全部(done, snapshot), snapshot, false);' :
+        'return 等待全部(done, snapshot);')
+      this.close()
+      if (terminal && !typed) {
+        // 转交任务状态，避免每一层重新抛出同一个异常并追加堆栈。
+        this.open(`private static ${task} 等待全部(${task} done, ${task}[] snapshot)`)
+        this.push(`var signal = new ${task}CompletionSource();`)
+        this.open('void 完成()')
+        this.open('if (!done.IsCompletedSuccessfully)')
+        this.push('if (done.IsFaulted) _ = done.Exception;')
+        this.push('foreach (var item in snapshot) if (item.IsFaulted) { signal.SetFromTask(item); return; }')
+        this.push('foreach (var item in snapshot) if (item.IsCanceled) { signal.SetFromTask(item); return; }')
+        this.close()
+        this.push('signal.SetFromTask(done);')
+        this.close()
+        this.push('if (done.IsCompleted) 完成(); else new 组合通知(done).OnCompleted(完成);')
+        this.push('return signal.Task;')
+        this.close()
+        continue
+      }
+      this.open(`private static async ${result} 等待全部${suffix}(${task} done, ${item}[] snapshot)`)
+      this.open('try')
+      this.push(notify('done'))
+      this.close()
+      if (this.hotAsync) this.push('catch (global::__Csay调度.Scope.Retired) { throw; }')
+      this.open('catch')
+      // 不依赖不同运行时的 WhenAll 异常排序。此时所有输入均已结束。
+      this.push('foreach (var item in snapshot) if (item.IsFaulted) item.GetAwaiter().GetResult();')
+      this.push('foreach (var item in snapshot) if (item.IsCanceled) item.GetAwaiter().GetResult();')
+      this.push('throw;')
+      this.close()
+      if (typed) {
+        this.push('var values = new List<T>(snapshot.Length);')
+        this.push('foreach (var item in snapshot) values.Add(item.GetAwaiter().GetResult());')
+        this.push('return values;')
+      }
+      this.close()
+    }
     this.push('private static readonly Dictionary<int, StreamReader> 读文件句柄 = new Dictionary<int, StreamReader>();')
     this.push('private static readonly Dictionary<int, StreamWriter> 写文件句柄 = new Dictionary<int, StreamWriter>();')
     this.push('private static readonly Dictionary<int, bool> 读文件末尾 = new Dictionary<int, bool>();')
@@ -1376,20 +2038,60 @@ export class CSharpGen {
     this.push('if (from.Length == 0) return text;')
     this.push('return text.Replace(from, to);')
     this.close()
+    // 游标按线程隔离，弱引用不会延长存档或大段日志的生存期。
+    this.open('private sealed class 文本游标')
+    this.push('internal readonly global::System.WeakReference<string> 原文;')
+    this.push('internal int 长度 = -1, 下标, 偏移;')
+    this.push('internal 文本游标(string s) { 原文 = new global::System.WeakReference<string>(s); }')
+    this.close()
+    this.push('[global::System.ThreadStatic] private static 文本游标[] 最近文本;')
+    this.push('[global::System.ThreadStatic] private static int 下个游标;')
+    this.open('private static 文本游标 取得游标(string s)')
+    this.push('var items = 最近文本 ??= new 文本游标[4];')
+    this.open('for (int i = 0; i < items.Length; i++)')
+    this.push('var item = items[i];')
+    this.push('if (item == null) return items[i] = new 文本游标(s);')
+    this.push('if (item.原文.TryGetTarget(out var text) && object.ReferenceEquals(text, s)) return item;')
+    this.close()
+    this.push('var next = items[下个游标];')
+    this.push('下个游标 = (下个游标 + 1) % items.Length;')
+    this.push('next.原文.SetTarget(s);')
+    this.push('next.长度 = -1; next.下标 = next.偏移 = 0;')
+    this.push('return next;')
+    this.close()
     this.open('private static int 文本偏移(string text, int offset, int count)')
     this.push('while (offset < text.Length && count > 0) { offset += char.IsSurrogatePair(text, offset) ? 2 : 1; count--; }')
     this.push('return offset;')
     this.close()
+    this.open('private static int 下标偏移(string text, int index)')
+    this.push('if (index >= text.Length) return text.Length;')
+    this.push('if (text.Length < 64) return 文本偏移(text, 0, index);')
+    this.push('var cursor = 取得游标(text);')
+    this.push('if (cursor.长度 == text.Length) return index;')
+    this.push('int i = cursor.下标, pos = cursor.偏移;')
+    this.push('if (i - index > index) i = pos = 0;')
+    this.open('while (i > index)')
+    this.push('pos -= pos >= 2 && char.IsSurrogatePair(text, pos - 2) ? 2 : 1;')
+    this.push('i--;')
+    this.close()
+    this.push('pos = 文本偏移(text, pos, index - i);')
+    this.push('if (pos < text.Length) { cursor.下标 = index; cursor.偏移 = pos; }')
+    this.push('return pos;')
+    this.close()
+    this.push('public static int 文本位置(int index) => index;')
+    this.push('public static int 文本位置(long index) => index < 0 ? -1 : index > int.MaxValue ? int.MaxValue : (int)index;')
+    this.push('public static int 文本位置(uint index) => index > int.MaxValue ? int.MaxValue : (int)index;')
+    this.push('public static int 文本位置(ulong index) => index > int.MaxValue ? int.MaxValue : (int)index;')
     this.open('public static string 文本下标(string text, int index)')
     this.push('if (index < 0) return "";')
-    this.push('int start = 文本偏移(text, 0, index);')
+    this.push('int start = 下标偏移(text, index);')
     this.push('return text.Substring(start, 文本偏移(text, start, 1) - start);')
     this.close()
     this.open('public static string 截取(string text, int from, int to)')
     this.push('text = text ?? "";')
     this.push('if (from < 0) from = 0;')
     this.push('if (to <= from) return "";')
-    this.push('int start = 文本偏移(text, 0, from);')
+    this.push('int start = 下标偏移(text, from);')
     this.push('return text.Substring(start, 文本偏移(text, start, to - from) - start);')
     this.close()
     this.open('public static bool 开头是(string text, string prefix)')
@@ -1459,78 +2161,134 @@ export class CSharpGen {
     this.push('}')
     this.push('list.RemoveRange(write, list.Count - write);')
     this.close()
+    this.open('public static void 去重(List<bool> list)')
+    this.push('if (list.Count < 2) return;')
+    this.push('int keep = list.Contains(!list[0]) ? 2 : 1;')
+    this.push('if (keep == 2) list[1] = !list[0];')
+    this.push('list.RemoveRange(keep, list.Count - keep);')
+    this.close()
     this.open('public static int 查找<T>(List<T> list, T value)')
     this.push('return list.IndexOf(value);')
     this.close()
     this.open('public static List<T> 切片<T>(List<T> list, int start, int end)')
+    this.push('start = Math.Max(0, Math.Min(start, list.Count));')
+    this.push('end = Math.Max(start, Math.Min(end, list.Count));')
     this.push('return list.GetRange(start, end - start);')
     this.close()
-    this.open('private static T[] 列表快照<T>(List<T> list)')
+    this.open('public static void 插入<T>(List<T> list, int index, T value)')
+    this.push('list.Insert(Math.Max(0, Math.Min(index, list.Count)), value);')
+    this.close()
+    // 数组增删创建新序列，已有别名仍指向旧数组。列表则在原容器上修改。
+    this.open('public static List<T> 数组插入<T>(List<T> list, int index, T value)')
+    this.push('var result = new List<T>((list?.Count ?? 0) + 1);')
+    this.push('if (list != null) result.AddRange(list);')
+    this.push('插入(result, index, value);')
+    this.push('return result;')
+    this.close()
+    this.open('public static List<T> 数组删除<T>(List<T> list, int index)')
+    this.push('if (list == null || index < 0 || index >= list.Count) return list;')
+    this.push('if (list.Count == 1) return null;')
+    this.push('var result = new List<T>(list);')
+    this.push('result.RemoveAt(index);')
+    this.push('return result;')
+    this.close()
+    // 值类型位置保留一次求值和复合赋值语义，不分配包装对象。
+    this.open('public readonly struct 序列位置<T>')
+    this.push('private readonly List<T> list;')
+    this.push('private readonly int index;')
+    this.push('public 序列位置(List<T> list, int index) { this.list = list; this.index = index; }')
+    this.push('private int 下标 => index >= 0 && index < list.Count ? index : throw new IndexOutOfRangeException("下标越界");')
+    this.push('public T 值 { get => list[下标]; set => list[下标] = value; }')
+    this.close()
+    this.open('public static 序列位置<T> 定位<T>(List<T> list, int index)')
+    this.push('return new 序列位置<T>(list, index);')
+    this.close()
+    for (const type of ['long', 'uint', 'ulong']) {
+      this.open(`public static 序列位置<T> 定位<T>(List<T> list, ${type} index)`)
+      this.push(`if (${type === 'long' ? 'index < 0 || ' : ''}index > int.MaxValue) throw new IndexOutOfRangeException("下标越界");`)
+      this.push('return new 序列位置<T>(list, (int)index);')
+      this.close()
+    }
+    this.open('public static List<int> 整数范围(int start, int end)')
+    this.push('if (start >= end) return new List<int>();')
+    this.push('return System.Linq.Enumerable.ToList(System.Linq.Enumerable.Range(start, checked(end - start)));')
+    this.close()
+    this.open('public static T[] 列表快照<T>(List<T> list)')
     this.push('return list == null ? global::System.Array.Empty<T>() : list.ToArray();')
     this.close()
-    this.open('public static List<T> 筛选<T>(List<T> list, global::System.Func<T, bool> predicate)')
-    this.push('var result = new List<T>();')
-    this.push('foreach (T item in 列表快照(list)) if (predicate(item)) result.Add(item);')
-    this.push('return result;')
-    this.close()
-    this.open('public static List<TResult> 映射<T, TResult>(List<T> list, global::System.Func<T, TResult> transform)')
-    this.push('var snapshot = 列表快照(list);')
-    this.push('var result = new List<TResult>(snapshot.Length);')
-    this.push('foreach (T item in snapshot) result.Add(transform(item));')
-    this.push('return result;')
-    this.close()
-    this.open('public static bool 任一<T>(List<T> list, global::System.Func<T, bool> predicate)')
-    this.push('foreach (T item in 列表快照(list)) if (predicate(item)) return true;')
-    this.push('return false;')
-    this.close()
-    this.open('public static bool 全部<T>(List<T> list, global::System.Func<T, bool> predicate)')
-    this.push('foreach (T item in 列表快照(list)) if (!predicate(item)) return false;')
-    this.push('return true;')
-    this.close()
-    this.open('public static TResult 归并<T, TResult>(List<T> list, TResult result, global::System.Func<TResult, T, TResult> combine)')
-    this.push('foreach (T item in 列表快照(list)) result = combine(result, item);')
-    this.push('return result;')
-    this.close()
-    this.open('public static Dictionary<TKey, List<T>> 分组<T, TKey>(List<T> list, global::System.Func<T, TKey> select)')
-    this.push('var result = new Dictionary<TKey, List<T>>();')
-    this.push('foreach (T item in 列表快照(list))')
-    this.push('{')
-    this.indent++
-    this.push('TKey key = select(item);')
-    this.push('if (typeof(TKey) == typeof(string) && (object)key == null) key = (TKey)(object)"";')
-    this.push('if (!result.TryGetValue(key, out var items)) result.Add(key, items = new List<T>());')
-    this.push('items.Add(item);')
-    this.indent--
-    this.push('}')
-    this.push('return result;')
-    this.close()
+    // 分别生成数组快照和直接遍历，避免在每一项上经接口调用或判断分支。
+    for (const direct of [false, true]) {
+      const suffix = direct ? '只读' : ''
+      const sequence = direct ? 'list' : '列表快照(list)'
+      const loop = (direct ? 'if (list != null) ' : '') + `foreach (T item in ${sequence})`
+      this.open(`public static List<T> 筛选${suffix}<T>(List<T> list, global::System.Func<T, bool> predicate)`)
+      this.push('var result = new List<T>();')
+      this.push(`${loop} if (predicate(item)) result.Add(item);`)
+      this.push('return result;')
+      this.close()
+      this.open(`public static List<TResult> 映射${suffix}<T, TResult>(List<T> list, global::System.Func<T, TResult> transform)`)
+      this.push('var result = new List<TResult>(list?.Count ?? 0);')
+      this.push(`${loop} result.Add(transform(item));`)
+      this.push('return result;')
+      this.close()
+      this.open(`public static bool 任一${suffix}<T>(List<T> list, global::System.Func<T, bool> predicate)`)
+      this.push(`${loop} if (predicate(item)) return true;`)
+      this.push('return false;')
+      this.close()
+      this.open(`public static bool 全部${suffix}<T>(List<T> list, global::System.Func<T, bool> predicate)`)
+      this.push(`${loop} if (!predicate(item)) return false;`)
+      this.push('return true;')
+      this.close()
+      this.open(`public static TResult 归并${suffix}<T, TResult>(List<T> list, TResult result, global::System.Func<TResult, T, TResult> combine)`)
+      this.push(`${loop} result = combine(result, item);`)
+      this.push('return result;')
+      this.close()
+      this.open(`public static Dictionary<TKey, List<T>> 分组${suffix}<T, TKey>(List<T> list, global::System.Func<T, TKey> select)`)
+      this.push('var result = new Dictionary<TKey, List<T>>();')
+      this.push(`${loop}`)
+      this.push('{')
+      this.indent++
+      this.push('TKey key = select(item);')
+      this.push('if (typeof(TKey) == typeof(string) && (object)key == null) key = (TKey)(object)"";')
+      this.push('if (!result.TryGetValue(key, out var items)) result.Add(key, items = new List<T>());')
+      this.push('items.Add(item);')
+      this.indent--
+      this.push('}')
+      this.push('return result;')
+      this.close()
+    }
     this.open('public static T 最大<T>(List<T> list)')
-    this.push('if (list == null || list.Count == 0) return default;')
+    this.push('if (list == null) return default;')
+    this.push('if (list.Count == 0) throw new IndexOutOfRangeException("列表为空");')
     this.push('T best = list[0];')
     this.push('var cmp = Comparer<T>.Default;')
     this.push('for (int i = 1; i < list.Count; i++) if (cmp.Compare(list[i], best) > 0) best = list[i];')
     this.push('return best;')
     this.close()
     this.open('public static string 最大(List<string> list)')
-    this.push('if (list == null || list.Count == 0) return "";')
+    this.push('if (list == null) return "";')
+    this.push('if (list.Count == 0) throw new IndexOutOfRangeException("列表为空");')
     this.push('string best = list[0];')
     this.push('for (int i = 1; i < list.Count; i++) if (StringComparer.Ordinal.Compare(list[i], best) > 0) best = list[i];')
     this.push('return best;')
     this.close()
     this.open('public static T 最小<T>(List<T> list)')
-    this.push('if (list == null || list.Count == 0) return default;')
+    this.push('if (list == null) return default;')
+    this.push('if (list.Count == 0) throw new IndexOutOfRangeException("列表为空");')
     this.push('T best = list[0];')
     this.push('var cmp = Comparer<T>.Default;')
     this.push('for (int i = 1; i < list.Count; i++) if (cmp.Compare(list[i], best) < 0) best = list[i];')
     this.push('return best;')
     this.close()
     this.open('public static string 最小(List<string> list)')
-    this.push('if (list == null || list.Count == 0) return "";')
+    this.push('if (list == null) return "";')
+    this.push('if (list.Count == 0) throw new IndexOutOfRangeException("列表为空");')
     this.push('string best = list[0];')
     this.push('for (int i = 1; i < list.Count; i++) if (StringComparer.Ordinal.Compare(list[i], best) < 0) best = list[i];')
     this.push('return best;')
     this.close()
     this.open('public static void 删除<T>(List<T> list, int index)')
+    this.push('if (index < 0 || index >= list.Count) throw new IndexOutOfRangeException("删除位置越界");')
     this.push('list.RemoveAt(index);')
     this.close()
     this.open('public static void 删除<TKey, TValue>(Dictionary<TKey, TValue> map, TKey key)')
@@ -1552,93 +2310,14 @@ export class CSharpGen {
     this.push('return text.Contains(value);')
     this.close()
     if (this.unity || this.hotEntry) {
-      for (const line of UNITY_JSON.split('\n')) this.push(line)
+      for (const line of UNITY_JSON_STRING.split('\n')) this.push(line)
     } else {
       this.open('public static string JSON字符串(string s)')
       this.push('return JsonSerializer.Serialize(s, JSON选项);')
       this.close()
     }
-    this.open('public static string JSON序列化(object value)')
-    this.push('return JSON值(value);')
-    this.close()
-    this.open('private static string JSON值(object value)')
-    this.push('if (value == null) return "null";')
-    this.push('if (value is string s) return JSON字符串(s);')
-    this.push('if (value is char c) return JSON字符串(c.ToString());')
-    this.push('if (value is bool b) return b ? "true" : "false";')
-    this.push('if (value is byte || value is sbyte || value is short || value is ushort || value is int || value is uint || value is long || value is ulong || value is float || value is double || value is decimal)')
-    this.push('{')
-    this.indent++
-    this.push('return Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);')
-    this.indent--
-    this.push('}')
-    this.push('if (value is IDictionary dict)')
-    this.push('{')
-    this.indent++
-    this.push('var parts = new List<string>();')
-    this.push('foreach (DictionaryEntry entry in dict)')
-    this.push('{')
-    this.indent++
-    this.push('string key;')
-    this.push('if (entry.Key is bool flag) key = flag ? "真" : "假";')
-    this.push('else if (entry.Key is char ch) key = ch.ToString();')
-    this.push('else key = Convert.ToString(entry.Key, System.Globalization.CultureInfo.InvariantCulture);')
-    this.push('parts.Add(JSON字符串(key) + ":" + JSON值(entry.Value));')
-    this.indent--
-    this.push('}')
-    this.push('return "{" + string.Join(",", parts) + "}";')
-    this.indent--
-    this.push('}')
-    this.push('if (value is IEnumerable seq)')
-    this.push('{')
-    this.indent++
-    this.push('var parts = new List<string>();')
-    this.push('foreach (var item in seq) parts.Add(JSON值(item));')
-    this.push('return "[" + string.Join(",", parts) + "]";')
-    this.indent--
-    this.push('}')
-    this.push('return JSON字符串(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture));')
-    this.close()
-    this.open('private static List<object> JSON标记(string path)')
-    this.push('if (string.IsNullOrEmpty(path)) throw new FormatException();')
-    this.push('var tokens = new List<object>();')
-    this.push('int i = 0;')
-    this.push('while (i < path.Length)')
-    this.push('{')
-    this.indent++
-    this.push('if (path[i] == \'[\')')
-    this.push('{')
-    this.indent++
-    this.push('int end = path.IndexOf(\']\', i + 1);')
-    this.push('if (end < 0) throw new FormatException();')
-    this.push('int index;')
-    this.push('if (!int.TryParse(path.AsSpan(i + 1, end - i - 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index)) throw new FormatException();')
-    this.push('tokens.Add(index);')
-    this.push('i = end + 1;')
-    this.indent--
-    this.push('}')
-    this.push('else')
-    this.push('{')
-    this.indent++
-    this.push('int start = i;')
-    this.push('while (i < path.Length && path[i] != \'.\' && path[i] != \'[\') i++;')
-    this.push('if (i == start) throw new FormatException();')
-    this.push('tokens.Add(path.Substring(start, i - start));')
-    this.indent--
-    this.push('}')
-    this.push('if (i == path.Length) break;')
-    this.push('if (path[i] == \'.\')')
-    this.push('{')
-    this.indent++
-    this.push('if (++i == path.Length) throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.push('else if (path[i] != \'[\') throw new FormatException();')
-    this.indent--
-    this.push('}')
-    this.push('return tokens;')
-    this.close()
-    if (!this.unity && !this.hotEntry) this.emitDotNetJson()
+    for (const line of JSON_WRITER.split('\n')) this.push(line)
+    for (const line of JSON_READER.split('\n')) this.push(line)
     this.open('public static string 系统平台()')
     this.push('return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows" : "Linux";')
     this.close()
@@ -1701,14 +2380,25 @@ export class CSharpGen {
       this.close()
       this.push('#endif')
     }
+    this.push('[global::System.ThreadStatic] private static string 上次正则模式;')
+    this.push('[global::System.ThreadStatic] private static string 上次正则区域;')
+    this.push('[global::System.ThreadStatic] private static Regex 上次正则;')
     this.open('private static Regex 正则表达式(string pattern)')
+    this.push('string original = pattern, culture = System.Globalization.CultureInfo.CurrentCulture.Name;')
+    this.push('if (上次正则 != null && original == 上次正则模式 && culture == 上次正则区域) return 上次正则;')
+    this.push('if (pattern.IndexOf(@"\\p{", StringComparison.OrdinalIgnoreCase) >= 0) {')
+    this.indent++
     this.push('const string 汉字 = @"[\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF]";')
     this.push('pattern = pattern.Replace(@"[\\p{Han}]", 汉字).Replace(@"\\p{Han}", 汉字).Replace(@"\\P{Han}", "[^" + 汉字.Substring(1));')
     this.push('pattern = pattern.Replace(@"\\p{Script=Han}", 汉字).Replace(@"\\p{sc=Han}", 汉字).Replace(@"\\P{Script=Han}", "[^" + 汉字.Substring(1)).Replace(@"\\P{sc=Han}", "[^" + 汉字.Substring(1));')
-    this.push('pattern = Regex.Replace(pattern, @"\\(\\?P<([A-Za-z_]\\w*)>", "(?<$1>");')
     this.push('var 脚本表 = new Dictionary<string, string> { { "Greek", "IsGreek" }, { "Cyrillic", "IsCyrillic" }, { "Hebrew", "IsHebrew" }, { "Arabic", "IsArabic" }, { "Devanagari", "IsDevanagari" }, { "Hiragana", "IsHiragana" }, { "Katakana", "IsKatakana" }, { "Thai", "IsThai" } };')
     this.push('foreach (var 项 in 脚本表) { pattern = pattern.Replace(@"\\p{Script=" + 项.Key + "}", @"\\p{" + 项.Value + "}").Replace(@"\\p{" + 项.Key + "}", @"\\p{" + 项.Value + "}").Replace(@"\\P{Script=" + 项.Key + "}", @"\\P{" + 项.Value + "}").Replace(@"\\P{" + 项.Key + "}", @"\\P{" + 项.Value + "}"); }')
-    this.push('var 点模式 = new System.Text.StringBuilder();')
+    this.indent--
+    this.push('}')
+    this.push('if (pattern.Contains("(?P<")) pattern = Regex.Replace(pattern, @"\\(\\?P<([A-Za-z_]\\w*)>", "(?<$1>");')
+    this.push("if (pattern.IndexOf('.') >= 0) {")
+    this.indent++
+    this.push('var 点模式 = new System.Text.StringBuilder(pattern.Length);')
     this.push('var 转义 = false; var 字符类 = false;')
     this.push('foreach (var 字符 in pattern) {')
     this.push("  if (转义) { 点模式.Append(字符); 转义 = false; continue; }")
@@ -1719,7 +2409,13 @@ export class CSharpGen {
     this.push('  点模式.Append(字符);')
     this.push('}')
     this.push('pattern = 点模式.ToString();')
-    this.push('try { return new Regex(pattern, RegexOptions.ECMAScript); }')
+    this.indent--
+    this.push('}')
+    this.open('try')
+    this.push('var regex = new Regex(pattern, RegexOptions.ECMAScript);')
+    this.push('if (original.Length <= 4096) { 上次正则模式 = original; 上次正则区域 = culture; 上次正则 = regex; }')
+    this.push('return regex;')
+    this.close()
     this.push('catch (ArgumentException) { return null; }')
     this.close()
     this.open('public static bool 正则匹配(string text, string pattern)')
@@ -1731,13 +2427,18 @@ export class CSharpGen {
     this.push('if (regex == null) return -1;')
     this.push('var match = regex.Match(text);')
     this.push('if (!match.Success) return -1;')
-    this.push('return 码点长度(text.Substring(0, match.Index));')
+    this.push('return 码点长度(text, 0, match.Index);')
     this.close()
     this.open('public static List<int> 正则查找全部(string text, string pattern)')
     this.push('var list = new List<int>();')
     this.push('var regex = 正则表达式(pattern);')
     this.push('if (regex == null) return list;')
-    this.push('foreach (Match match in regex.Matches(text)) list.Add(码点长度(text.Substring(0, match.Index)));')
+    this.push('int previous = 0, position = 0;')
+    this.open('for (var match = regex.Match(text); match.Success; match = match.NextMatch())')
+    this.push('position += 码点长度(text, previous, match.Index);')
+    this.push('previous = match.Index;')
+    this.push('list.Add(position);')
+    this.close()
     this.push('return list;')
     this.close()
     this.open('public static string 正则取匹配(string text, string pattern)')
@@ -1750,7 +2451,7 @@ export class CSharpGen {
     this.push('var list = new List<string>();')
     this.push('var regex = 正则表达式(pattern);')
     this.push('if (regex == null) return list;')
-    this.push('foreach (Match match in regex.Matches(text)) list.Add(match.Value);')
+    this.push('for (var match = regex.Match(text); match.Success; match = match.NextMatch()) list.Add(match.Value);')
     this.push('return list;')
     this.close()
     this.open('public static List<string> 正则捕获(string text, string pattern)')
@@ -1771,7 +2472,7 @@ export class CSharpGen {
     this.push('var regex = 正则表达式(pattern);')
     this.push('if (regex == null) { list.Add(text); return list; }')
     this.push('int last = 0;')
-    this.push('foreach (Match match in regex.Matches(text)) { list.Add(text.Substring(last, match.Index - last)); last = match.Index + match.Length; }')
+    this.push('for (var match = regex.Match(text); match.Success; match = match.NextMatch()) { list.Add(text.Substring(last, match.Index - last)); last = match.Index + match.Length; }')
     this.push('list.Add(text.Substring(last));')
     this.push('return list;')
     this.close()
@@ -1787,8 +2488,26 @@ export class CSharpGen {
     this.push('if (regex == null) return text;')
     this.push('return regex.Replace(text, m => replacement);')
     this.close()
+    for (const t of ['int', 'uint', 'long', 'ulong']) {
+      this.push(`public static string 显示(${t} value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);`)
+    }
+    this.push('public static string 显示(char value) => value.ToString();')
+    this.push('public static string 显示(bool value) => value ? "真" : "假";')
+    for (const t of ['int', 'long']) {
+      this.open(`public static void 追加文本(System.Text.StringBuilder buffer, ${t} value)`)
+      // 负号固定为 ASCII，最小负数取绝对值时也不能溢出。
+      this.push(`if (value < 0) buffer.Append('-').Append(unchecked((u${t})(-value)));`)
+      this.push('else buffer.Append(value);')
+      this.close()
+    }
+    for (const t of ['uint', 'ulong', 'char'])
+      this.push(`public static void 追加文本(System.Text.StringBuilder buffer, ${t} value) => buffer.Append(value);`)
+    this.push('public static void 追加文本(System.Text.StringBuilder buffer, bool value) => buffer.Append(value ? "真" : "假");')
+    this.push('public static void 追加文本(System.Text.StringBuilder buffer, object value) => buffer.Append(显示(value));')
     this.open('public static string 显示(object value)')
     this.push('if (value == null) return "空";')
+    this.push('if (value is Exception error) return error.Message;')
+    this.push('if (value is IList || value is IDictionary || value is IJSON对象) return JSON序列化(value);')
     this.push('if (value is bool flag) return flag ? "真" : "假";')
     this.push('if (value is Enum) return Convert.ToInt64(value).ToString(System.Globalization.CultureInfo.InvariantCulture);')
     this.push('if (value is Csay十进制 dec) return dec.ToString();')
@@ -1803,8 +2522,14 @@ export class CSharpGen {
     this.open('public static string 取可空值(string? value)')
     this.push('return value ?? throw new InvalidOperationException("可空值为 空");')
     this.close()
+    this.open('public static int 比较整数(ulong left, long right)')
+    this.push('return right < 0 ? 1 : left.CompareTo((ulong)right);')
+    this.close()
+    this.push('public static int 比较整数(long left, ulong right) => -比较整数(right, left);')
     this.open('public static long 取整数(object value)')
     this.push('if (value == null) return 0;')
+    this.push('if (value is ulong number) return unchecked((long)number);')
+    this.push('if (value is string digits && ulong.TryParse(digits, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var whole)) return unchecked((long)whole);')
     this.push('if (value is Csay十进制 dec) return (long)dec;')
     this.push('if (value is bool flag) return flag ? 1 : 0;')
     this.push('if (value is char code) return code;')
@@ -1846,6 +2571,7 @@ export class CSharpGen {
     this.push('if (!条件) throw new Exception(消息);')
     this.close()
     this.open('public static string 异常信息(Exception 值)')
+    this.push('if (值 is global::System.Threading.Tasks.TaskCanceledException) return "任务已取消";')
     this.push('return 值 == null ? "" : 值.Message;')
     this.close()
     this.open('public static string 异常类型(Exception 值)')
@@ -1855,15 +2581,23 @@ export class CSharpGen {
     this.push('if (值 is InvalidOperationException) return "状态异常";')
     this.push('if (值 is IndexOutOfRangeException) return "越界异常";')
     this.push('if (值 is FormatException) return "格式异常";')
+    this.push('if (值 is OperationCanceledException) return "取消异常";')
+    this.push('if (值 is TimeoutException) return "超时异常";')
     this.push('return "异常";')
     this.close()
     this.open('public static bool 异常相等(Exception 甲, Exception 乙)')
     this.push('if (甲 == null || 乙 == null) return 甲 == 乙;')
-    this.push('return 甲.GetType() == 乙.GetType() && 甲.Message == 乙.Message;')
+    this.push('return 异常类型(甲) == 异常类型(乙) && 异常信息(甲) == 异常信息(乙);')
     this.close()
-    this.open('public static string 询问(string 提示)')
-    this.push('Console.Write(提示);')
+    this.open('public static string 询问(string 提示 = "")')
+    this.push('if (!string.IsNullOrEmpty(提示)) Console.Write(提示);')
     this.push('return Console.ReadLine() ?? "";')
+    this.close()
+    this.open('public static List<string> 命令行参数()')
+    this.push('var args = Environment.GetCommandLineArgs();')
+    this.push('var result = new List<string>(Math.Max(0, args.Length - 1));')
+    this.push('for (int i = 1; i < args.Length; i++) result.Add(args[i]);')
+    this.push('return result;')
     this.close()
     this.open('public static string 格式化(string fmt, List<string> args)')
     this.push('var sb = new System.Text.StringBuilder();')
@@ -1897,31 +2631,40 @@ export class CSharpGen {
     this.push('return 码点长度(s);')
     this.close()
     this.open('public static int 码点长度(string s)')
-    this.push('int n = 0;')
-    this.push('for (int i = 0; i < s.Length; i++)')
-    this.push('{')
-    this.indent++
-    this.push('if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;')
-    this.push('n++;')
-    this.indent--
-    this.push('}')
+    this.push('if (s.Length < 64) return 码点长度(s, 0, s.Length);')
+    this.push('var cursor = 取得游标(s);')
+    this.push('if (cursor.长度 < 0) cursor.长度 = 码点长度(s, 0, s.Length);')
+    this.push('return cursor.长度;')
+    this.close()
+    this.open('private static int 码点长度(string s, int start, int end)')
+    this.push('int n = end - start;')
+    this.push('for (int i = start; i < end; i++) if (char.IsLowSurrogate(s[i]) && i > 0 && char.IsHighSurrogate(s[i - 1])) n--;')
     this.push('return n;')
     this.close()
     this.open('public static string 重复文本(string s, int 次数)')
-    this.push('var b = new System.Text.StringBuilder();')
+    this.push('if (次数 <= 0 || string.IsNullOrEmpty(s)) return "";')
+    this.push('if (次数 == 1) return s;')
+    this.push('if (s.Length == 1) return new string(s[0], 次数);')
+    this.push('var b = new System.Text.StringBuilder(checked(s.Length * 次数));')
     this.push('for (int i = 0; i < 次数; i++) b.Append(s);')
     this.push('return b.ToString();')
     this.close()
     this.open('public static string 填充文本(string s, int 宽度, string 填充)')
-    this.push('if (填充.Length == 0) return s;')
-    this.push('var b = new System.Text.StringBuilder(s);')
-    this.push('while (码点长度(b.ToString()) < 宽度) b.Append(填充);')
+    this.push('if (宽度 <= 0 || 填充.Length == 0) return s;')
+    this.push('int needed = 宽度 - 码点长度(s);')
+    this.push('if (needed <= 0) return s;')
+    this.push('if (填充.Length == 1) return s.PadRight(checked(s.Length + needed), 填充[0]);')
+    this.push('int unit = 码点长度(填充), count = needed / unit;')
+    this.push('int tail = 文本偏移(填充, 0, needed % unit);')
+    this.push('var b = new System.Text.StringBuilder(s, checked(s.Length + count * 填充.Length + tail));')
+    this.push('for (int i = 0; i < count; i++) b.Append(填充);')
+    this.push('b.Append(填充, 0, tail);')
     this.push('return b.ToString();')
     this.close()
     this.open('public static int 查找文本(string s, string 子串)')
     this.push('int i = s.IndexOf(子串, StringComparison.Ordinal);')
     this.push('if (i < 0) return -1;')
-    this.push('return 码点长度(s.Substring(0, i));')
+    this.push('return 码点长度(s, 0, i);')
     this.close()
     this.open('public static List<string> 目录列表(string path)')
     this.push('var list = new List<string>();')
@@ -2080,10 +2823,16 @@ export class CSharpGen {
       this.close()
       this.push('')
     }
+    this.emitUnityHelpers()
+  }
+
+  private emitUnityHelpers(): void {
     if (this.unity) {
-      this.push('#if UNITY_6000_6_OR_NEWER || UNITY_7000_0_OR_NEWER')
-      this.push('[global::Unity.Scripting.LifecycleManagement.AutoStaticsCleanup]')
-      this.push('#endif')
+      if (!this.hotEntry) {
+        this.push('#if UNITY_6000_6_OR_NEWER || UNITY_7000_0_OR_NEWER')
+        this.push('[global::Unity.Scripting.LifecycleManagement.AutoStaticsCleanup]')
+        this.push('#endif')
+      }
       this.open('public static partial class Unity运行时')
       this.emitUnityVersionedMembers()
       this.emitUnityPhysicsMembers()
@@ -2999,6 +3748,7 @@ export class CSharpGen {
 
   private emitUnityGlobals(): void {
     this.open(`public static partial class ${this.unityGlobals}`)
+    this.bindTopLevelVars()
     for (const s of this.unit.stmts) {
       if (s.kind === 'localFunc' && !UNITY_PRELUDE_FUNCS.has(s.name)) this.emitLocalFunc(s, true, true)
     }
@@ -3015,36 +3765,117 @@ export class CSharpGen {
   }
 
   private emitEntry(): void {
-    if (this.unity) {
+    if (this.unity && !this.hotComponent) {
       this.emitUnityGlobals()
       if (this.unit.stmts.some(s => s.kind !== 'localFunc')) this.emitUnityStart()
       return
     }
     this.open('public static class 入口')
+    this.bindTopLevelVars()
     if (this.hotEntry) this.push('public const int CsayHotModuleVersion = 1;')
-    if (this.hotComponent) this.push(`public static Type CsayHotComponentType() => typeof(${csharpIdentifier(this.hotComponent)});`)
+    if (this.hotComponent) {
+      this.push(`public static Type CsayHotComponentType() => typeof(${qualifiedCSharpType(this.hotComponent)});`)
+      this.push('internal sealed class CsayContainerShapeAttribute : global::System.Attribute { public CsayContainerShapeAttribute(string shape) {} }')
+    }
     for (const s of this.unit.stmts) {
       if (s.kind === 'localFunc' && !(this.unity && UNITY_PRELUDE_FUNCS.has(s.name))) {
-        const exported = this.hotEntry !== undefined && this.hotComponent === undefined && s.sourceFile === this.hotEntry &&
-          !s.genericInstance && !!s.modifiers?.includes('公开')
+        const exported = this.unity || (this.hotEntry !== undefined && this.hotComponent === undefined &&
+          s.sourceFile === this.hotEntry && !s.genericInstance && !!s.modifiers?.includes('公开'))
         this.withHotSource(s.sourceFile, () => this.emitLocalFunc(s, true, exported))
       }
     }
     if (this.hotEntry) { this.close(); return }
     this.emitTopLevelVars()
+    const main = this.out.length
+    this.terminalMain = true
     this.push('public static void Main()')
     this.push('{')
     this.indent++
+    this.push('if (Console.IsInputRedirected) Console.InputEncoding = new global::System.Text.UTF8Encoding(false);')
+    this.push('if (Console.IsOutputRedirected) Console.OutputEncoding = new global::System.Text.UTF8Encoding(false);')
     for (const s of this.unit.stmts) this.emitTopLevelStmt(s)
     this.indent--
     this.push('}')
+    this.terminalMain = false
+    if (this.emittedAwait) {
+      this.out[main] = this.out[main].replace('public static void Main()', 'private static void __Csay主程序(__Csay调度 __调度)')
+      this.emitTerminalScheduler()
+    }
     this.close()
   }
 
+  // 只在终端入口接管调度。Unity 和热重载模块继续使用宿主的上下文。
+  private emitTerminalScheduler(): void {
+    const threading = 'global::System.Threading'
+    const context = threading + '.SynchronizationContext'
+    const task = threading + '.Tasks.Task'
+    const queue = `Queue<(${threading}.SendOrPostCallback callback, object state)>`
+    this.open(`private sealed class __Csay就绪 : ${queue}`)
+    this.push('public volatile bool pending;')
+    this.push('public bool sleeping;')
+    this.close()
+    this.open(`private sealed class __Csay调度 : ${context}`)
+    this.push('private readonly __Csay就绪 ready;')
+    this.push('public __Csay调度(__Csay就绪 queue) { ready = queue; }')
+    this.open(`public override void Post(${threading}.SendOrPostCallback callback, object state)`)
+    this.open('lock (ready)')
+    this.push('ready.Enqueue((callback, state));')
+    this.push('ready.pending = true;')
+    this.push(`if (ready.sleeping) ${threading}.Monitor.Pulse(ready);`)
+    this.close()
+    this.close()
+    this.push(`public void 等待(${task} input) { 推进(input); input.GetAwaiter().GetResult(); }`)
+    this.push(`public T 等待<T>(${task}<T> input) { 推进(input); return input.GetAwaiter().GetResult(); }`)
+    this.push('public void 让出() { if (ready.pending) 推进(null); }')
+    this.open(`private void 推进(${task} target)`)
+    this.push('bool subscribed = false;')
+    this.open('while (target == null || !target.IsCompleted)')
+    this.push(`(${threading}.SendOrPostCallback callback, object state) next;`)
+    this.open('lock (ready)')
+    this.open('if (ready.Count == 0)')
+    this.push('if (target == null) return;')
+    // 只在队列排空后订阅一次。定时器和组合任务可能在其他线程完成，没有用户回调入队。
+    this.open('if (!subscribed)')
+    this.push(`_ = target.ContinueWith((_, gate) => { lock (gate) ${threading}.Monitor.Pulse(gate); }, ready,`)
+    this.push(`    ${threading}.CancellationToken.None, ${task}ContinuationOptions.ExecuteSynchronously, ${task}Scheduler.Default);`)
+    this.push('subscribed = true;')
+    this.close()
+    this.push('ready.sleeping = true;')
+    this.push(`try { while (ready.Count == 0 && !target.IsCompleted) ${threading}.Monitor.Wait(ready); }`)
+    this.push('finally { ready.sleeping = false; }')
+    this.close()
+    this.push('if (target != null && target.IsCompleted) return;')
+    this.push('next = ready.Dequeue();')
+    this.push('ready.pending = ready.Count != 0;')
+    this.close()
+    // 相同上下文会让 Task 在完成时直接调用等待方，绕过队列里更早就绪的任务。
+    this.push('SetSynchronizationContext(new __Csay调度(ready));')
+    this.push('try { next.callback(next.state); }')
+    this.push('finally { SetSynchronizationContext(this); }')
+    this.push('if (target == null) return;')
+    this.close()
+    this.close()
+    this.close()
+    this.open('public static void Main()')
+    this.push(`var previous = ${context}.Current;`)
+    this.push('var scheduler = new __Csay调度(new __Csay就绪());')
+    this.open('try')
+    this.push(`${context}.SetSynchronizationContext(scheduler);`)
+    this.push('__Csay主程序(scheduler);')
+    this.close()
+    this.open('finally')
+    this.push(`${context}.SetSynchronizationContext(previous);`)
+    this.close()
+    this.close()
+  }
+
+  private bindTopLevelVars(): void {
+    for (const s of this.unit.stmts) if (s.kind === 'var') this.setLocalType(s.name, s.type)
+  }
+
   private emitTopLevelVars(global = false): void {
-    const vars = this.unit.stmts.filter((s): s is Stmt & { kind: 'var' } => s.kind === 'var')
-    for (const s of vars) this.setLocalType(s.name, s.type)
-    for (const s of vars) {
+    for (const s of this.unit.stmts) {
+      if (s.kind !== 'var') continue
       this.sourceLine(s.line)
       const type = this.resolveType(s.type)
       if (global && s.init !== null) {
@@ -3060,25 +3891,7 @@ export class CSharpGen {
     if (s.kind === 'var') {
       if (this.unity || s.init === null) return
       const type = this.resolveType(s.type)
-      if (s.init.kind === 'lambda') {
-        const captures = this.lambdaCaptures(s.init)
-        if (captures.length > 0) {
-          const saved = this.captureAliases
-          this.captureAliases = new Map(saved)
-          for (const name of captures) {
-            const alias = `__cap${this.captureSeq++}`
-            this.push(`var ${alias} = ${name};`)
-            this.captureAliases.set(name, alias)
-          }
-          this.suppressCapture = true
-          this.push(`${s.name} = ${this.expr(s.init)};`)
-          this.suppressCapture = false
-          this.captureAliases = saved
-          this.setLocalType(s.name, s.type)
-          return
-        }
-      }
-      const init = this.initText(s.init, type)
+      const init = this.statementValue(s.init, type)
       this.push(`${s.name} = ${init};`)
       this.setLocalType(s.name, s.type)
       return
@@ -3086,61 +3899,141 @@ export class CSharpGen {
     this.emitStmt(s)
   }
 
+  private emitHotTable(table: HotTable, name: string, type: string, header: string, line: number) {
+    const x = csharpIdentifier(table.name)
+    const suffix = type === 'ulong' ? 'UL' : type === 'long' ? 'L' : ''
+    const literal = (n: bigint) => String(n) + suffix
+    const { starts, slopes, offsets } = table
+    // 小表直接比较，不引入数组和类初始化。
+    if (starts.length <= 8) {
+      this.sourceLine(line)
+      this.open(header)
+      for (let i = 0; i < starts.length; i++) {
+        const test = i + 1 < starts.length ? `if (${x} < ${literal(starts[i + 1])}) ` : ''
+        this.push(`${test}return unchecked(${x} * ${literal(slopes[i])} + ${literal(offsets[i])});`)
+      }
+      this.close()
+      return
+    }
+    // 表跟随规则 DLL 卸载。第一档从该类型的最小值开始，未命中时取插入点前一档。
+    const owner = 'λ档位λ' + name
+    this.open(`private static class ${owner}`)
+    const column = (field: string, values: bigint[]) => {
+      if (values.every(n => n === values[0])) return literal(values[0])
+      this.push(`internal static readonly ${type}[] ${field} = new ${type}[] { ${values.map(literal).join(',')} };`)
+      return `${owner}.${field}[λ档]`
+    }
+    const first = starts[1], last = starts.at(-1)!
+    const stride = starts[2] - first
+    const regular = starts.every((n, i) => i < 3 || n - starts[i - 1] === stride)
+    if (!regular) column('起点', starts)
+    const slope = column('系数', slopes)
+    const offset = column('常数', offsets)
+    this.close()
+    this.sourceLine(line)
+    this.open(header)
+    if (regular) {
+      // 跨越有符号边界的距离可能超出 long；先限定区间，再做无符号减法。
+      const index = `unchecked((ulong)${x} - (ulong)(${literal(first)}))` + (stride === 1n ? '' : ` / ${stride}UL`)
+      this.push(`int λ档 = ${x} < ${literal(first)} ? 0 : ${x} >= ${literal(last)} ? ${starts.length - 1} : 1 + (int)(${index});`)
+    } else {
+      this.push(`int λ档 = global::System.Array.BinarySearch(${owner}.起点, ${x});`)
+      this.push('if (λ档 < 0) λ档 = ~λ档 - 1;')
+    }
+    this.push(`return unchecked(${x} * ${slope} + ${offset});`)
+    this.close()
+  }
+
   private emitLocalFunc(s: Stmt & { kind: 'localFunc' }, top: boolean, global = false): void {
     const previousSource = this.sourcePath
+    const outer = this.localTypes
+    this.localTypes = outer.child()
+    const main = this.terminalMain
+    this.terminalMain = false
     if (previousSource && s.genericOrigin && !/["\r\n]/.test(s.genericOrigin)) {
       this.sourcePath = posix.normalize(posix.join(posix.dirname(previousSource), s.genericOrigin))
     }
     try {
-      this.sourceLine(s.line)
-      const mods = top ? (global ? 'public static ' : 'private static ') : ''
+      const mods = top ? (global ? 'public static ' : 'internal static ') : ''
       const name = s.genericInstance ? this.unityFunctionNames.get(s.name) ?? s.name : s.name
-      this.push(`${mods}${this.resolveType(s.ret)} ${name}(${this.params(s.params)})`)
+      const frame = top && this.hotFrames?.has(s.name)
+        ? '[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] ' : ''
+      const parameters = this.params(s.params)
+      const result = this.resolveType(s.ret)
+      if (this.waitBodies?.has(s.body)) {
+        this.sourceLine(s.line)
+        return this.emitWaitBody(mods, result, name, s.params, parameters, s.body, top ? 'private static ' : '')
+      }
+      const header = `${frame}${mods}${s.modifiers?.includes('异步') ? 'async ' : ''}${result} ${name}(${parameters})`
+      const table = top && this.hotTables?.get(s.name)
+      if (table) return this.emitHotTable(table, name, this.resolveType(s.ret), header, s.line)
+      const only = s.body.kind === 'block' && s.body.stmts.length === 1 ? s.body.stmts[0] : undefined
+      // 同一源码行的简单方法只需要一次行号映射，保留原有的语句生成规则。
+      if (this.hotEntry && top && only && (only.kind === 'return' || only.kind === 'expr') &&
+          only.line === s.line && s.body.line === s.line) {
+        const row = `${header} { ${this.capture(() => this.emitStatement(only))} }`
+        // 连续的单行方法与源码逐行对齐，可以沿用同一段 #line。
+        const last = this.lastSimple
+        if (last && last.path === this.sourcePath && last.line + 1 === s.line &&
+            last.end + 1 === this.out.length && this.out.at(-1)?.trimStart() === '#line default') {
+          this.out.pop()
+        } else this.sourceLine(s.line)
+        this.push(row)
+        if (this.sourcePath && !/[\r\n]/.test(row)) {
+          this.lastSimple = { path: this.sourcePath, line: s.line, end: this.out.length }
+        }
+        return
+      }
+      this.sourceLine(s.line)
+      this.push(header)
       this.emitStmt(s.body)
     } finally {
       this.sourcePath = previousSource
+      this.terminalMain = main
+      this.localTypes = outer
+      this.expressionTypes = undefined
     }
   }
 
   // ---------------- 语句 ----------------
 
-  private caseRange(label: Expr | null): number[] | null {
-    if (!label || label.kind !== 'binary' || label.op !== '..') return null
-    const lo = this.intConst(label.left)
-    const hi = this.intConst(label.right)
-    if (lo === null || hi === null) throw new CSharpUnsupported('选择 的整数范围只能使用整数字面量')
-    if (hi < lo) throw new CSharpUnsupported('选择 的整数范围起点不能大于终点')
-    if (hi - lo > 1000) throw new CSharpUnsupported('选择 的整数范围过大')
-    const values: number[] = []
-    for (let v = lo; v <= hi; v++) values.push(v)
-    return values
-  }
-
-  private intConst(e: Expr): number | null {
-    if (e.kind === 'int') {
-      const n = Number(e.text.replace(/_/g, ''))
-      return Number.isSafeInteger(n) ? n : null
-    }
-    if (e.kind === 'unary' && e.op === '-') {
-      const n = this.intConst(e.operand)
-      return n === null ? null : -n
-    }
-    return null
-  }
-
   private emitStmt(s: Stmt): void {
     this.sourceLine(s.line)
+    const buffers = this.textLoops.loops.get(s)
+    if (buffers) {
+      for (const b of buffers) this.push(`global::System.Text.StringBuilder ${b.temp} = null;`)
+      this.open('try')
+      this.sourceLine(s.line)
+      this.emitStatement(s)
+      this.close()
+      this.open('finally')
+      for (const b of buffers) this.push(`if (${b.temp} != null) ${b.name} = ${b.temp}.ToString();`)
+      this.close()
+      return
+    }
+    const write = this.textLoops.writes.get(s)
+    if (write) {
+      const { temp, name } = write.buffer
+      const buffer = `(${temp} ??= new global::System.Text.StringBuilder(${name}))`
+      const value = this.expr(write.value)
+      this.push(this.isString(write.value) ? `${buffer}.Append(${value});` : `Csay运行时.追加文本(${buffer}, ${value});`)
+      return
+    }
+    this.emitStatement(s)
+  }
+
+  private emitStatement(s: Stmt): void {
     switch (s.kind) {
       case 'block':
         this.push('{')
         this.indent++
-        for (const x of s.stmts) this.emitStmt(x)
+        this.withLocals(() => { for (const x of s.stmts) this.emitStmt(x) })
         this.indent--
         this.push('}')
         return
       case 'var': {
         const type = this.resolveType(s.type)
-        const init = s.init !== null ? ` = ${this.initText(s.init, type)}` : type.endsWith('?') ? ' = null' : ''
+        const init = s.init !== null ? ` = ${this.statementValue(s.init, type)}` : type.endsWith('?') ? ' = null' : ''
         this.push(`${type} ${s.name}${init};`)
         this.setLocalType(s.name, s.type)
         return
@@ -3148,14 +4041,33 @@ export class CSharpGen {
       case 'expr':
         this.push(`${this.exprStmt(s.expr)};`)
         return
-      case 'if':
-        this.push(`if (${this.expr(s.cond)})`)
-        this.emitBody(s.then)
+      case 'if': {
+        const binding = patternBinding(s.then)
+        if (binding && s.then.kind === 'block' && s.cond.kind === 'binary') {
+          const matched = `__csayMatched${this.nextPattern++}`
+          const type = this.resolveType(binding.type)
+          const input = this.expr(s.cond.left)
+          const test = s.cond.right.kind === 'name' && s.cond.right.testType
+            ? `Csay运行时.匹配容器<${type}>(${input}, "${containerShape(binding.type)}", out var ${matched})`
+            : `${input} is ${type} ${matched}`
+          this.open(`if (${test})`)
+          this.push(`${type} ${binding.name} = ${matched};`)
+          const body = s.then.stmts
+          this.withLocals(() => {
+            this.setLocalType(binding.name, binding.type)
+            for (const st of body.slice(1)) this.emitStmt(st)
+          })
+          this.close()
+        } else {
+          this.push(`if (${this.expr(s.cond)})`)
+          this.emitBody(s.then)
+        }
         if (s.els !== null) {
           this.push('else')
           this.emitBody(s.els)
         }
         return
+      }
       case 'while':
         this.push(`while (${this.expr(s.cond)})`)
         this.emitBody(s.body)
@@ -3165,12 +4077,13 @@ export class CSharpGen {
         this.emitBody(s.body)
         this.push(`while (${this.expr(s.cond)});`)
         return
-      case 'for': {
+      case 'for': return this.withLocals(() => {
         let init = ''
         if (s.init !== null) {
           if (s.init.kind === 'var') {
             init = `${this.resolveType(s.init.type)} ${s.init.name}` +
               (s.init.init === null ? '' : ` = ${this.expr(s.init.init, this.resolveType(s.init.type))}`)
+            this.setLocalType(s.init.name, s.init.type)
           } else if (s.init.kind === 'expr') {
             init = this.exprStmt(s.init.expr)
           } else {
@@ -3181,42 +4094,89 @@ export class CSharpGen {
         const step = s.step.map((x) => this.exprStmt(x)).join(', ')
         this.push(`for (${init}; ${cond}; ${step})`)
         this.emitBody(s.body)
-        return
-      }
+      })
       case 'foreach': {
         const elem = s.elemType === null || (s.elemType.kind === 'named' && s.elemType.name === '条目')
           ? 'var' : this.resolveType(s.elemType)
-        const iter = this.expr(s.iter)
-        const collection = this.collectionType(s.iter)
-        const source = collection !== undefined && collection.startsWith('List<')
-          ? `new ${collection}(${iter})`
-          : iter
-        this.push(`foreach (${elem} ${s.name} in ${source})`)
+        const expr = iterationSource(s.iter)
+        if (expr.kind === 'array' && !expr.elems.length) return this.push('{}')
+        const range = expr.kind === 'binary' && expr.op === '..' ? expr : undefined
+        const iter = range ? '' : this.expr(s.iter)
+        const inferred = elem !== 'var' ? elem : range ? 'int' : s.sequence === 'text' ? 'string' : this.listElement(s.iter)
+        const alias = this.captureAliases.get(s.name)
+        const outer = this.iterationTypes.get(s.name)
+        const shadow = this.iterationTypes.has(s.name)
+        const item = shadow || alias || this.localTypes.has(s.name) ? `__csayItem${this.fresh++}` : s.name
+        if (range) {
+          const i = `__csayIndex${this.fresh++}`, end = `__csayEnd${this.fresh++}`
+          this.open(`for (int ${i} = (int)(${this.expr(range.left)}), ${end} = (int)(${this.expr(range.right)}); ${i} < ${end}; ${i}++)`)
+          this.push(`${elem} ${item} = ${i};`)
+        } else if (s.sequence === 'text') {
+          const text = `__csayText${this.fresh++}`, i = `__csayOffset${this.fresh++}`
+          this.push(`string ${text} = ${iter};`)
+          this.open(`for (int ${i} = 0; ${text} != null && ${i} < ${text}.Length;)`)
+          const width = `__csayWidth${this.fresh++}`
+          this.push(`int ${width} = char.IsSurrogatePair(${text}, ${i}) ? 2 : 1;`)
+          this.push(`${elem} ${item} = ${text}.Substring(${i}, ${width});`)
+          this.push(`${i} += ${width};`)
+        } else if (s.sequence === 'array') {
+          // 数组增删会换引用；本轮固定原数组，但仍能看到原数组中元素的变化。
+          const array = `__csayArray${this.fresh++}`, i = `__csayIndex${this.fresh++}`
+          this.push(`var ${array} = ${iter};`)
+          this.open(`for (int ${i} = 0; ${array} != null && ${i} < ${array}.Count; ${i}++)`)
+          this.push(`${elem} ${item} = ${array}[${i}];`)
+        } else {
+          const source = s.sequence === 'list' && !freshList(s.iter) ? `Csay运行时.列表快照(${iter})` : iter
+          const value = `__csayValue${this.fresh++}`
+          this.open(`foreach (var ${value} in ${source})`)
+          this.push(`${elem} ${item} = ${value};`)
+        }
+        if (item !== s.name) this.captureAliases.set(s.name, item)
+        this.iterationTypes.set(s.name, inferred)
+        this.expressionTypes = undefined
         this.emitBody(s.body)
+        this.close()
+        if (alias !== undefined) this.captureAliases.set(s.name, alias)
+        else this.captureAliases.delete(s.name)
+        if (shadow) this.iterationTypes.set(s.name, outer)
+        else this.iterationTypes.delete(s.name)
+        this.expressionTypes = undefined
         return
       }
       case 'switch': {
-        this.push(`switch (${this.expr(s.subject)})`)
+        const subject = this.expr(s.subject)
+        this.push(`switch (${s.integerSubject === '字符' ? `(int)(${subject})` : subject})`)
         this.push('{')
         this.indent++
-        for (const c of s.clauses) {
-          const range = this.caseRange(c.label)
-          if (range !== null) for (const v of range) this.push(`case ${v}:`)
-          else if (c.label === null) this.push('default:')
-          else this.push(`case ${this.expr(c.label)}:`)
-          this.indent++
-          for (const x of c.stmts) this.emitStmt(x)
-          if (c.stmts.length > 0 && !this.terminates(c.stmts[c.stmts.length - 1])) {
-            this.push('break;')
+        for (const group of selectionGroups(s.clauses)) {
+          for (const label of group.labels) {
+            const range = caseBounds(label)
+            if (range) {
+              const value = this.next('λcase')
+              this.push(`case var ${value} when ${value} >= ${range.low} && ${value} <= ${range.high}:`)
+            } else if (isLiteralCase(label)) this.push(`case ${this.expr(label)}:`)
+            else {
+              const value = this.next('λcase')
+              const other = this.expr(label)
+              const equal = s.integerSubject ? `(decimal)${value} == (decimal)(${other})` : `${value} == (${other})`
+              this.push(`case var ${value} when ${equal}:`)
+            }
           }
+          if (group.fallback) this.push('default:')
+          this.push('{')
+          this.indent++
+          this.withLocals(() => { for (const x of group.stmts) this.emitStmt(x) })
+          if (!group.stmts.length || !this.terminates(group.stmts[group.stmts.length - 1])) this.push('break;')
           this.indent--
+          this.push('}')
         }
         this.indent--
         this.push('}')
         return
       }
       case 'return':
-        this.push(s.value === null ? 'return;' : `return ${this.expr(s.value)};`)
+        if (s.integerCast && s.value) this.push(`return unchecked((${PRIM[s.integerCast]})(${this.expr(s.value)}));`)
+        else this.push(s.value === null ? 'return;' : `return ${this.statementValue(s.value)};`)
         return
       case 'break':
         this.push('break;')
@@ -3230,11 +4190,15 @@ export class CSharpGen {
       case 'try': {
         this.push('try')
         this.emitBody(s.body)
-        for (const c of s.catches) {
-          const filter = c.filter === undefined || c.filter === null ? '' : ` when (${this.expr(c.filter)})`
+        for (const c of s.catches) this.withLocals(() => {
+          this.setLocalType(c.name, c.type)
+          let condition = c.filter ? this.expr(c.filter) : ''
+          if (this.hotAsync) condition = `!((global::System.Exception)${c.name} is global::__Csay调度.Scope.Retired)` +
+            (condition ? ` && (${condition})` : '')
+          const filter = condition ? ` when (${condition})` : ''
           this.push(`catch (${this.resolveType(c.type)} ${c.name})${filter}`)
           this.emitBody(c.body)
-        }
+        })
         if (s.fin !== null) {
           this.push('finally')
           this.emitBody(s.fin)
@@ -3273,7 +4237,7 @@ export class CSharpGen {
     }
     this.push('{')
     this.indent++
-    this.emitStmt(s)
+    this.withLocals(() => this.emitStmt(s))
     this.indent--
     this.push('}')
   }
@@ -3288,8 +4252,15 @@ export class CSharpGen {
   // ---------------- 表达式 ----------------
 
   private expr(e: Expr, expected?: string): string {
+    const code = this.renderExpr(e, expected)
+    return e.boxedShape ? `Csay运行时.记容器(${code}, "${e.boxedShape}")` : code
+  }
+
+  private renderExpr(e: Expr, expected?: string): string {
     switch (e.kind) {
       case 'int':
+        if (integerLiteralType(e.text) === '无符号长整数')
+          return expected === 'Csay十进制' ? `Csay十进制.从长(${e.text}UL)` : e.text + 'UL'
         if (expected === 'Csay十进制') return `Csay十进制.从长(${e.text}L)`
         return expected === 'long' ? `${e.text}L` : e.text
       case 'float':
@@ -3311,7 +4282,7 @@ export class CSharpGen {
         if (this.captureAliases.has(e.name)) return this.captureAliases.get(e.name)!
         if (e.name === '自') return 'this'
         if (e.name === '基') return 'base'
-        return e.name
+        return qualifiedCSharpType(e.name)
       case 'this':
         return 'this'
       case 'base':
@@ -3319,21 +4290,32 @@ export class CSharpGen {
       case 'value':
         return 'value'
       case 'binary': {
+        if (e.uint64) {
+          const a = this.expr(e.left), b = this.expr(e.right)
+          if (['==', '!=', '<', '<=', '>', '>='].includes(e.op)) {
+            if (e.uint64 === 'both') return `(${a} ${e.op} ${b})`
+            return `(Csay运行时.比较整数(${a}, ${b}) ${e.op} 0)`
+          }
+          return `unchecked((ulong)(${a}) ${e.op} (ulong)(${b}))`
+        }
+        if (e.textConcat) {
+          const a = this.textPart(e.left, e.textConcat !== 'right')
+          const b = this.textPart(e.right, e.textConcat !== 'left')
+          return `(${a} + ${b})`
+        }
         if (e.op === '是') {
           if (e.right.kind !== 'name') throw new CSharpUnsupported('「是」右边必须是类型名')
-          const types: Record<string, string> = {
-            '整数': 'int', '长小数': 'double', '浮点数': 'float',
-            '真假': 'bool', '文本': 'string', '字符': 'char', '空': 'null',
+          if (e.right.testType) {
+            const type = this.resolveType(e.right.testType)
+            return `Csay运行时.匹配容器<${type}>(${this.expr(e.left)}, "${containerShape(e.right.testType)}", out _)`
           }
-          const alias = this.unityAliases?.get(e.right.name)
-          const type = alias ? `global::${alias.nativeType}` : types[e.right.name]
-          if (type === undefined) throw new CSharpUnsupported(`「是」不支持类型「${e.right.name}」`)
-          return type === 'null' ? `(${this.expr(e.left)} is null)` : `(${this.expr(e.left)} is ${type})`
+          const type = e.right.name === '空' ? 'null' : this.resolveType({ ...e.right, kind: 'named', typeArgs: [] })
+          return `(${this.expr(e.left)} is ${type})`
         }
         if (e.op === '..') {
           const a = this.expr(e.left)
           const b = this.expr(e.right)
-          return `System.Linq.Enumerable.ToList(System.Linq.Enumerable.Range(${a}, System.Math.Max(0, ${b} - ${a})))`
+          return `Csay运行时.整数范围((int)(${a}), (int)(${b}))`
         }
         const op = BINARY[e.op] ?? e.op
         const leftType = this.exprType(e.left)
@@ -3349,25 +4331,21 @@ export class CSharpGen {
         if ((op === '==' || op === '!=') && refOperand(e.left) && refOperand(e.right) &&
             (this.isDelegateType(leftType) || this.isDelegateType(rightType) || this.isInterfaceType(leftType) || this.isInterfaceType(rightType))) {
           const same = `object.ReferenceEquals(${this.expr(e.left)}, ${this.expr(e.right)})`
-          const nullSide = e.left.kind === 'null' || e.right.kind === 'null'
-          return nullSide && op === '!=' ? `(!${same})` : `(${same})`
-        }
-        if ((leftType === 'long' && rightType === 'ulong') || (leftType === 'ulong' && rightType === 'long')) {
-          return `(((long)${this.expr(e.left)}) ${op} ((long)${this.expr(e.right)}))`
+          return op === '!=' ? `(!${same})` : `(${same})`
         }
         if (leftType === 'Csay十进制' || rightType === 'Csay十进制') {
           const dec = (x: Expr): string => {
             if (x.kind === 'float' || x.kind === 'int') return this.expr(x, 'Csay十进制')
-            const t = this.exprType(x)
-            if (t === 'Csay十进制') return this.expr(x)
-            if (t === 'double' || t === 'float') return `Csay十进制.从双精度(${this.expr(x)})`
-            return `Csay十进制.从长((long)(${this.expr(x)}))`
+            return this.decimalValue(this.expr(x), this.exprType(x))
           }
           return `(${dec(e.left)} ${op} ${dec(e.right)})`
         }
         return `(${this.expr(e.left)} ${op} ${this.expr(e.right)})`
       }
       case 'unary': {
+        if (e.op === '等待') return `(${this.exprStmt(e)})`
+        const minimum = signedMinimum(e)
+        if (minimum) return minimum === '整数' ? 'int.MinValue' : 'long.MinValue'
         const op = UNARY[e.op] ?? e.op
         return `(${op}${this.expr(e.operand)})`
       }
@@ -3376,6 +4354,7 @@ export class CSharpGen {
       case 'assign':
         return `(${this.assignText(e)})`
       case 'cond':
+        if (e.boxBranches) return `(${this.expr(e.cond)} ? (object)(${this.expr(e.then)}) : (object)(${this.expr(e.else)}))`
         return `(${this.expr(e.cond)} ? ${this.expr(e.then)} : ${this.expr(e.else)})`
       case 'call':
         return this.call(e)
@@ -3385,14 +4364,27 @@ export class CSharpGen {
         throw new CSharpUnsupported('引用/输出实参只能出现在调用实参里')
       case 'member': {
         if (e.unityAlias) return this.unityMember(e, e.unityAlias)
-        const constant = this.constFields.get(e.name)
-        if (constant !== undefined) return this.expr(constant)
+        if (e.constOwner) {
+          const key = e.constOwner + '.' + e.name
+          const constant = this.constFields.get(key)
+          return constant === undefined ? qualifiedCSharpType(e.constOwner) + '.' + e.name : this.expr(constant)
+        }
+        if (e.csayType) {
+          const raw = `${this.expr(e.target)}${e.nullSafe ? '?.' : '.'}${e.name}`
+          return e.nullSafe ? this.nullSafe(raw, e.name, e.csayType) : raw
+        }
         const path = this.memberPath(e.target)
         if (path !== null) {
+          if (this.typeKind.get(path) === 'enum' && path.includes('.')) return `${qualifiedCSharpType(path)}.${e.name}`
           const enumName = path.split('.').pop() ?? path
           if (this.unity && UNITY_ENUM_MEMBERS[enumName] !== undefined) {
-            if (enumName === '动画更新' && e.name === '物理') return 'Unity运行时.固定动画更新'
+            if (enumName === '动画更新' && e.name === '物理') {
+              this.hotUnityMembers?.add('固定动画更新')
+              return 'Unity运行时.固定动画更新'
+            }
             const member = UNITY_ENUM_MEMBERS[enumName][1][e.name]
+            if (this.hotUnityMembers && enumName === '摩擦组合' && member !== undefined)
+              return `UnityEngine.PhysicsMaterialCombine.${member}`
             if (member !== undefined) return `${UNITY_ENUM_MEMBERS[enumName][0]}.${member}`
           }
           if (this.typeKind.get(enumName) === 'enum') return `${enumName}.${e.name}`
@@ -3400,7 +4392,7 @@ export class CSharpGen {
         const target = this.expr(e.target)
         if (e.name === '长度') return `Csay运行时.长度(${target})`
         if (e.name === '数量') return `Csay运行时.数量(${target})`
-        const name = e.csayMethod ? e.name : this.memberName(e.name)
+        const name = this.memberName(e.name)
         const structType = this.exprType(e.target) ?? ''
         if (e.name === '类型' && /Exception$/.test(structType)) return `Csay运行时.异常类型(${target})`
         if (e.name === '信息' && /Exception$/.test(structType)) return `Csay运行时.异常信息(${target})`
@@ -3413,15 +4405,16 @@ export class CSharpGen {
       }
       case 'index': {
         const target = this.expr(e.target)
-        if (this.exprType(e.target) === 'string') return `Csay运行时.文本下标(${target}, ${this.expr(e.index)})`
+        if (e.sequence === 'list' || e.sequence === 'array') return `Csay运行时.定位(${target}, ${this.expr(e.index)}).值`
+        if (e.sequence === 'text' || this.exprType(e.target) === 'string') return `Csay运行时.文本下标(${target}, Csay运行时.文本位置(${this.expr(e.index)}))`
         return `${target}[${this.expr(e.index)}]`
       }
       case 'copy': {
         let tt: TypeRef | undefined
         if (e.target.kind === 'name') tt = this.localTypes.get(e.target.name) ?? this.memberTypes.get(e.target.name)
-        else if (e.target.kind === 'member') tt = this.memberTypes.get(e.target.name)
+        else if (e.target.kind === 'member') tt = this.memberType(e.target)
         else if (e.target.kind === 'call') {
-          if (e.target.callee.kind === 'member') tt = this.memberTypes.get(e.target.callee.name)
+          if (e.target.callee.kind === 'member') tt = this.memberType(e.target.callee)
           else if (e.target.callee.kind === 'name') tt = this.memberTypes.get(e.target.callee.name)
         }
         if (tt === undefined) throw new CSharpUnsupported('无法确定复制目标的类型')
@@ -3435,11 +4428,7 @@ export class CSharpGen {
       }
       case 'new': {
         const type = this.resolveType(e.type)
-        let args = e.args.map((x) => this.arg(x))
-        if (args.length === 0 && e.type.kind === 'named' && this.typeKind.get(e.type.name) === 'struct') {
-          const defaults = this.ctorDefaults.get(e.type.name)?.find((ds) => ds.every((d) => d !== null))
-          if (defaults !== undefined) args = defaults.map((d) => this.expr(d as Expr))
-        }
+        const args = this.constructorArgs(e.type, e.args, e.overload)
         const inits = e.inits === undefined || e.inits.length === 0
           ? ''
           : ` { ${e.inits.map((x) => `${x.name} = ${this.expr(x.value)}`).join(', ')} }`
@@ -3449,6 +4438,9 @@ export class CSharpGen {
         return `new ${type}(${args.join(', ')})${inits}`
       }
       case 'cast':
+        if (e.unboxContainer) {
+          return `Csay运行时.取容器<${this.resolveType(e.type)}>(${this.expr(e.expr)}, "${containerShape(e.type)}")`
+        }
         if (e.type.kind === 'named' && e.type.name === '文本') {
           return `Csay运行时.显示(${this.expr(e.expr)})`
         }
@@ -3456,12 +4448,12 @@ export class CSharpGen {
           const source = this.exprType(e.expr)
           if (source === 'Csay十进制') return this.expr(e.expr)
           if (source === 'object') return `Csay十进制.从文本(Csay运行时.显示(${this.expr(e.expr)}))`
-          if (source === 'double' || source === 'float') return `Csay十进制.从双精度(${this.expr(e.expr)})`
           if (source === 'string' || source === '文本') return `Csay十进制.从文本(${this.expr(e.expr)})`
-          return `Csay十进制.从长((long)(${this.expr(e.expr)}))`
+          return this.decimalValue(this.expr(e.expr), source)
         }
         if (this.exprType(e.expr) === 'Csay十进制') {
           const target = this.resolveType(e.type)
+          if (target === 'ulong') return `((ulong)(${this.expr(e.expr)}))`
           if (['int', 'long', 'short', 'sbyte', 'byte', 'ushort', 'uint', 'ulong'].includes(target)) {
             return `((${target})((long)(${this.expr(e.expr)})))`
           }
@@ -3479,39 +4471,53 @@ export class CSharpGen {
             return `${target}.Parse(${this.expr(e.expr)}, System.Globalization.CultureInfo.InvariantCulture)`
           }
         }
-        return `((${this.resolveType(e.type)})(${this.expr(e.expr)}))`
+        {
+          const type = this.resolveType(e.type)
+          const cast = `((${type})(${this.expr(e.expr)}))`
+          // 常量和变量的显式整数转换都按目标位宽截断。
+          return ['int', 'long', 'short', 'sbyte', 'byte', 'ushort', 'uint', 'ulong'].includes(type)
+            ? `unchecked${cast}` : cast
+        }
       case 'array': {
         const elem = expected !== undefined && expected.startsWith('List<') && expected.endsWith('>')
           ? expected.slice(5, -1)
           : (e.elems.length > 0 ? this.arrayElemType(e.elems[0]) : null)
         if (elem === null) throw new CSharpUnsupported('数组字面量需要能推断的元素类型')
         if (e.elems.length === 0) return `new List<${elem}>()`
-        return `new List<${elem}> { ${e.elems.map((x) => this.expr(x)).join(', ')} }`
+        return `new List<${elem}> { ${e.elems.map((x) => this.arg(x, elem)).join(', ')} }`
       }
       case 'paren':
-        return `(${this.expr(e.expr)})`
+        return `(${this.expr(e.expr, expected)})`
       case 'lambda': {
         this.emittedLambdas++
         const ps = e.params.map((p) => `${this.resolveType(p.type)} ${p.name}`).join(', ')
-        const captures = this.suppressCapture ? [] : this.lambdaCaptures(e)
+        const captures = this.snapshotLambda === e ? [] : this.lambdaCaptures(e)
+        const outer = this.localTypes
         const saved = this.captureAliases
         this.captureAliases = new Map(saved)
-        const decls: string[] = []
+        this.localTypes = outer.child()
+        for (const p of e.params) this.setLocalType(p.name, p.type)
+        const values: string[] = [], aliases: string[] = []
         for (const name of captures) {
           const alias = `__cap${this.captureSeq++}`
-          decls.push(`var ${alias} = ${name};`)
+          values.push(saved.get(name) ?? name)
+          aliases.push(alias)
           this.captureAliases.set(name, alias)
         }
         try {
-          if (e.body.kind === 'block') {
-            const body = this.capture(() => this.emitStmt(e.body as Stmt))
-            return `((${ps}) => { ${decls.join(' ')} ${body} })`
+          const body = e.body.kind === 'block' ? this.capture(() => this.emitStmt(e.body as Stmt))
+            : e.retType === '无' ? this.exprStmt(e.body) + ';' : `return ${this.expr(e.body)};`
+          if (values.length && this.isDelegateType(expected)) {
+            // 在实参自己的求值位置捕获，不能提前到调用前或延后到回调执行时。
+            const pattern = aliases.length === 1 ? aliases[0] : '(' + aliases.join(', ') + ')'
+            return `((${values.join(', ')}) switch { var ${pattern} => (${expected})((${ps}) => { ${body} }) })`
           }
-          if (e.retType === '无') return `((${ps}) => { ${decls.join(' ')} ${this.exprStmt(e.body as Expr)}; })`
-          const body = this.expr(e.body as Expr)
-          return `((${ps}) => { ${decls.join(' ')} return ${body}; })`
+          const decls = aliases.map((alias, i) => `var ${alias} = ${values[i]};`)
+          return `((${ps}) => { ${decls.join(' ')} ${body} })`
         } finally {
           this.captureAliases = saved
+          this.localTypes = outer
+          this.expressionTypes = undefined
         }
       }
     }
@@ -3536,21 +4542,31 @@ export class CSharpGen {
 
   /** 表达式语句不能带最外层括号：C# 只接受裸赋值、调用、自增自减等。 */
   private exprStmt(e: Expr): string {
+    if (e.kind === 'unary' && e.op === '等待') {
+      this.emittedAwait = true
+      if (isYieldCall(e.operand) && !this.functions.has('让出') &&
+          !this.localTypes.has('让出') && !this.memberTypes.has('让出')) {
+        if (this.hotAsync) return 'await global::__Csay调度.Scope.Yield()'
+        return this.terminalMain ? '__调度.让出()' : 'await global::System.Threading.Tasks.Task.Yield()'
+      }
+      let input = `(${this.expr(e.operand)} ?? throw new InvalidOperationException("等待的任务为空"))`
+      if (this.waitLink) input = `(${this.waitLink}.检查${input})`
+      if (this.hotAsync) return `await global::__Csay调度.Scope.Wait${input}`
+      return this.terminalMain ? `__调度.等待${input}` : `await ${input}`
+    }
     if (e.kind === 'assign') {
-      if (e.value.kind === 'lambda') return this.assignLambda(e)
+      if (e.value.kind === 'lambda') return `${this.expr(e.target)} ${e.op} ${this.statementValue(e.value)}`
       return this.assignText(e)
     }
     if (e.kind === 'call') {
-      if (e.callee.kind === 'member' && (e.callee.name === '添加' || e.callee.name === '插入') &&
-          (this.exprType(e.callee.target) ?? '').startsWith('List<')) {
+      if (e.sequence === 'array' && e.callee.kind === 'member') {
         const target = this.expr(e.callee.target)
-        const type = this.exprType(e.callee.target)
-        return `if (${target} == null) ${target} = new ${type}(); ${this.call(e)}`
-      }
-      if (e.callee.kind === 'member' && e.callee.name === '删除' && e.args.length === 1 &&
-          (this.exprType(e.callee.target) ?? '').startsWith('List<')) {
-        const target = this.expr(e.callee.target)
-        return `${this.call(e)}; if (${target}.Count == 0) ${target} = null`
+        const elem = this.listElement(e.callee.target)
+        const last = e.callee.name === '删除' ? -1 : e.args.length - 1
+        const args = e.args.map((arg, i) => this.arg(arg, i === last ? elem : 'int'))
+        if (e.callee.name === '添加') args.unshift('int.MaxValue')
+        const method = e.callee.name === '删除' ? '数组删除' : '数组插入'
+        return `${target} = Csay运行时.${method}(${target}, ${args.join(', ')})`
       }
       return this.call(e)
     }
@@ -3564,75 +4580,69 @@ export class CSharpGen {
   private initText(e: Expr, type: string): string {
     if (type === 'Csay十进制') {
       if (e.kind === 'float' || e.kind === 'int') return this.expr(e, 'Csay十进制')
-      const valueType = this.exprType(e)
-      if (valueType === 'Csay十进制') return this.expr(e)
-      if (valueType === 'double' || valueType === 'float') return `Csay十进制.从双精度(${this.expr(e)})`
-      return `Csay十进制.从长((long)(${this.expr(e)}))`
+      return this.decimalValue(this.expr(e), this.exprType(e))
     }
     const value = this.expr(e, type)
-    return ASSIGN_CASTS.has(type) ? `(${type})(${value})` : value
+    return this.castForTarget(e, value, type)
   }
 
   private lambdaCaptures(e: Expr & { kind: 'lambda' }): string[] {
-    const names = new Set<string>()
-    this.collectExprNames(e.body, names)
-    return [...names].filter((name) => {
-      if (e.params.some((p) => p.name === name)) return false
-      const type = this.localTypes.get(name) ?? this.memberTypes.get(name)
+    return lambdaReferences(e).filter((name) => {
+      if (this.iterationTypes.has(name) || this.localTypes.get(name, this.topTypes)) return true
+      const type = this.topTypes.get(name) ?? this.memberTypes.get(name)
       return type !== undefined && this.resolveType(type).startsWith('List<')
     })
   }
 
-  private assignLambda(e: Expr & { kind: 'assign' }): string {
-    const captures = this.lambdaCaptures(e.value as Expr & { kind: 'lambda' })
-    if (captures.length === 0) return this.assignText(e)
+  private statementValue(value: Expr, type?: string): string {
+    let e = value
+    while (e.kind === 'paren') e = e.expr
+    if (e.kind !== 'lambda') return type ? this.initText(value, type) : this.expr(value)
+    const captures = this.lambdaCaptures(e)
+    if (captures.length === 0) return this.expr(e)
+    // 数组增删会更换引用，在创建委托的语句处保存旧引用，不能等到委托执行时再读。
     const saved = this.captureAliases
+    const previous = this.snapshotLambda
     this.captureAliases = new Map(saved)
-    const decls: string[] = []
     for (const name of captures) {
       const alias = `__cap${this.captureSeq++}`
-      decls.push(`var ${alias} = ${name};`)
+      this.push(`var ${alias} = ${saved.get(name) ?? name};`)
       this.captureAliases.set(name, alias)
     }
-    this.suppressCapture = true
+    this.snapshotLambda = e
     try {
-      return `${decls.join(' ')} ${this.expr(e.target)} ${e.op} ${this.expr(e.value)}`
+      return this.expr(e)
     } finally {
-      this.suppressCapture = false
+      this.snapshotLambda = previous
       this.captureAliases = saved
     }
   }
 
+  private textPart(e: Expr, text: boolean): string {
+    const value = this.expr(e)
+    return text ? value : `Csay运行时.显示(${value})`
+  }
+
   private assignText(e: Expr & { kind: 'assign' }): string {
+    if (e.uint64) return `${this.expr(e.target)} ${e.op} unchecked((ulong)(${this.expr(e.value)}))`
+    if (e.textConcat) return `${this.expr(e.target)} += ${this.textPart(e.value, e.textConcat === 'both')}`
     const targetType = this.exprType(e.target)
-    if (e.op !== '=' && targetType === 'Csay十进制') {
-      const valueType = this.exprType(e.value)
-      let v = this.expr(e.value)
-      if (e.value.kind === 'float' || e.value.kind === 'int') v = this.expr(e.value, 'Csay十进制')
-      else if (valueType === 'Csay十进制') { /* 已是十进制 */ }
-      else if (valueType === 'double' || valueType === 'float') v = `Csay十进制.从双精度(${v})`
-      else v = `Csay十进制.从长((long)(${v}))`
-      return `${this.expr(e.target)} ${e.op} ${v}`
-    }
+    if (targetType === 'Csay十进制') return `${this.expr(e.target)} ${e.op} ${this.initText(e.value, targetType)}`
     const type = e.op === '=' ? targetType : undefined
-    const valueType = this.exprType(e.value)
-    let value = this.expr(e.value)
-    if (type === 'Csay十进制') {
-      if (e.value.kind === 'float' || e.value.kind === 'int') {
-        value = this.expr(e.value, 'Csay十进制')
-      } else if (valueType === 'Csay十进制') {
-        // 已经是十进制
-      } else if (valueType === 'double' || valueType === 'float') {
-        value = `Csay十进制.从双精度(${value})`
-      } else {
-        value = `Csay十进制.从长((long)(${value}))`
-      }
-    }
-    const cast = type !== undefined && ASSIGN_CASTS.has(type) ? `(${type})(${value})` : value
+    const value = this.expr(e.value, type)
+    const cast = this.castForTarget(e.value, value, type)
     return `${this.expr(e.target)} ${e.op} ${cast}`
   }
 
   private call(e: Expr & { kind: 'call' }): string {
+    const code = this.renderCall(e)
+    if (this.hotUnityMembers && code.startsWith('Unity运行时.')) {
+      this.hotUnityMembers.add(code.slice('Unity运行时.'.length, code.indexOf('(')))
+    }
+    return code
+  }
+
+  private renderCall(e: Expr & { kind: 'call' }): string {
     if (e.callee.kind === 'member' && e.callee.unityAlias) {
       const alias = e.callee.unityAlias
       const args = e.args.map((arg, index) => {
@@ -3646,25 +4656,55 @@ export class CSharpGen {
       })
       return this.unityMember(e.callee, alias, `(${args.join(', ')})`)
     }
+    // 语义层已解析继承、同名重载和参数名。直接按选中的声明生成，避免按实参数量猜测或二次生成 Lambda。
+    const callee = e.callee
+    if (e.overload !== undefined && (callee.kind === 'name' || callee.kind === 'member')) {
+      const owner = e.methodOwner
+      const signatures = owner
+        ? this.methodSignatures(owner, callee.name)
+        : callee.kind === 'name' ? this.functions.get(callee.name) : undefined
+      const selected = signatures?.[e.overload]
+      const bound = callee.boundMember
+      if (selected && signatures && (bound || !(owner && (this.genericTypes.has(owner) || (this.unity && UNITY_PRELUDE_TYPES.has(owner)))))) {
+        const params = bound?.params ? selected.params.map((p, i) => ({ ...p, type: bound.params![i] })) : selected.params
+        const args = this.signatureArgs(e.args, params, signatures.length > 1)
+        if (callee.kind === 'member') return this.emitMemberCall(callee, this.expr(callee.target), args, callee.name, bound?.type ?? selected.ret)
+        const name = owner ? callee.name : this.unityFunctionNames.get(callee.name) ?? callee.name
+        return `${name}(${args.join(', ')})`
+      }
+    }
     const fresh = this.fresh
     const emittedLambdas = this.emittedLambdas
-    const rendered = e.args.map((a) => this.arg(a))
+    const group = e.callee.kind === 'name' && (e.callee.name === '全部完成' || e.callee.name === '任一完成') &&
+      e.overload === undefined && !this.functions.has(e.callee.name) && !this.localTypes.has(e.callee.name) && !this.memberTypes.has(e.callee.name)
+    const rendered = e.args.map((a) => {
+      if (group) {
+        while (a.kind === 'paren') a = a.expr
+        if (a.kind === 'array') return `new[] { ${a.elems.map(x => this.expr(x)).join(', ')} }`
+      }
+      return this.arg(a)
+    })
     let args = rendered
     const canReuse = () => fresh === this.fresh && emittedLambdas === this.emittedLambdas
-    const typedArgs = (types: TypeRef[]): string[] => {
-      // 带临时变量或 Lambda 的表达式在第二遍生成时可能依赖新的状态。
-      const reuse = canReuse()
-      return e.args.map((a, i) => this.arg(a, this.resolveType(types[i]), reuse ? args[i] : undefined))
-    }
     if (e.callee.kind === 'name') {
       if (this.hotEntry && ['输入', '询问', '退出', '运行命令', '运行命令输出'].includes(e.callee.name)) {
         throw new CSharpUnsupported(`${e.sourceFile ?? this.hotEntry}:${e.line}:${e.col}：热重载模块不能调用「${e.callee.name}」。请由游戏组件处理输入、退出和外部进程。`)
       }
       if (e.callee.name === '取可空值') return `Csay运行时.取可空值(${args[0]})`
-      const signatures = this.funcParams.get(e.callee.name)
-      if (signatures !== undefined && signatures.length === 1 && signatures[0].length === e.args.length &&
-          !e.args.some((a) => a.kind === 'named' || a.kind === 'byref')) {
-        args = typedArgs(signatures[0])
+      const signatures = this.functions.get(e.callee.name)
+      if (!signatures && e.overload === undefined && !this.localTypes.has(e.callee.name) && !this.memberTypes.has(e.callee.name)) {
+        switch (e.callee.name) {
+          case '让出':
+            this.emittedAwait = true
+            return 'Csay运行时.让出()'
+          case '延时':
+            if (this.hotAsync) return `global::__Csay调度.Scope.Delay(${args.join(', ')})`
+            return `Csay运行时.延时(${args.join(', ')})`
+          case '全部完成': case '任一完成': case '限时等待': return `Csay运行时.${e.callee.name}(${args.join(', ')})`
+          case '任务完成': return `(${args[0]} ?? throw new InvalidOperationException("任务为空")).IsCompleted`
+          case '请求取消': return `Csay运行时.请求取消(${args[0]})`
+          case '已取消': return `(${args[0]} ?? throw new InvalidOperationException("取消源为空")).IsCancellationRequested`
+        }
       }
       const builtin = this.builtin(e.callee.name, args, e.args, canReuse() ? rendered : undefined)
       if (builtin !== null) return builtin
@@ -3672,15 +4712,24 @@ export class CSharpGen {
     }
     if (e.callee.kind === 'member') {
       const target = this.expr(e.callee.target)
-      if (e.textQuery) return `Csay运行时.${e.callee.name}(${[target, ...args].join(', ')})`
+      if (e.sequence === 'list') {
+        if (e.callee.name === '插入') args[1] = this.arg(e.args[1], this.listElement(e.callee.target), args[1])
+        return `Csay运行时.${e.callee.name}(${[target, ...args].join(', ')})`
+      }
+      if (e.textQuery) {
+        const values = e.callee.name === '截取' ? args.map(a => `Csay运行时.文本位置(${a})`) : args
+        return `Csay运行时.${e.callee.name}(${[target, ...values].join(', ')})`
+      }
       if (e.listQuery) {
         const fold = e.callee.name === '归并'
         const elem = this.listQueryElement(e.callee.target, e.args[fold ? 1 : 0], fold ? 1 : 0)
         const output = e.typeArgs?.[0] === undefined ? undefined : this.resolveType(e.typeArgs[0])
         const typeArgs = elem !== undefined && output !== undefined ? `<${elem}, ${output}>` : ''
         if (fold && output !== undefined) args[0] = this.arg(e.args[0], output)
-        return `Csay运行时.${e.callee.name}${typeArgs}(${[target, ...args].join(', ')})`
+        const suffix = canQueryInPlace(e.args[fold ? 1 : 0]) ? '只读' : ''
+        return `Csay运行时.${e.callee.name}${suffix}${typeArgs}(${[target, ...args].join(', ')})`
       }
+      if (e.callee.csayType) return this.emitMemberCall(e.callee, target, args, e.callee.name, e.callee.csayType)
       if (this.isString(e.callee.target)) {
         if (e.callee.name === '切分') return `Csay运行时.切分(${target}, ${args[0]})`
         if (e.callee.name === '切分空白') return `Csay运行时.切分空白(${target})`
@@ -3694,6 +4743,8 @@ export class CSharpGen {
       }
       const coll = this.collectionType(e.callee.target)
       if (coll !== undefined && coll.startsWith('List<')) {
+        if (['追加', '入队', '入栈', '含', '查找', '集合添加'].includes(e.callee.name))
+          args[0] = this.arg(e.args[0], coll.slice(5, -1), args[0])
         const listHelpers: Record<string, string> = { '排序': '排序', '反转': '反转', '去重': '去重', '查找': '查找', '切片': '切片', '最大': '最大', '最小': '最小', '删除': '删除', '清空': '清空' }
         if (listHelpers[e.callee.name] !== undefined) return `Csay运行时.${listHelpers[e.callee.name]}(${[target, ...args].join(', ')})`
         if (e.callee.name === '长度') return `${target}.Count`
@@ -3709,1925 +4760,63 @@ export class CSharpGen {
           return `Csay运行时.${e.callee.name}(${[target, ...args].join(', ')})`
         }
       }
-      if (e.callee.csayMethod) return this.emitMemberCall(e.callee, target, args, typedArgs)
-      if (this.unity && e.callee.name === '设为激活') return `${target}.SetActive(${args.join(', ')})`
-      if (this.unity && e.callee.name === '取变换') return `${target}.transform`
-      if (this.unity && e.callee.name === '取名称') return `${target}.name`
-      if (this.unity && e.callee.name === '设名称') return `${target}.name = ${args[0]}`
-      if (this.unity && e.callee.name === '发送消息') return `${target}.SendMessage(${args[0]})`
-      if (this.unity && e.callee.name === '发送消息上') return `${target}.SendMessageUpwards(${args[0]})`
-      if (this.unity && e.callee.name === '广播消息') return `${target}.BroadcastMessage(${args[0]})`
-      if (this.unity && e.callee.name === '取标签') return `${target}.tag`
-      if (this.unity && e.callee.name === '设标签') return `${target}.tag = ${args[0]}`
-      if (this.unity && e.callee.name === '取激活') return `${target}.activeSelf`
-      if (this.unity && e.callee.name === '取层级激活') return `${target}.activeInHierarchy`
-      if (this.unity && e.callee.name === '取层') return `${target}.layer`
-      if (this.unity && e.callee.name === '设层') return `${target}.layer = ${args[0]}`
-      if (this.unity && e.callee.name === '取静态') return `${target}.isStatic`
-      if (this.unity && e.callee.name === '设静态') return `${target}.isStatic = ${args[0]}`
-      if (this.unity && e.callee.name === '取实例ID') return `Unity运行时.取实例ID(${target})`
-      if (this.unity && e.callee.name === '取实体ID') return `Unity运行时.取实体ID(${target})`
-      if (this.unity && e.callee.name === '按名称查找子对象') return `${target}.transform.Find(${args[0]})?.gameObject`
-      if (this.unity && e.callee.name === '比较标签') return `${target}.CompareTag(${args[0]})`
-      if (this.unity && e.callee.name === '销毁') return `UnityEngine.Object.Destroy(${target})`
-      if (this.unity && e.callee.name === '平移') return `${target}.Translate(${args[0]})`
-      if (this.unity && e.callee.name === '看向') return `${target}.LookAt(${args[0]})`
-      if (this.unity && e.callee.name === '旋转') return `${target}.Rotate(${args[0]})`
-      if (this.unity && e.callee.name === '取刚体') return `${target}.GetComponent<Rigidbody>()`
-      if (this.unity && e.callee.name === '取恒定力') return `${target}.GetComponent<ConstantForce>()`
-      if (this.unity && e.callee.name === '取碰撞体') return `${target}.GetComponent<Collider>()`
-      if (this.unity && e.callee.name === '取网格碰撞体') return `${target}.GetComponent<MeshCollider>()`
-      if (this.unity && e.callee.name === '取格网') return `${target}.GetComponent<UnityEngine.Grid>()`
-      if (this.unity && e.callee.name === '取瓦片地图') return `${target}.GetComponent<UnityEngine.Tilemaps.Tilemap>()`
-      if (this.unity && e.callee.name === '取瓦片地图渲染器') return `${target}.GetComponent<UnityEngine.Tilemaps.TilemapRenderer>()`
-      if (this.unity && e.callee.name === '取瓦片地图碰撞体') return `${target}.GetComponent<UnityEngine.Tilemaps.TilemapCollider2D>()`
-      if (this.unity && e.callee.name === '取渲染器') return `${target}.GetComponent<Renderer>()`
-      if (this.unity && e.callee.name === '取网格过滤器') return `${target}.GetComponent<MeshFilter>()`
-      if (this.unity && e.callee.name === '取网格渲染器') return `${target}.GetComponent<MeshRenderer>()`
-      if (this.unity && e.callee.name === '取蒙皮网格渲染器') return `${target}.GetComponent<SkinnedMeshRenderer>()`
-      if (this.unity && e.callee.name === '取布料') return `${target}.GetComponent<UnityEngine.Cloth>()`
-      if (this.unity && e.callee.name === '取反射探针组件') return `${target}.GetComponent<ReflectionProbe>()`
-      if (this.unity && e.callee.name === '取画布渲染器') return `${target}.GetComponent<CanvasRenderer>()`
-      if (this.unity && e.callee.name === '取动画器') return `${target}.GetComponent<Animator>()`
-      if (this.unity && e.callee.name === '取音源') return `${target}.GetComponent<AudioSource>()`
-      if (this.unity && e.callee.name === '取精灵渲染器') return `${target}.GetComponent<SpriteRenderer>()`
-      if (this.unity && e.callee.name === '取粒子系统') return `${target}.GetComponent<ParticleSystem>()`
-      if (this.unity && e.callee.name === '取线段渲染器') return `${target}.GetComponent<LineRenderer>()`
-      if (this.unity && e.callee.name === '取轨迹渲染器') return `${target}.GetComponent<TrailRenderer>()`
-      if (this.unity && e.callee.name === '取位置数量') return `${target}.positionCount`
-      if (this.unity && e.callee.name === '设位置数量') return `${target}.positionCount = ${args[0]}`
-      if (this.unity && e.callee.name === '取线段位置') return `${target}.GetPosition(${args[0]})`
-      if (this.unity && e.callee.name === '设线段位置') return `${target}.SetPosition(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取起点宽度') return `${target}.startWidth`
-      if (this.unity && e.callee.name === '设起点宽度') return `${target}.startWidth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取终点宽度') return `${target}.endWidth`
-      if (this.unity && e.callee.name === '设终点宽度') return `${target}.endWidth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取起点颜色') return `${target}.startColor`
-      if (this.unity && e.callee.name === '设起点颜色') return `${target}.startColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取终点颜色') return `${target}.endColor`
-      if (this.unity && e.callee.name === '设终点颜色') return `${target}.endColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用世界空间') return `${target}.useWorldSpace`
-      if (this.unity && e.callee.name === '设使用世界空间') return `${target}.useWorldSpace = ${args[0]}`
-      if (this.unity && e.callee.name === '取粒子颜色随寿命') return `Unity运行时.取粒子颜色随寿命(${target})`
-      if (this.unity && e.callee.name === '设粒子颜色随寿命') return `Unity运行时.设粒子颜色随寿命(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子颜色渐变') return `Unity运行时.取粒子颜色渐变(${target})`
-      if (this.unity && e.callee.name === '设粒子颜色渐变') return `Unity运行时.设粒子颜色渐变(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子大小随寿命') return `Unity运行时.取粒子大小随寿命(${target})`
-      if (this.unity && e.callee.name === '设粒子大小随寿命') return `Unity运行时.设粒子大小随寿命(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子大小曲线') return `Unity运行时.取粒子大小曲线(${target})`
-      if (this.unity && e.callee.name === '设粒子大小曲线') return `Unity运行时.设粒子大小曲线(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取颜色渐变') return `${target}.colorGradient`
-      if (this.unity && e.callee.name === '设颜色渐变') return `${target}.colorGradient = ${args[0]}`
-      if (this.unity && e.callee.name === '取颜色键数量') return `${target}.colorKeys.Length`
-      if (this.unity && e.callee.name === '取颜色键颜色') return `${target}.colorKeys[${args[0]}].color`
-      if (this.unity && e.callee.name === '取颜色键时间') return `${target}.colorKeys[${args[0]}].time`
-      if (this.unity && e.callee.name === '取透明键数量') return `${target}.alphaKeys.Length`
-      if (this.unity && e.callee.name === '取透明键透明') return `${target}.alphaKeys[${args[0]}].alpha`
-      if (this.unity && e.callee.name === '取透明键时间') return `${target}.alphaKeys[${args[0]}].time`
-      if (this.unity && e.callee.name === '设颜色键') return `Unity运行时.设渐变颜色键(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设透明键') return `Unity运行时.设渐变透明键(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取渐变模式') return `${target}.mode`
-      if (this.unity && e.callee.name === '设渐变模式') return `${target}.mode = ${args[0]}`
-      if (this.unity && e.callee.name === '取线段循环') return `${target}.loop`
-      if (this.unity && e.callee.name === '设线段循环') return `${target}.loop = ${args[0]}`
-      if (this.unity && e.callee.name === '取线段宽度曲线') return `${target}.widthCurve`
-      if (this.unity && e.callee.name === '设线段宽度曲线') return `${target}.widthCurve = ${args[0]}`
-      if (this.unity && e.callee.name === '取线段角顶点数') return `${target}.numCornerVertices`
-      if (this.unity && e.callee.name === '设线段角顶点数') return `${target}.numCornerVertices = ${args[0]}`
-      if (this.unity && e.callee.name === '取线段端顶点数') return `${target}.numCapVertices`
-      if (this.unity && e.callee.name === '设线段端顶点数') return `${target}.numCapVertices = ${args[0]}`
-      if (this.unity && e.callee.name === '取宽度倍数') return `${target}.widthMultiplier`
-      if (this.unity && e.callee.name === '设宽度倍数') return `${target}.widthMultiplier = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取纹理模式') return `${target}.textureMode`
-      if (this.unity && e.callee.name === '设纹理模式') return `${target}.textureMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取线段对齐') return `${target}.alignment`
-      if (this.unity && e.callee.name === '设线段对齐') return `${target}.alignment = ${args[0]}`
-      if (this.unity && e.callee.name === '取阴影偏差') return `${target}.shadowBias`
-      if (this.unity && e.callee.name === '设阴影偏差') return `${target}.shadowBias = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取生成光照数据') return `${target}.generateLightingData`
-      if (this.unity && e.callee.name === '设生成光照数据') return `${target}.generateLightingData = ${args[0]}`
-      if (this.unity && e.callee.name === '取轨迹位置数量') return `${target}.positionCount`
-      if (this.unity && e.callee.name === '取轨迹位置') return `${target}.GetPosition(${args[0]})`
-      if (this.unity && e.callee.name === '取轨迹时间') return `${target}.time`
-      if (this.unity && e.callee.name === '设轨迹时间') return `${target}.time = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取轨迹发射') return `${target}.emitting`
-      if (this.unity && e.callee.name === '设轨迹发射') return `${target}.emitting = ${args[0]}`
-      if (this.unity && e.callee.name === '取最小顶点距离') return `${target}.minVertexDistance`
-      if (this.unity && e.callee.name === '设最小顶点距离') return `${target}.minVertexDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取轨迹对齐') return `${target}.alignment`
-      if (this.unity && e.callee.name === '设轨迹对齐') return `${target}.alignment = ${args[0]}`
-      if (this.unity && e.callee.name === '取轨迹纹理模式') return `${target}.textureMode`
-      if (this.unity && e.callee.name === '设轨迹纹理模式') return `${target}.textureMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取轨迹角顶点数') return `${target}.numCornerVertices`
-      if (this.unity && e.callee.name === '设轨迹角顶点数') return `${target}.numCornerVertices = ${args[0]}`
-      if (this.unity && e.callee.name === '取轨迹端顶点数') return `${target}.numCapVertices`
-      if (this.unity && e.callee.name === '设轨迹端顶点数') return `${target}.numCapVertices = ${args[0]}`
-      if (this.unity && e.callee.name === '取自动销毁') return `${target}.autodestruct`
-      if (this.unity && e.callee.name === '设自动销毁') return `${target}.autodestruct = ${args[0]}`
-      if (this.unity && e.callee.name === '取时间倍数') return `${target}.timeMultiplier`
-      if (this.unity && e.callee.name === '设时间倍数') return `${target}.timeMultiplier = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '清除轨迹') return `${target}.Clear()`
-      if (this.unity && e.callee.name === '取风模式') return `${target}.mode`
-      if (this.unity && e.callee.name === '设风模式') return `${target}.mode = ${args[0]}`
-      if (this.unity && e.callee.name === '取主风力') return `${target}.windMain`
-      if (this.unity && e.callee.name === '设主风力') return `${target}.windMain = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取湍流') return `${target}.windTurbulence`
-      if (this.unity && e.callee.name === '设湍流') return `${target}.windTurbulence = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取脉冲幅度') return `${target}.windPulseMagnitude`
-      if (this.unity && e.callee.name === '设脉冲幅度') return `${target}.windPulseMagnitude = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取脉冲频率') return `${target}.windPulseFrequency`
-      if (this.unity && e.callee.name === '设脉冲频率') return `${target}.windPulseFrequency = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取行高') return `${target}.lineHeight`
-      if (this.unity && e.callee.name === '取动态字体') return `${target}.dynamic`
-      if (this.unity && e.callee.name === '设动态字体') return `${target}.dynamic = ${args[0]}`
-      if (this.unity && e.callee.name === '取剔除透明') return `${target}.cullTransparentMesh`
-      if (this.unity && e.callee.name === '设剔除透明') return `${target}.cullTransparentMesh = ${args[0]}`
-      if (this.unity && e.callee.name === '取材质') return `${target}.material`
-      if (this.unity && e.callee.name === '设材质') return `${target}.material = ${args[0]}`
-      if (this.unity && e.callee.name === '取纹理') return `${target}.texture`
-      if (this.unity && e.callee.name === '设纹理') return `${target}.texture = ${args[0]}`
-      if (this.unity && e.callee.name === '取共享材质') return `${target}.sharedMaterial`
-      if (this.unity && e.callee.name === '设共享材质') return `${target}.sharedMaterial = ${args[0]}`
-      if (this.unity && e.callee.name === '取材质槽数量') return `${target}.sharedMaterials.Length`
-      if (this.unity && e.callee.name === '取材质槽') return `${target}.sharedMaterials[${args[0]}]`
-      if (this.unity && e.callee.name === '设材质槽') return `Unity运行时.设材质槽(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设属性块') return `${target}.SetPropertyBlock(${args[0]})`
-      if (this.unity && e.callee.name === '取属性块') return `${target}.GetPropertyBlock(${args[0]})`
-      if (this.unity && e.callee.name === '清除属性') return `${target}.Clear()`
-      if (this.unity && e.callee.name === '取属性浮点') return `${target}.GetFloat(${args[0]})`
-      if (this.unity && e.callee.name === '设属性浮点') return `${target}.SetFloat(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取属性颜色') return `${target}.GetColor(${args[0]})`
-      if (this.unity && e.callee.name === '设属性颜色') return `${target}.SetColor(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取属性向量') return `${target}.GetVector(${args[0]})`
-      if (this.unity && e.callee.name === '设属性向量') return `${target}.SetVector(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取属性纹理') return `${target}.GetTexture(${args[0]})`
-      if (this.unity && e.callee.name === '设属性纹理') return `${target}.SetTexture(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取阴影投射') return `${target}.shadowCastingMode`
-      if (this.unity && e.callee.name === '设阴影投射') return `${target}.shadowCastingMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取光照探针') return `${target}.lightProbeUsage`
-      if (this.unity && e.callee.name === '设光照探针') return `${target}.lightProbeUsage = ${args[0]}`
-      if (this.unity && e.callee.name === '取反射探针') return `${target}.reflectionProbeUsage`
-      if (this.unity && e.callee.name === '设反射探针') return `${target}.reflectionProbeUsage = ${args[0]}`
-      if (this.unity && e.callee.name === '取光照探针用法') return `${target}.lightProbeUsage`
-      if (this.unity && e.callee.name === '设光照探针用法') return `${target}.lightProbeUsage = ${args[0]}`
-      if (this.unity && e.callee.name === '取反射探针用法') return `${target}.reflectionProbeUsage`
-      if (this.unity && e.callee.name === '设反射探针用法') return `${target}.reflectionProbeUsage = ${args[0]}`
-      if (this.unity && e.callee.name === '取接收阴影') return `${target}.receiveShadows`
-      if (this.unity && e.callee.name === '设接收阴影') return `${target}.receiveShadows = ${args[0]}`
-      if (this.unity && e.callee.name === '取排序顺序') return `${target}.sortingOrder`
-      if (this.unity && e.callee.name === '设排序顺序') return `${target}.sortingOrder = ${args[0]}`
-      if (this.unity && e.callee.name === '取包围盒中心') return `${target}.bounds.center`
-      if (this.unity && e.callee.name === '取包围盒尺寸') return `${target}.bounds.size`
-      if (this.unity && e.callee.name === '取包围盒最小') return `${target}.bounds.min`
-      if (this.unity && e.callee.name === '取包围盒最大') return `${target}.bounds.max`
-      if (this.unity && e.callee.name === '取主纹理') return `${target}.mainTexture`
-      if (this.unity && e.callee.name === '设主纹理') return `${target}.mainTexture = ${args[0]}`
-      if (this.unity && e.callee.name === '取主纹理偏移') return `${target}.mainTextureOffset`
-      if (this.unity && e.callee.name === '设主纹理偏移') return `${target}.mainTextureOffset = ${args[0]}`
-      if (this.unity && e.callee.name === '取主纹理缩放') return `${target}.mainTextureScale`
-      if (this.unity && e.callee.name === '设主纹理缩放') return `${target}.mainTextureScale = ${args[0]}`
-      if (this.unity && e.callee.name === '取着色器') return `${target}.shader`
-      if (this.unity && e.callee.name === '设着色器') return `${target}.shader = ${args[0]}`
-      if (this.unity && e.callee.name === '取接触偏移') return `${target}.contactOffset`
-      if (this.unity && e.callee.name === '设接触偏移') return `${target}.contactOffset = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取提供接触') return `${target}.providesContacts`
-      if (this.unity && e.callee.name === '设提供接触') return `${target}.providesContacts = ${args[0]}`
-      if (this.unity && e.callee.name === '取包围盒') return `${target}.bounds`
-      if (this.unity && e.callee.name === '取最近点包围盒') return `${target}.ClosestPointOnBounds(${args[0]})`
-      if (this.unity && e.callee.name === '取附加刚体') return `${target}.attachedRigidbody`
-      if (this.unity && e.callee.name === '取物理材质2D') return `${target}.sharedMaterial`
-      if (this.unity && e.callee.name === '设物理材质2D') return `${target}.sharedMaterial = ${args[0]}`
-      if (this.unity && e.callee.name === '取物理材质实例2D') return `${target}.material`
-      if (this.unity && e.callee.name === '设物理材质实例2D') return `${target}.material = ${args[0]}`
-      if (this.unity && e.callee.name === '取密度2D') return `${target}.density`
-      if (this.unity && e.callee.name === '设密度2D') return `${target}.density = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取被复合使用2D') return `${target}.usedByComposite`
-      if (this.unity && e.callee.name === '设被复合使用2D') return `${target}.usedByComposite = ${args[0]}`
-      if (this.unity && e.callee.name === '取被效应器使用2D') return `${target}.usedByEffector`
-      if (this.unity && e.callee.name === '设被效应器使用2D') return `${target}.usedByEffector = ${args[0]}`
-      if (this.unity && e.callee.name === '取附加刚体2D') return `${target}.attachedRigidbody`
-      if (this.unity && e.callee.name === '取包围盒2D') return `${target}.bounds`
-      if (this.unity && e.callee.name === '取最近点2D') return `${target}.ClosestPoint(${args[0]})`
-      if (this.unity && e.callee.name === '取偏移2D') return `${target}.offset`
-      if (this.unity && e.callee.name === '设偏移2D') return `${target}.offset = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用碰撞遮罩') return `${target}.useColliderMask`
-      if (this.unity && e.callee.name === '设使用碰撞遮罩') return `${target}.useColliderMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取碰撞遮罩2D') return `${target}.colliderMask`
-      if (this.unity && e.callee.name === '设碰撞遮罩2D') return `${target}.colliderMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取单向') return `${target}.useOneWay`
-      if (this.unity && e.callee.name === '设单向') return `${target}.useOneWay = ${args[0]}`
-      if (this.unity && e.callee.name === '取单向分组') return `${target}.useOneWayGrouping`
-      if (this.unity && e.callee.name === '设单向分组') return `${target}.useOneWayGrouping = ${args[0]}`
-      if (this.unity && e.callee.name === '取表面弧') return `${target}.surfaceArc`
-      if (this.unity && e.callee.name === '设表面弧') return `${target}.surfaceArc = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取侧摩擦') return `${target}.useSideFriction`
-      if (this.unity && e.callee.name === '设侧摩擦') return `${target}.useSideFriction = ${args[0]}`
-      if (this.unity && e.callee.name === '取侧反弹') return `${target}.useSideBounce`
-      if (this.unity && e.callee.name === '设侧反弹') return `${target}.useSideBounce = ${args[0]}`
-      if (this.unity && e.callee.name === '取侧弧') return `${target}.sideArc`
-      if (this.unity && e.callee.name === '设侧弧') return `${target}.sideArc = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取旋转偏移') return `${target}.rotationalOffset`
-      if (this.unity && e.callee.name === '设旋转偏移') return `${target}.rotationalOffset = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取力角度') return `${target}.forceAngle`
-      if (this.unity && e.callee.name === '设力角度') return `${target}.forceAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取力大小') return `${target}.forceMagnitude`
-      if (this.unity && e.callee.name === '设力大小') return `${target}.forceMagnitude = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取力变化') return `${target}.forceVariation`
-      if (this.unity && e.callee.name === '设力变化') return `${target}.forceVariation = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用全局角度') return `${target}.useGlobalAngle`
-      if (this.unity && e.callee.name === '设使用全局角度') return `${target}.useGlobalAngle = ${args[0]}`
-      if (this.unity && e.callee.name === '取力目标') return `${target}.forceTarget`
-      if (this.unity && e.callee.name === '设力目标') return `${target}.forceTarget = ${args[0]}`
-      if (this.unity && e.callee.name === '取距离缩放') return `${target}.distanceScale`
-      if (this.unity && e.callee.name === '设距离缩放') return `${target}.distanceScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取力来源') return `${target}.forceSource`
-      if (this.unity && e.callee.name === '设力来源') return `${target}.forceSource = ${args[0]}`
-      if (this.unity && e.callee.name === '取表面高度') return `${target}.surfaceLevel`
-      if (this.unity && e.callee.name === '设表面高度') return `${target}.surfaceLevel = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取浮力密度') return `${target}.density`
-      if (this.unity && e.callee.name === '设浮力密度') return `${target}.density = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取线性阻力') return `${target}.linearDrag`
-      if (this.unity && e.callee.name === '设线性阻力') return `${target}.linearDrag = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取浮力角度') return `${target}.flowAngle`
-      if (this.unity && e.callee.name === '设浮力角度') return `${target}.flowAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取浮力大小') return `${target}.flowMagnitude`
-      if (this.unity && e.callee.name === '设浮力大小') return `${target}.flowMagnitude = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取浮力变化') return `${target}.flowVariation`
-      if (this.unity && e.callee.name === '设浮力变化') return `${target}.flowVariation = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取表面速度') return `${target}.speed`
-      if (this.unity && e.callee.name === '设表面速度') return `${target}.speed = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取速度变化') return `${target}.speedVariation`
-      if (this.unity && e.callee.name === '设速度变化') return `${target}.speedVariation = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取力缩放') return `${target}.forceScale`
-      if (this.unity && e.callee.name === '设力缩放') return `${target}.forceScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用接触力') return `${target}.useContactForce`
-      if (this.unity && e.callee.name === '设使用接触力') return `${target}.useContactForce = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用摩擦') return `${target}.useFriction`
-      if (this.unity && e.callee.name === '设使用摩擦') return `${target}.useFriction = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用反弹') return `${target}.useBounce`
-      if (this.unity && e.callee.name === '设使用反弹') return `${target}.useBounce = ${args[0]}`
-      if (this.unity && e.callee.name === '取形状数量2D') return `${target}.shapeCount`
-      if (this.unity && e.callee.name === '取摩擦') return `${target}.friction`
-      if (this.unity && e.callee.name === '设摩擦') return `${target}.friction = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取弹力') return `${target}.bounciness`
-      if (this.unity && e.callee.name === '设弹力') return `${target}.bounciness = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取渲染队列') return `${target}.renderQueue`
-      if (this.unity && e.callee.name === '设渲染队列') return `${target}.renderQueue = ${args[0]}`
-      if (this.unity && e.callee.name === '取材质浮点') return `${target}.GetFloat(${args[0]})`
-      if (this.unity && e.callee.name === '设材质浮点') return `${target}.SetFloat(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取材质颜色') return `${target}.GetColor(${args[0]})`
-      if (this.unity && e.callee.name === '设材质颜色') return `${target}.SetColor(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取材质向量') return `${target}.GetVector(${args[0]})`
-      if (this.unity && e.callee.name === '设材质向量') return `${target}.SetVector(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取材质纹理') return `${target}.GetTexture(${args[0]})`
-      if (this.unity && e.callee.name === '设材质纹理') return `${target}.SetTexture(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取材质关键字启用') return `${target}.IsKeywordEnabled(${args[0]})`
-      if (this.unity && e.callee.name === '启用材质关键字') return `${target}.EnableKeyword(${args[0]})`
-      if (this.unity && e.callee.name === '禁用材质关键字') return `${target}.DisableKeyword(${args[0]})`
-      if (this.unity && e.callee.name === '取宽度') return `${target}.width`
-      if (this.unity && e.callee.name === '取纹理宽度') return `${target}.width`
-      if (this.unity && e.callee.name === '取纹理高度') return `${target}.height`
-      if (this.unity && e.callee.name === '取纹理过滤模式') return `${target}.filterMode`
-      if (this.unity && e.callee.name === '设纹理过滤模式') return `${target}.filterMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取纹理环绕模式') return `${target}.wrapMode`
-      if (this.unity && e.callee.name === '设纹理环绕模式') return `${target}.wrapMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取纹理各向异性') return `${target}.anisoLevel`
-      if (this.unity && e.callee.name === '设纹理各向异性') return `${target}.anisoLevel = ${args[0]}`
-      if (this.unity && e.callee.name === '取过滤模式') return `${target}.filterMode`
-      if (this.unity && e.callee.name === '设过滤模式') return `${target}.filterMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取环绕模式') return `${target}.wrapMode`
-      if (this.unity && e.callee.name === '设环绕模式') return `${target}.wrapMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取各向异性') return `${target}.anisoLevel`
-      if (this.unity && e.callee.name === '设各向异性') return `${target}.anisoLevel = ${args[0]}`
-      if (this.unity && e.callee.name === '取纹理可读') return `${target}.isReadable`
-      if (this.unity && e.callee.name === '取Mipmap数量') return `${target}.mipmapCount`
-      if (this.unity && e.callee.name === '取纹理格式') return `(int)(${target}.format)`
-      if (this.unity && e.callee.name === '生成Mipmaps') return `${target}.GenerateMipmaps()`
-      if (this.unity && e.callee.name === '取渲染纹理格式') return `${target}.format`
-      if (this.unity && e.callee.name === '取渲染纹理深度') return `${target}.depth`
-      if (this.unity && e.callee.name === '设渲染纹理深度') return `${target}.depth = (int)(${args[0]})`
-      if (this.unity && e.callee.name === '取渲染纹理抗锯齿') return `${target}.antiAliasing`
-      if (this.unity && e.callee.name === '设渲染纹理抗锯齿') return `${target}.antiAliasing = (int)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用MipMap') return `${target}.useMipMap`
-      if (this.unity && e.callee.name === '设使用MipMap') return `${target}.useMipMap = ${args[0]}`
-      if (this.unity && e.callee.name === '取启用随机写入') return `${target}.enableRandomWrite`
-      if (this.unity && e.callee.name === '设启用随机写入') return `${target}.enableRandomWrite = ${args[0]}`
-      if (this.unity && e.callee.name === '取渲染纹理有效') return `${target}.IsCreated()`
-      if (this.unity && e.callee.name === '创建渲染纹理') return `${target}.Create()`
-      if (this.unity && e.callee.name === '释放渲染纹理') return `${target}.Release()`
-      if (this.unity && e.callee.name === '取纹理像素') return `Unity运行时.取纹理像素(${target})`
-      if (this.unity && e.callee.name === '设纹理像素') return `Unity运行时.设纹理像素(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取纹理像素点') return `${target}.GetPixel(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设纹理像素点') return `${target}.SetPixel(${args[0]}, ${args[1]}, ${args[2]})`
-      if (this.unity && e.callee.name === '应用纹理') return `${target}.Apply()`
-      if (this.unity && e.callee.name === '取角色控制器') return `${target}.GetComponent<CharacterController>()`
-      if (this.unity && e.callee.name === '取关节体') return `${target}.GetComponent<UnityEngine.ArticulationBody>()`
-      if (this.unity && e.callee.name === '取细节层次组') return `${target}.GetComponent<UnityEngine.LODGroup>()`
-      if (this.unity && e.callee.name === '取导航代理') return `${target}.GetComponent<UnityEngine.AI.NavMeshAgent>()`
-      if (this.unity && e.callee.name === '取导航障碍') return `${target}.GetComponent<UnityEngine.AI.NavMeshObstacle>()`
-      if (this.unity && e.callee.name === '取地形') return `${target}.GetComponent<UnityEngine.Terrain>()`
-      if (this.unity && e.callee.name === '取地形碰撞体') return `${target}.GetComponent<UnityEngine.TerrainCollider>()`
-      if (this.unity && e.callee.name === '取风区') return `${target}.GetComponent<UnityEngine.WindZone>()`
-      if (this.unity && e.callee.name === '取天空盒') return `${target}.GetComponent<UnityEngine.Skybox>()`
-      if (this.unity && e.callee.name === '取刚体2D') return `${target}.GetComponent<Rigidbody2D>()`
-      if (this.unity && e.callee.name === '取碰撞体2D') return `${target}.GetComponent<Collider2D>()`
-      if (this.unity && e.callee.name === '取盒碰撞体2D') return `${target}.GetComponent<BoxCollider2D>()`
-      if (this.unity && e.callee.name === '取圆碰撞体2D') return `${target}.GetComponent<CircleCollider2D>()`
-      if (this.unity && e.callee.name === '取边碰撞体2D') return `${target}.GetComponent<EdgeCollider2D>()`
-      if (this.unity && e.callee.name === '取胶囊碰撞体2D') return `${target}.GetComponent<CapsuleCollider2D>()`
-      if (this.unity && e.callee.name === '取多边形碰撞体2D') return `${target}.GetComponent<PolygonCollider2D>()`
-      if (this.unity && e.callee.name === '取复合碰撞体2D') return `${target}.GetComponent<CompositeCollider2D>()`
-      if (this.unity && e.callee.name === '取效应器2D') return `${target}.GetComponent<Effector2D>()`
-      if (this.unity && e.callee.name === '取平台效应器2D') return `${target}.GetComponent<PlatformEffector2D>()`
-      if (this.unity && e.callee.name === '取区域效应器2D') return `${target}.GetComponent<AreaEffector2D>()`
-      if (this.unity && e.callee.name === '取点效应器2D') return `${target}.GetComponent<PointEffector2D>()`
-      if (this.unity && e.callee.name === '取浮力效应器2D') return `${target}.GetComponent<BuoyancyEffector2D>()`
-      if (this.unity && e.callee.name === '取表面效应器2D') return `${target}.GetComponent<SurfaceEffector2D>()`
-      if (this.unity && e.callee.name === '取灯光') return `${target}.GetComponent<Light>()`
-      if (this.unity && e.callee.name === '取画布组') return `${target}.GetComponent<CanvasGroup>()`
-      if (this.unity && e.callee.name === '取画布') return `${target}.GetComponent<Canvas>()`
-      if (this.unity && e.callee.name === '取画布缩放器') return `${target}.GetComponent<UnityEngine.UI.CanvasScaler>()`
-      if (this.unity && e.callee.name === '取布局元素') return `${target}.GetComponent<UnityEngine.UI.LayoutElement>()`
-      if (this.unity && e.callee.name === '取网格布局组') return `${target}.GetComponent<UnityEngine.UI.GridLayoutGroup>()`
-      if (this.unity && e.callee.name === '取垂直布局组') return `${target}.GetComponent<UnityEngine.UI.VerticalLayoutGroup>()`
-      if (this.unity && e.callee.name === '取水平布局组') return `${target}.GetComponent<UnityEngine.UI.HorizontalLayoutGroup>()`
-      if (this.unity && e.callee.name === '取内容尺寸适配器') return `${target}.GetComponent<UnityEngine.UI.ContentSizeFitter>()`
-      if (this.unity && e.callee.name === '取宽高比适配器') return `${target}.GetComponent<UnityEngine.UI.AspectRatioFitter>()`
-      if (this.unity && e.callee.name === '取当前选中对象') return `${target}.currentSelectedGameObject`
-      if (this.unity && e.callee.name === '取首先选中对象') return `${target}.firstSelectedGameObject`
-      if (this.unity && e.callee.name === '设当前选中对象') return `${target}.SetSelectedGameObject(${args[0]})`
-      if (this.unity && e.callee.name === '设首先选中对象') return `${target}.firstSelectedGameObject = ${args[0]}`
-      if (this.unity && e.callee.name === '取发送导航事件') return `${target}.sendNavigationEvents`
-      if (this.unity && e.callee.name === '设发送导航事件') return `${target}.sendNavigationEvents = ${args[0]}`
-      if (this.unity && e.callee.name === '取像素拖动阈值') return `${target}.pixelDragThreshold`
-      if (this.unity && e.callee.name === '设像素拖动阈值') return `${target}.pixelDragThreshold = ${args[0]}`
-      if (this.unity && e.callee.name === '取图形射线投射器') return `${target}.GetComponent<UnityEngine.UI.GraphicRaycaster>()`
-      if (this.unity && e.callee.name === '取矩形变换') return `${target}.GetComponent<RectTransform>()`
-      if (this.unity && e.callee.name === '取盒碰撞体') return `${target}.GetComponent<BoxCollider>()`
-      if (this.unity && e.callee.name === '取球碰撞体') return `${target}.GetComponent<SphereCollider>()`
-      if (this.unity && e.callee.name === '取胶囊碰撞体') return `${target}.GetComponent<CapsuleCollider>()`
-      if (this.unity && e.callee.name === '取轮碰撞体') return `${target}.GetComponent<WheelCollider>()`
-      if (this.unity && e.callee.name === '取关节') return `${target}.GetComponent<Joint>()`
-      if (this.unity && e.callee.name === '取铰链关节') return `${target}.GetComponent<HingeJoint>()`
-      if (this.unity && e.callee.name === '取弹簧关节') return `${target}.GetComponent<SpringJoint>()`
-      if (this.unity && e.callee.name === '取固定关节') return `${target}.GetComponent<FixedJoint>()`
-      if (this.unity && e.callee.name === '取角色关节') return `${target}.GetComponent<UnityEngine.CharacterJoint>()`
-      if (this.unity && e.callee.name === '取可配置关节') return `${target}.GetComponent<UnityEngine.ConfigurableJoint>()`
-      if (this.unity && e.callee.name === '取关节2D') return `${target}.GetComponent<Joint2D>()`
-      if (this.unity && e.callee.name === '取距离关节2D') return `${target}.GetComponent<DistanceJoint2D>()`
-      if (this.unity && e.callee.name === '取弹簧关节2D') return `${target}.GetComponent<SpringJoint2D>()`
-      if (this.unity && e.callee.name === '取铰链关节2D') return `${target}.GetComponent<HingeJoint2D>()`
-      if (this.unity && e.callee.name === '取滑动关节2D') return `${target}.GetComponent<SliderJoint2D>()`
-      if (this.unity && e.callee.name === '取车轮关节2D') return `${target}.GetComponent<WheelJoint2D>()`
-      if (this.unity && e.callee.name === '取固定关节2D') return `${target}.GetComponent<FixedJoint2D>()`
-      if (this.unity && e.callee.name === '屏幕转世界') return `${target}.ScreenToWorldPoint(${args[0]})`
-      if (this.unity && e.callee.name === '屏幕射线') return `${target}.ScreenPointToRay(${args[0]})`
-      if (this.unity && e.callee.name === '视口转世界') return `${target}.ViewportToWorldPoint(${args[0]})`
-      if (this.unity && e.callee.name === '世界转视口') return `${target}.WorldToViewportPoint(${args[0]})`
-      if (this.unity && e.callee.name === '视口转屏幕') return `${target}.ViewportToScreenPoint(${args[0]})`
-      if (this.unity && e.callee.name === '屏幕转视口') return `${target}.ScreenToViewportPoint(${args[0]})`
-      if (this.unity && e.callee.name === '取起点') return `${target}.origin`
-      if (this.unity && e.callee.name === '取方向') return `${target}.direction`
-      if (this.unity && e.callee.name === '取视野') return `${target}.fieldOfView`
-      if (this.unity && e.callee.name === '设视野') return `${target}.fieldOfView = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取正交') return `${target}.orthographic`
-      if (this.unity && e.callee.name === '设正交') return `${target}.orthographic = ${args[0]}`
-      if (this.unity && e.callee.name === '取正交尺寸') return `${target}.orthographicSize`
-      if (this.unity && e.callee.name === '设正交尺寸') return `${target}.orthographicSize = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用物理属性') return `${target}.usePhysicalProperties`
-      if (this.unity && e.callee.name === '设使用物理属性') return `${target}.usePhysicalProperties = ${args[0]}`
-      if (this.unity && e.callee.name === '取焦距') return `${target}.focalLength`
-      if (this.unity && e.callee.name === '设焦距') return `${target}.focalLength = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取传感器尺寸') return `${target}.sensorSize`
-      if (this.unity && e.callee.name === '设传感器尺寸') return `${target}.sensorSize = ${args[0]}`
-      if (this.unity && e.callee.name === '取镜头移位') return `${target}.lensShift`
-      if (this.unity && e.callee.name === '设镜头移位') return `${target}.lensShift = ${args[0]}`
-      if (this.unity && e.callee.name === '取挡板适配') return `${target}.gateFit`
-      if (this.unity && e.callee.name === '设挡板适配') return `${target}.gateFit = ${args[0]}`
-      if (this.unity && e.callee.name === '取相机类型') return `${target}.cameraType`
-      if (this.unity && e.callee.name === '设相机类型') return `${target}.cameraType = ${args[0]}`
-      if (this.unity && e.callee.name === '取允许动态分辨率') return `${target}.allowDynamicResolution`
-      if (this.unity && e.callee.name === '设允许动态分辨率') return `${target}.allowDynamicResolution = ${args[0]}`
-      if (this.unity && e.callee.name === '取背景色') return `${target}.backgroundColor`
-      if (this.unity && e.callee.name === '设背景色') return `${target}.backgroundColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取深度') return `${target}.depth`
-      if (this.unity && e.callee.name === '设深度') return `${target}.depth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取近裁剪') return `${target}.nearClipPlane`
-      if (this.unity && e.callee.name === '设近裁剪') return `${target}.nearClipPlane = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取远裁剪') return `${target}.farClipPlane`
-      if (this.unity && e.callee.name === '设远裁剪') return `${target}.farClipPlane = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取宽高比') return `Unity运行时.取宽高比(${target})`
-      if (this.unity && e.callee.name === '设相机宽高比') return `${target}.aspect = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取相机目标显示') return `${target}.targetDisplay`
-      if (this.unity && e.callee.name === '设相机目标显示') return `${target}.targetDisplay = ${args[0]}`
-      if (this.unity && e.callee.name === '取像素宽度') return `${target}.pixelWidth`
-      if (this.unity && e.callee.name === '取像素高度') return `${target}.pixelHeight`
-      if (this.unity && e.callee.name === '取遮罩') return `${target}.cullingMask`
-      if (this.unity && e.callee.name === '设遮罩') return `${target}.cullingMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取清除标志') return `${target}.clearFlags`
-      if (this.unity && e.callee.name === '设清除标志') return `${target}.clearFlags = ${args[0]}`
-      if (this.unity && e.callee.name === '世界转屏幕') return `${target}.WorldToScreenPoint(${args[0]})`
-      if (this.unity && e.callee.name === '取文本组件') return `${target}.GetComponent<UnityEngine.UI.Text>()`
-      if (this.unity && e.callee.name === '取文本网格') return `${target}.GetComponent<TextMesh>()`
-      if (this.unity && e.callee.name === '取按钮组件') return `${target}.GetComponent<UnityEngine.UI.Button>()`
-      if (this.unity && e.callee.name === '取遮罩组件') return `${target}.GetComponent<UnityEngine.UI.Mask>()`
-      if (this.unity && e.callee.name === '取矩形遮罩组件') return `${target}.GetComponent<UnityEngine.UI.RectMask2D>()`
-      if (this.unity && e.callee.name === '取图像') return `${target}.GetComponent<UnityEngine.UI.Image>()`
-      if (this.unity && e.callee.name === '取原始图像') return `${target}.GetComponent<UnityEngine.UI.RawImage>()`
-      if (this.unity && e.callee.name === '取视频播放器') return `${target}.GetComponent<UnityEngine.Video.VideoPlayer>()`
-      if (this.unity && e.callee.name === '取排序组') return `${target}.GetComponent<UnityEngine.Rendering.SortingGroup>()`
-      if (this.unity && e.callee.name === '播放视频') return `${target}.Play()`
-      if (this.unity && e.callee.name === '暂停视频') return `${target}.Pause()`
-      if (this.unity && e.callee.name === '停止视频') return `${target}.Stop()`
-      if (this.unity && e.callee.name === '取视频片段') return `${target}.clip`
-      if (this.unity && e.callee.name === '设视频片段') return `${target}.clip = ${args[0]}`
-      if (this.unity && e.callee.name === '取视频速度') return `${target}.playbackSpeed`
-      if (this.unity && e.callee.name === '设视频速度') return `${target}.playbackSpeed = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取视频循环') return `${target}.isLooping`
-      if (this.unity && e.callee.name === '设视频循环') return `${target}.isLooping = ${args[0]}`
-      if (this.unity && e.callee.name === '取视频播放中') return `${target}.isPlaying`
-      if (this.unity && e.callee.name === '取视频时间') return `${target}.time`
-      if (this.unity && e.callee.name === '设视频时间') return `${target}.time = ${args[0]}`
-      if (this.unity && e.callee.name === '取视频帧') return `${target}.frame`
-      if (this.unity && e.callee.name === '设视频帧') return `${target}.frame = ${args[0]}`
-      if (this.unity && e.callee.name === '取视频帧数') return `${target}.frameCount`
-      if (this.unity && e.callee.name === '取视频唤醒播放') return `${target}.playOnAwake`
-      if (this.unity && e.callee.name === '设视频唤醒播放') return `${target}.playOnAwake = ${args[0]}`
-      if (this.unity && e.callee.name === '取视频首帧等待') return `${target}.waitForFirstFrame`
-      if (this.unity && e.callee.name === '设视频首帧等待') return `${target}.waitForFirstFrame = ${args[0]}`
-      if (this.unity && e.callee.name === '取视频音频轨道数') return `${target}.audioTrackCount`
-      if (this.unity && e.callee.name === '取视频音频音量') return `${target}.GetDirectAudioVolume(${args[0]})`
-      if (this.unity && e.callee.name === '设视频音频音量') return `${target}.SetDirectAudioVolume(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取阴影组件') return `${target}.GetComponent<UnityEngine.UI.Shadow>()`
-      if (this.unity && e.callee.name === '取轮廓组件') return `${target}.GetComponent<UnityEngine.UI.Outline>()`
-      if (this.unity && e.callee.name === '取滑动条') return `${target}.GetComponent<UnityEngine.UI.Slider>()`
-      if (this.unity && e.callee.name === '取输入框') return `${target}.GetComponent<UnityEngine.UI.InputField>()`
-      if (this.unity && e.callee.name === '取开关') return `${target}.GetComponent<UnityEngine.UI.Toggle>()`
-      if (this.unity && e.callee.name === '取下拉框') return `${target}.GetComponent<UnityEngine.UI.Dropdown>()`
-      if (this.unity && e.callee.name === '取滚动条') return `${target}.GetComponent<UnityEngine.UI.Scrollbar>()`
-      if (this.unity && e.callee.name === '取开关组') return `${target}.GetComponent<UnityEngine.UI.ToggleGroup>()`
-      if (this.unity && e.callee.name === '取滚动视图') return `${target}.GetComponent<UnityEngine.UI.ScrollRect>()`
-      if (this.unity && e.callee.name === '取当前值') return `${target}.value`
-      if (this.unity && e.callee.name === '设当前值') return `${target}.value = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最小值') return `${target}.minValue`
-      if (this.unity && e.callee.name === '设最小值') return `${target}.minValue = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最大值') return `${target}.maxValue`
-      if (this.unity && e.callee.name === '设最大值') return `${target}.maxValue = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取颜色') return `${target}.color`
-      if (this.unity && e.callee.name === '设颜色') return `${target}.color = ${args[0]}`
-      if (this.unity && e.callee.name === '取精灵' && args.length === 0) return `${target}.sprite`
-      if (this.unity && e.callee.name === '取精灵' && args.length === 1) return `${target}.GetSprite(${args[0]})`
-      if (this.unity && e.callee.name === '取精灵数量') return `${target}.spriteCount`
-      if (this.unity && e.callee.name === '取绑定为默认') return `${target}.bindAsDefault`
-      if (this.unity && e.callee.name === '设绑定为默认') return `${target}.bindAsDefault = ${args[0]}`
-      if (this.unity && e.callee.name === '设精灵') return `${target}.sprite = ${args[0]}`
-      if (this.unity && e.callee.name === '取绘制模式') return `${target}.drawMode`
-      if (this.unity && e.callee.name === '取精灵边界') return `${target}.bounds`
-      if (this.unity && e.callee.name === '取像素每单位') return `${target}.pixelsPerUnit`
-      if (this.unity && e.callee.name === '取精灵轴心') return `${target}.pivot`
-      if (this.unity && e.callee.name === '取精灵纹理') return `${target}.texture`
-      if (this.unity && e.callee.name === '设绘制模式') return `${target}.drawMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取精灵尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设精灵尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取翻转X') return `${target}.flipX`
-      if (this.unity && e.callee.name === '设翻转X') return `${target}.flipX = ${args[0]}`
-      if (this.unity && e.callee.name === '取翻转Y') return `${target}.flipY`
-      if (this.unity && e.callee.name === '设翻转Y') return `${target}.flipY = ${args[0]}`
-      if (this.unity && e.callee.name === '取字号') return `${target}.fontSize`
-      if (this.unity && e.callee.name === '设字号') return `${target}.fontSize = ${args[0]}`
-      if (this.unity && e.callee.name === '取富文本') return `${target}.supportRichText`
-      if (this.unity && e.callee.name === '设富文本') return `${target}.supportRichText = ${args[0]}`
-      if (this.unity && e.callee.name === '取对齐') return `${target}.alignment`
-      if (this.unity && e.callee.name === '设对齐') return `${target}.alignment = ${args[0]}`
-      if (this.unity && e.callee.name === '取按几何对齐') return `${target}.alignByGeometry`
-      if (this.unity && e.callee.name === '设按几何对齐') return `${target}.alignByGeometry = ${args[0]}`
-      if (this.unity && e.callee.name === '取字体样式') return `${target}.fontStyle`
-      if (this.unity && e.callee.name === '设字体样式') return `${target}.fontStyle = ${args[0]}`
-      if (this.unity && e.callee.name === '取行距') return `${target}.lineSpacing`
-      if (this.unity && e.callee.name === '设行距') return `${target}.lineSpacing = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取水平溢出') return `${target}.horizontalOverflow`
-      if (this.unity && e.callee.name === '设水平溢出') return `${target}.horizontalOverflow = ${args[0]}`
-      if (this.unity && e.callee.name === '取垂直溢出') return `${target}.verticalOverflow`
-      if (this.unity && e.callee.name === '设垂直溢出') return `${target}.verticalOverflow = ${args[0]}`
-      if (this.unity && e.callee.name === '取最佳适配') return `${target}.resizeTextForBestFit`
-      if (this.unity && e.callee.name === '设最佳适配') return `${target}.resizeTextForBestFit = ${args[0]}`
-      if (this.unity && e.callee.name === '取最小字号') return `${target}.resizeTextMinSize`
-      if (this.unity && e.callee.name === '设最小字号') return `${target}.resizeTextMinSize = ${args[0]}`
-      if (this.unity && e.callee.name === '取最大字号') return `${target}.resizeTextMaxSize`
-      if (this.unity && e.callee.name === '设最大字号') return `${target}.resizeTextMaxSize = ${args[0]}`
-      if (this.unity && e.callee.name === '取字体') return `${target}.font`
-      if (this.unity && e.callee.name === '设字体') return `${target}.font = ${args[0]}`
-      if (this.unity && e.callee.name === '取字符大小') return `${target}.characterSize`
-      if (this.unity && e.callee.name === '设字符大小') return `${target}.characterSize = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取偏移Z') return `${target}.offsetZ`
-      if (this.unity && e.callee.name === '设偏移Z') return `${target}.offsetZ = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取文本网格对齐') return `${target}.alignment`
-      if (this.unity && e.callee.name === '设文本网格对齐') return `${target}.alignment = ${args[0]}`
-      if (this.unity && e.callee.name === '取网格富文本') return `${target}.richText`
-      if (this.unity && e.callee.name === '设网格富文本') return `${target}.richText = ${args[0]}`
-      if (this.unity && e.callee.name === '取射线目标') return `${target}.raycastTarget`
-      if (this.unity && e.callee.name === '设射线目标') return `${target}.raycastTarget = ${args[0]}`
-      if (this.unity && e.callee.name === '取可遮罩') return `${target}.maskable`
-      if (this.unity && e.callee.name === '设可遮罩') return `${target}.maskable = ${args[0]}`
-      if (this.unity && e.callee.name === '取填充量') return `${target}.fillAmount`
-      if (this.unity && e.callee.name === '取图像精灵') return `${target}.sprite`
-      if (this.unity && e.callee.name === '设图像精灵') return `${target}.sprite = ${args[0]}`
-      if (this.unity && e.callee.name === '取覆盖精灵') return `${target}.overrideSprite`
-      if (this.unity && e.callee.name === '设覆盖精灵') return `${target}.overrideSprite = ${args[0]}`
-      if (this.unity && e.callee.name === '取透明度命中阈值') return `${target}.alphaHitTestMinimumThreshold`
-      if (this.unity && e.callee.name === '设透明度命中阈值') return `${target}.alphaHitTestMinimumThreshold = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设填充量') return `${target}.fillAmount = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取保持比例') return `${target}.preserveAspect`
-      if (this.unity && e.callee.name === '设保持比例') return `${target}.preserveAspect = ${args[0]}`
-      if (this.unity && e.callee.name === '取图像类型') return `${target}.type`
-      if (this.unity && e.callee.name === '设图像类型') return `${target}.type = ${args[0]}`
-      if (this.unity && e.callee.name === '取填充方法') return `${target}.fillMethod`
-      if (this.unity && e.callee.name === '设填充方法') return `${target}.fillMethod = ${args[0]}`
-      if (this.unity && e.callee.name === '取填充原点') return `${target}.fillOrigin`
-      if (this.unity && e.callee.name === '设填充原点') return `${target}.fillOrigin = ${args[0]}`
-      if (this.unity && e.callee.name === '取填充顺时针') return `${target}.fillClockwise`
-      if (this.unity && e.callee.name === '设填充顺时针') return `${target}.fillClockwise = ${args[0]}`
-      if (this.unity && e.callee.name === '取填充中心') return `${target}.fillCenter`
-      if (this.unity && e.callee.name === '设填充中心') return `${target}.fillCenter = ${args[0]}`
-      if (this.unity && e.callee.name === '取像素每单位倍数') return `${target}.pixelsPerUnitMultiplier`
-      if (this.unity && e.callee.name === '设像素每单位倍数') return `${target}.pixelsPerUnitMultiplier = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用精灵网格') return `${target}.useSpriteMesh`
-      if (this.unity && e.callee.name === '设使用精灵网格') return `${target}.useSpriteMesh = ${args[0]}`
-      if (this.unity && e.callee.name === '取整数') return `${target}.wholeNumbers`
-      if (this.unity && e.callee.name === '设整数') return `${target}.wholeNumbers = ${args[0]}`
-      if (this.unity && e.callee.name === '取方向') return `${target}.direction`
-      if (this.unity && e.callee.name === '设方向') return `${target}.direction = ${args[0]}`
-      if (this.unity && e.callee.name === '取显示遮罩图形') return `${target}.showMaskGraphic`
-      if (this.unity && e.callee.name === '设显示遮罩图形') return `${target}.showMaskGraphic = ${args[0]}`
-      if (this.unity && e.callee.name === '取遮罩内边距') return `${target}.padding`
-      if (this.unity && e.callee.name === '设遮罩内边距') return `${target}.padding = ${args[0]}`
-      if (this.unity && e.callee.name === '取文本') return `${target}.text`
-      if (this.unity && e.callee.name === '设文本') return `${target}.text = ${args[0]}`
-      if (this.unity && e.callee.name === '取选中') return `${target}.isOn`
-      if (this.unity && e.callee.name === '设选中') return `${target}.isOn = ${args[0]}`
-      if (this.unity && e.callee.name === '取组') return `${target}.group`
-      if (this.unity && e.callee.name === '设组') return `${target}.group = ${args[0]}`
-      if (this.unity && e.callee.name === '取开关图形') return `(UnityEngine.UI.Image)${target}.graphic`
-      if (this.unity && e.callee.name === '设开关图形') return `${target}.graphic = ${args[0]}`
-      if (this.unity && e.callee.name === '取开关过渡') return `${target}.toggleTransition`
-      if (this.unity && e.callee.name === '设开关过渡') return `${target}.toggleTransition = ${args[0]}`
-      if (this.unity && e.callee.name === '取允许关闭所有') return `${target}.allowSwitchOff`
-      if (this.unity && e.callee.name === '设允许关闭所有') return `${target}.allowSwitchOff = ${args[0]}`
-      if (this.unity && e.callee.name === '取活动数量') return `new List<UnityEngine.UI.Toggle>(${target}.ActiveToggles()).Count`
-      if (this.unity && e.callee.name === '取活动开关') return `new List<UnityEngine.UI.Toggle>(${target}.ActiveToggles())`
-      if (this.unity && e.callee.name === '取标准化值') return `${target}.normalizedValue`
-      if (this.unity && e.callee.name === '设标准化值') return `${target}.normalizedValue = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取标题文本') return `${target}.captionText`
-      if (this.unity && e.callee.name === '设标题文本') return `${target}.captionText = ${args[0]}`
-      if (this.unity && e.callee.name === '取选项文本组件') return `${target}.itemText`
-      if (this.unity && e.callee.name === '设选项文本组件') return `${target}.itemText = ${args[0]}`
-      if (this.unity && e.callee.name === '取选项图像组件') return `${target}.itemImage`
-      if (this.unity && e.callee.name === '设选项图像组件') return `${target}.itemImage = ${args[0]}`
-      if (this.unity && e.callee.name === '取选项图像') return `${target}.options[${args[0]}].image`
-      if (this.unity && e.callee.name === '添加选项图标') return `${target}.options.Add(new UnityEngine.UI.Dropdown.OptionData(${args[0]}, ${args[1]}))`
-      if (this.unity && e.callee.name === '取选中项') return `${target}.value`
-      if (this.unity && e.callee.name === '设选中项') return `${target}.value = ${args[0]}`
-      if (this.unity && e.callee.name === '取选项数量') return `${target}.options.Count`
-      if (this.unity && e.callee.name === '取当前选项文本') return `${target}.options[${target}.value].text`
-      if (this.unity && e.callee.name === '取选项文本') return `${target}.options[${args[0]}].text`
-      if (this.unity && e.callee.name === '设选项文本') return `${target}.options[${args[0]}].text = ${args[1]}`
-      if (this.unity && e.callee.name === '添加选项') return `${target}.options.Add(new UnityEngine.UI.Dropdown.OptionData(${args[0]}))`
-      if (this.unity && e.callee.name === '清空选项') return `${target}.options.Clear()`
-      if (this.unity && e.callee.name === '刷新选项') return `${target}.RefreshShownValue()`
-      if (this.unity && e.callee.name === '取把手大小') return `${target}.size`
-      if (this.unity && e.callee.name === '设把手大小') return `${target}.size = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取步数') return `${target}.numberOfSteps`
-      if (this.unity && e.callee.name === '设步数') return `${target}.numberOfSteps = ${args[0]}`
-      if (this.unity && e.callee.name === '取水平') return `${target}.horizontal`
-      if (this.unity && e.callee.name === '设水平') return `${target}.horizontal = ${args[0]}`
-      if (this.unity && e.callee.name === '取垂直') return `${target}.vertical`
-      if (this.unity && e.callee.name === '设垂直') return `${target}.vertical = ${args[0]}`
-      if (this.unity && e.callee.name === '取水平位置') return `${target}.horizontalNormalizedPosition`
-      if (this.unity && e.callee.name === '设水平位置') return `${target}.horizontalNormalizedPosition = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取垂直位置') return `${target}.verticalNormalizedPosition`
-      if (this.unity && e.callee.name === '设垂直位置') return `${target}.verticalNormalizedPosition = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取内容') return `${target}.content`
-      if (this.unity && e.callee.name === '设内容') return `${target}.content = ${args[0]}`
-      if (this.unity && e.callee.name === '取视口') return `${target}.viewport`
-      if (this.unity && e.callee.name === '取视图矩形') return `${target}.viewRect`
-      if (this.unity && e.callee.name === '取自动隐藏滚动条') return `${target}.autoHideAndExpandViewport`
-      if (this.unity && e.callee.name === '设视口') return `${target}.viewport = ${args[0]}`
-      if (this.unity && e.callee.name === '设自动隐藏滚动条') return `${target}.autoHideAndExpandViewport = ${args[0]}`
-      if (this.unity && e.callee.name === '取水平滚动条') return `${target}.horizontalScrollbar`
-      if (this.unity && e.callee.name === '设水平滚动条') return `${target}.horizontalScrollbar = ${args[0]}`
-      if (this.unity && e.callee.name === '取垂直滚动条') return `${target}.verticalScrollbar`
-      if (this.unity && e.callee.name === '设垂直滚动条') return `${target}.verticalScrollbar = ${args[0]}`
-      if (this.unity && e.callee.name === '取惯性') return `${target}.inertia`
-      if (this.unity && e.callee.name === '设惯性') return `${target}.inertia = ${args[0]}`
-      if (this.unity && e.callee.name === '取减速') return `${target}.decelerationRate`
-      if (this.unity && e.callee.name === '设减速') return `${target}.decelerationRate = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取弹性') return `${target}.elasticity`
-      if (this.unity && e.callee.name === '设弹性') return `${target}.elasticity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取滚动敏感度') return `${target}.scrollSensitivity`
-      if (this.unity && e.callee.name === '设滚动敏感度') return `${target}.scrollSensitivity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取移动类型') return `${target}.movementType`
-      if (this.unity && e.callee.name === '设移动类型') return `${target}.movementType = ${args[0]}`
-      if (this.unity && e.callee.name === '取标准化位置') return `${target}.normalizedPosition`
-      if (this.unity && e.callee.name === '设标准化位置') return `${target}.normalizedPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取滚动速度') return `${target}.velocity`
-      if (this.unity && e.callee.name === '停止滚动') return `${target}.StopMovement()`
-      if (this.unity && e.callee.name === '取模式') return `${target}.aspectMode`
-      if (this.unity && e.callee.name === '设模式') return `${target}.aspectMode = ${args[0]}`
-      if (this.unity && e.callee.name === '设宽高比') return `${target}.aspectRatio = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取可交互') return `${target}.interactable`
-      if (this.unity && e.callee.name === '设可交互') return `${target}.interactable = ${args[0]}`
-      if (this.unity && e.callee.name === '取正常颜色') return `Unity运行时.取选择颜色(${target}, 0)`
-      if (this.unity && e.callee.name === '设正常颜色') return `Unity运行时.设选择颜色(${target}, 0, ${args[0]})`
-      if (this.unity && e.callee.name === '取高亮颜色') return `Unity运行时.取选择颜色(${target}, 1)`
-      if (this.unity && e.callee.name === '设高亮颜色') return `Unity运行时.设选择颜色(${target}, 1, ${args[0]})`
-      if (this.unity && e.callee.name === '取按下颜色') return `Unity运行时.取选择颜色(${target}, 2)`
-      if (this.unity && e.callee.name === '设按下颜色') return `Unity运行时.设选择颜色(${target}, 2, ${args[0]})`
-      if (this.unity && e.callee.name === '取选中颜色') return `Unity运行时.取选择颜色(${target}, 3)`
-      if (this.unity && e.callee.name === '设选中颜色') return `Unity运行时.设选择颜色(${target}, 3, ${args[0]})`
-      if (this.unity && e.callee.name === '取禁用颜色') return `Unity运行时.取选择颜色(${target}, 4)`
-      if (this.unity && e.callee.name === '设禁用颜色') return `Unity运行时.设选择颜色(${target}, 4, ${args[0]})`
-      if (this.unity && e.callee.name === '取颜色倍数') return `Unity运行时.取颜色倍数(${target})`
-      if (this.unity && e.callee.name === '设颜色倍数') return `Unity运行时.设颜色倍数(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮图像') return `${target}.image`
-      if (this.unity && e.callee.name === '设按钮图像') return `${target}.image = ${args[0]}`
-      if (this.unity && e.callee.name === '取按钮高亮精灵') return `Unity运行时.取按钮精灵状态(${target}, 0)`
-      if (this.unity && e.callee.name === '设按钮高亮精灵') return `Unity运行时.设按钮精灵状态(${target}, 0, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮按下精灵') return `Unity运行时.取按钮精灵状态(${target}, 1)`
-      if (this.unity && e.callee.name === '设按钮按下精灵') return `Unity运行时.设按钮精灵状态(${target}, 1, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮选中精灵') return `Unity运行时.取按钮精灵状态(${target}, 2)`
-      if (this.unity && e.callee.name === '设按钮选中精灵') return `Unity运行时.设按钮精灵状态(${target}, 2, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮禁用精灵') return `Unity运行时.取按钮精灵状态(${target}, 3)`
-      if (this.unity && e.callee.name === '设按钮禁用精灵') return `Unity运行时.设按钮精灵状态(${target}, 3, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮正常触发器') return `Unity运行时.取按钮动画触发器(${target}, 0)`
-      if (this.unity && e.callee.name === '设按钮正常触发器') return `Unity运行时.设按钮动画触发器(${target}, 0, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮高亮触发器') return `Unity运行时.取按钮动画触发器(${target}, 1)`
-      if (this.unity && e.callee.name === '设按钮高亮触发器') return `Unity运行时.设按钮动画触发器(${target}, 1, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮按下触发器') return `Unity运行时.取按钮动画触发器(${target}, 2)`
-      if (this.unity && e.callee.name === '设按钮按下触发器') return `Unity运行时.设按钮动画触发器(${target}, 2, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮选中触发器') return `Unity运行时.取按钮动画触发器(${target}, 3)`
-      if (this.unity && e.callee.name === '设按钮选中触发器') return `Unity运行时.设按钮动画触发器(${target}, 3, ${args[0]})`
-      if (this.unity && e.callee.name === '取按钮禁用触发器') return `Unity运行时.取按钮动画触发器(${target}, 4)`
-      if (this.unity && e.callee.name === '设按钮禁用触发器') return `Unity运行时.设按钮动画触发器(${target}, 4, ${args[0]})`
-      if (this.unity && e.callee.name === '取过渡') return `${target}.transition`
-      if (this.unity && e.callee.name === '设过渡') return `${target}.transition = ${args[0]}`
-      if (this.unity && e.callee.name === '取导航模式') return `Unity运行时.取导航模式(${target})`
-      if (this.unity && e.callee.name === '设导航模式') return `Unity运行时.设导航模式(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取填充矩形') return `${target}.fillRect`
-      if (this.unity && e.callee.name === '设填充矩形') return `${target}.fillRect = ${args[0]}`
-      if (this.unity && e.callee.name === '取把手矩形') return `${target}.handleRect`
-      if (this.unity && e.callee.name === '设把手矩形') return `${target}.handleRect = ${args[0]}`
-      if (this.unity && e.callee.name === '取输入文本组件') return `${target}.textComponent`
-      if (this.unity && e.callee.name === '设输入文本组件') return `${target}.textComponent = ${args[0]}`
-      if (this.unity && e.callee.name === '取模板') return `${target}.template`
-      if (this.unity && e.callee.name === '设模板') return `${target}.template = ${args[0]}`
-      if (this.unity && e.callee.name === '取标题图像') return `${target}.captionImage`
-      if (this.unity && e.callee.name === '设标题图像') return `${target}.captionImage = ${args[0]}`
-      if (this.unity && e.callee.name === '取淡入速度') return `${target}.alphaFadeSpeed`
-      if (this.unity && e.callee.name === '设淡入速度') return `${target}.alphaFadeSpeed = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '显示') return `${target}.Show()`
-      if (this.unity && e.callee.name === '隐藏') return `${target}.Hide()`
-      if (this.unity && e.callee.name === '取滚动条间距') return `${target}.scrollbarSpacing`
-      if (this.unity && e.callee.name === '设滚动条间距') return `${target}.scrollbarSpacing = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '绑定点击') return `${target}.onClick.AddListener(${args[0]})`
-      if (this.unity && e.callee.name === '绑定变化') return `${target}.onValueChanged.AddListener(${args[0]})`
-      if (this.unity && e.callee.name === '绑定结束编辑') return `${target}.onEndEdit.AddListener(${args[0]})`
-      if (this.unity && e.callee.name === '绑定提交') return `${target}.onSubmit.AddListener(${args[0]})`
-      if (this.unity && e.callee.name === '清除点击') return `${target}.onClick.RemoveAllListeners()`
-      if (this.unity && e.callee.name === '清除变化') return `${target}.onValueChanged.RemoveAllListeners()`
-      if (this.unity && e.callee.name === '清除提交') return `${target}.onSubmit.RemoveAllListeners()`
-      if (this.unity && e.callee.name === '清除结束编辑') return `${target}.onEndEdit.RemoveAllListeners()`
-      if (this.unity && e.callee.name === '取内容类型') return `${target}.contentType`
-      if (this.unity && e.callee.name === '设内容类型') return `${target}.contentType = ${args[0]}`
-      if (this.unity && e.callee.name === '取行类型') return `${target}.lineType`
-      if (this.unity && e.callee.name === '设行类型') return `${target}.lineType = ${args[0]}`
-      if (this.unity && e.callee.name === '取只读') return `${target}.readOnly`
-      if (this.unity && e.callee.name === '设只读') return `${target}.readOnly = ${args[0]}`
-      if (this.unity && e.callee.name === '取字符限制') return `${target}.characterLimit`
-      if (this.unity && e.callee.name === '设字符限制') return `${target}.characterLimit = ${args[0]}`
-      if (this.unity && e.callee.name === '取光标位置') return `${target}.caretPosition`
-      if (this.unity && e.callee.name === '设光标位置') return `${target}.caretPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取选择起点') return `${target}.selectionAnchorPosition`
-      if (this.unity && e.callee.name === '设选择起点') return `${target}.selectionAnchorPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取选择终点') return `${target}.selectionFocusPosition`
-      if (this.unity && e.callee.name === '设选择终点') return `${target}.selectionFocusPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '激活输入框') return `${target}.ActivateInputField()`
-      if (this.unity && e.callee.name === '取消输入框') return `${target}.DeactivateInputField()`
-      if (this.unity && e.callee.name === '取光标闪烁速度') return `${target}.caretBlinkRate`
-      if (this.unity && e.callee.name === '设光标闪烁速度') return `${target}.caretBlinkRate = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取光标宽度') return `${target}.caretWidth`
-      if (this.unity && e.callee.name === '设光标宽度') return `${target}.caretWidth = (int)(${args[0]})`
-      if (this.unity && e.callee.name === '取光标颜色') return `${target}.caretColor`
-      if (this.unity && e.callee.name === '设光标颜色') return `${target}.caretColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取自定义光标颜色') return `${target}.customCaretColor`
-      if (this.unity && e.callee.name === '设自定义光标颜色') return `${target}.customCaretColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取选择颜色') return `${target}.selectionColor`
-      if (this.unity && e.callee.name === '设选择颜色') return `${target}.selectionColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取速度') return `Unity运行时.取速度(${target})`
-      if (this.unity && e.callee.name === '设速度') return `Unity运行时.设速度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '添加力') return `${target}.AddForce(${args[0]})`
-      if (this.unity && e.callee.name === '添加力模式') return `${target}.AddForce(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '添加位置力') return `${target}.AddForceAtPosition(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '添加位置力模式') return `${target}.AddForceAtPosition(${args[0]}, ${args[1]}, ${args[2]})`
-      if (this.unity && e.callee.name === '添加相对力') return `${target}.AddRelativeForce(${args[0]})`
-      if (this.unity && e.callee.name === '取恒力') return `${target}.force`
-      if (this.unity && e.callee.name === '设恒力') return `${target}.force = ${args[0]}`
-      if (this.unity && e.callee.name === '取恒扭矩') return `${target}.torque`
-      if (this.unity && e.callee.name === '设恒扭矩') return `${target}.torque = ${args[0]}`
-      if (this.unity && e.callee.name === '取相对恒力') return `${target}.relativeForce`
-      if (this.unity && e.callee.name === '设相对恒力') return `${target}.relativeForce = ${args[0]}`
-      if (this.unity && e.callee.name === '取相对恒扭矩') return `${target}.relativeTorque`
-      if (this.unity && e.callee.name === '设相对恒扭矩') return `${target}.relativeTorque = ${args[0]}`
-      if (this.unity && e.callee.name === '添加相对力模式') return `${target}.AddRelativeForce(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '添加相对扭矩模式') return `${target}.AddRelativeTorque(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取质量') return `${target}.mass`
-      if (this.unity && e.callee.name === '设质量') return `${target}.mass = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取重力') return `${target}.useGravity`
-      if (this.unity && e.callee.name === '设重力') return `${target}.useGravity = ${args[0]}`
-      if (this.unity && e.callee.name === '取运动学') return `${target}.isKinematic`
-      if (this.unity && e.callee.name === '设运动学') return `${target}.isKinematic = ${args[0]}`
-      if (this.unity && e.callee.name === '取阻力') return `Unity运行时.取阻力(${target})`
-      if (this.unity && e.callee.name === '设阻力') return `Unity运行时.设阻力(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角阻力') return `Unity运行时.取角阻力(${target})`
-      if (this.unity && e.callee.name === '设角阻力') return `Unity运行时.设角阻力(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角速度') return `Unity运行时.取角速度(${target})`
-      if (this.unity && e.callee.name === '设角速度') return `Unity运行时.设角速度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取最大角速度') return `${target}.maxAngularVelocity`
-      if (this.unity && e.callee.name === '设最大角速度') return `${target}.maxAngularVelocity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最大线性速度') return `${target}.maxLinearVelocity`
-      if (this.unity && e.callee.name === '设最大线性速度') return `${target}.maxLinearVelocity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取刚体旋转') return `${target}.rotation`
-      if (this.unity && e.callee.name === '设刚体旋转') return `${target}.rotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取求解器迭代') return `${target}.solverIterations`
-      if (this.unity && e.callee.name === '设求解器迭代') return `${target}.solverIterations = ${args[0]}`
-      if (this.unity && e.callee.name === '取求解器速度迭代') return `${target}.solverVelocityIterations`
-      if (this.unity && e.callee.name === '设求解器速度迭代') return `${target}.solverVelocityIterations = ${args[0]}`
-      if (this.unity && e.callee.name === '取自动质心') return `${target}.automaticCenterOfMass`
-      if (this.unity && e.callee.name === '设自动质心') return `${target}.automaticCenterOfMass = ${args[0]}`
-      if (this.unity && e.callee.name === '取自动惯性张量') return `${target}.automaticInertiaTensor`
-      if (this.unity && e.callee.name === '设自动惯性张量') return `${target}.automaticInertiaTensor = ${args[0]}`
-      if (this.unity && e.callee.name === '取旋转冻结') return `${target}.freezeRotation`
-      if (this.unity && e.callee.name === '设旋转冻结') return `${target}.freezeRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取位置2D') return `${target}.position`
-      if (this.unity && e.callee.name === '设位置2D') return `${target}.position = ${args[0]}`
-      if (this.unity && e.callee.name === '取旋转2D') return `${target}.rotation`
-      if (this.unity && e.callee.name === '设旋转2D') return `${target}.rotation = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取自动质量2D') return `${target}.useAutoMass`
-      if (this.unity && e.callee.name === '设自动质量2D') return `${target}.useAutoMass = ${args[0]}`
-      if (this.unity && e.callee.name === '取质心2D') return `${target}.centerOfMass`
-      if (this.unity && e.callee.name === '设质心2D') return `${target}.centerOfMass = ${args[0]}`
-      if (this.unity && e.callee.name === '取惯性2D') return `${target}.inertia`
-      if (this.unity && e.callee.name === '设惯性2D') return `${target}.inertia = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取休眠模式2D') return `${target}.sleepMode`
-      if (this.unity && e.callee.name === '设休眠模式2D') return `${target}.sleepMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取模拟') return `${target}.simulated`
-      if (this.unity && e.callee.name === '设模拟') return `${target}.simulated = ${args[0]}`
-      if (this.unity && e.callee.name === '移动位置') return `${target}.MovePosition(${args[0]})`
-      if (this.unity && e.callee.name === '移动旋转') return `${target}.MoveRotation(${args[0]})`
-      if (this.unity && e.callee.name === '添加扭矩2D') return `${target}.AddTorque((float)(${args[0]}))`
-      if (this.unity && e.callee.name === '添加位置力2D') return `${target}.AddForceAtPosition(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '休眠2D') return `${target}.Sleep()`
-      if (this.unity && e.callee.name === '唤醒2D') return `${target}.WakeUp()`
-      if (this.unity && e.callee.name === '取休眠2D') return `${target}.IsSleeping()`
-      if (this.unity && e.callee.name === '取插值2D') return `${target}.interpolation`
-      if (this.unity && e.callee.name === '设插值2D') return `${target}.interpolation = ${args[0]}`
-      if (this.unity && e.callee.name === '取碰撞检测2D') return `${target}.collisionDetectionMode`
-      if (this.unity && e.callee.name === '设碰撞检测2D') return `${target}.collisionDetectionMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取插值') return `${target}.interpolation`
-      if (this.unity && e.callee.name === '设插值') return `${target}.interpolation = ${args[0]}`
-      if (this.unity && e.callee.name === '取碰撞检测') return `${target}.collisionDetectionMode`
-      if (this.unity && e.callee.name === '设碰撞检测') return `${target}.collisionDetectionMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取约束') return `${target}.constraints`
-      if (this.unity && e.callee.name === '设约束') return `${target}.constraints = ${args[0]}`
-      if (this.unity && e.callee.name === '取约束2D') return `${target}.constraints`
-      if (this.unity && e.callee.name === '设约束2D') return `${target}.constraints = ${args[0]}`
-      if (this.unity && e.callee.name === '休眠') return `${target}.Sleep()`
-      if (this.unity && e.callee.name === '唤醒') return `${target}.WakeUp()`
-      if (this.unity && e.callee.name === '取休眠') return `${target}.IsSleeping()`
-      if (this.unity && e.callee.name === '添加扭矩') return `${target}.AddTorque(${args[0]})`
-      if (this.unity && e.callee.name === '添加扭矩模式') return `${target}.AddTorque(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '添加相对扭矩') return `${target}.AddRelativeTorque(${args[0]})`
-      if (this.unity && e.callee.name === '添加爆炸力') {
-        return `${target}.AddExplosionForce((float)(${args[0]}), ${args[1]}, (float)(${args[2]}), (float)(${args[3]}))`
-      }
-      if (this.unity && e.callee.name === '取点速度') return `${target}.GetPointVelocity(${args[0]})`
-      if (this.unity && e.callee.name === '取相对点速度') return `${target}.GetRelativePointVelocity(${args[0]})`
-      if (this.unity && e.callee.name === '取最近点') return `${target}.ClosestPointOnBounds(${args[0]})`
-      if (this.unity && e.callee.name === '取质心') return `${target}.centerOfMass`
-      if (this.unity && e.callee.name === '设质心') return `${target}.centerOfMass = ${args[0]}`
-      if (this.unity && e.callee.name === '取世界质心') return `${target}.worldCenterOfMass`
-      if (this.unity && e.callee.name === '取惯性张量') return `${target}.inertiaTensor`
-      if (this.unity && e.callee.name === '设惯性张量') return `${target}.inertiaTensor = ${args[0]}`
-      if (this.unity && e.callee.name === '取惯性张量旋转') return `${target}.inertiaTensorRotation`
-      if (this.unity && e.callee.name === '设惯性张量旋转') return `${target}.inertiaTensorRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取最大去穿透速度') return `${target}.maxDepenetrationVelocity`
-      if (this.unity && e.callee.name === '设最大去穿透速度') return `${target}.maxDepenetrationVelocity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取休眠阈值') return `${target}.sleepThreshold`
-      if (this.unity && e.callee.name === '设休眠阈值') return `${target}.sleepThreshold = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取不可移动') return `${target}.immovable`
-      if (this.unity && e.callee.name === '设不可移动') return `${target}.immovable = ${args[0]}`
-      if (this.unity && e.callee.name === '取线性阻尼') return `${target}.linearDamping`
-      if (this.unity && e.callee.name === '设线性阻尼') return `${target}.linearDamping = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取角阻尼') return `${target}.angularDamping`
-      if (this.unity && e.callee.name === '设角阻尼') return `${target}.angularDamping = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取线速度') return `${target}.linearVelocity`
-      if (this.unity && e.callee.name === '设线速度') return `${target}.linearVelocity = ${args[0]}`
-      if (this.unity && e.callee.name === '取关节类型') return `${target}.jointType`
-      if (this.unity && e.callee.name === '取锚点位置') return `${target}.anchorPosition`
-      if (this.unity && e.callee.name === '设锚点位置') return `${target}.anchorPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取锚点旋转') return `${target}.anchorRotation`
-      if (this.unity && e.callee.name === '设锚点旋转') return `${target}.anchorRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取父锚点位置') return `${target}.parentAnchorPosition`
-      if (this.unity && e.callee.name === '取父锚点旋转') return `${target}.parentAnchorRotation`
-      if (this.unity && e.callee.name === '取连接关节体') return `${target}.connectedArticulationBody`
-      if (this.unity && e.callee.name === '取关节体休眠') return `${target}.isSleeping`
-      if (this.unity && e.callee.name === '取细节层次启用') return `${target}.enabled`
-      if (this.unity && e.callee.name === '设细节层次启用') return `${target}.enabled = ${args[0]}`
-      if (this.unity && e.callee.name === '取细节层次大小') return `${target}.size`
-      if (this.unity && e.callee.name === '设细节层次大小') return `${target}.size = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取细节层次淡化模式') return `${target}.fadeMode`
-      if (this.unity && e.callee.name === '设细节层次淡化模式') return `${target}.fadeMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取细节层次数量') return `${target}.lodCount`
-      if (this.unity && e.callee.name === '取细节层次参考点') return `${target}.localReferencePoint`
-      if (this.unity && e.callee.name === '设细节层次参考点') return `${target}.localReferencePoint = ${args[0]}`
-      if (this.unity && e.callee.name === '强制细节层次') return `${target}.ForceLOD(${args[0]})`
-      if (this.unity && e.callee.name === '重新计算细节层次包围盒') return `${target}.RecalculateBounds()`
-      if (this.unity && e.callee.name === '取细节层次过渡高度') return `Unity运行时.取细节层次过渡高度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '设细节层次过渡高度') return `Unity运行时.设细节层次过渡高度(${target}, ${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取细节层次淡入宽度') return `Unity运行时.取细节层次淡入宽度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '设细节层次淡入宽度') return `Unity运行时.设细节层次淡入宽度(${target}, ${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取细节层次渲染器数量') return `Unity运行时.取细节层次渲染器数量(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取细节层次渲染器') return `Unity运行时.取细节层次渲染器(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取关节位置') return `${target}.jointPosition[0]`
-      if (this.unity && e.callee.name === '取关节速度') return `${target}.jointVelocity[0]`
-      if (this.unity && e.callee.name === '取关节加速度') return `${target}.jointAcceleration[0]`
-      if (this.unity && e.callee.name === '取关节力') return `${target}.jointForce[0]`
-      if (this.unity && e.callee.name === '取驱动力') return `${target}.driveForce[0]`
-      if (this.unity && e.callee.name === '重置质心') return `${target}.ResetCenterOfMass()`
-      if (this.unity && e.callee.name === '重置惯性张量') return `${target}.ResetInertiaTensor()`
-      if (this.unity && e.callee.name === '取X驱动') return `Unity运行时.取关节体驱动(${target}, 0)`
-      if (this.unity && e.callee.name === '设X驱动') return `Unity运行时.设关节体驱动(${target}, 0, ${args[0]})`
-      if (this.unity && e.callee.name === '取Y驱动') return `Unity运行时.取关节体驱动(${target}, 1)`
-      if (this.unity && e.callee.name === '设Y驱动') return `Unity运行时.设关节体驱动(${target}, 1, ${args[0]})`
-      if (this.unity && e.callee.name === '取Z驱动') return `Unity运行时.取关节体驱动(${target}, 2)`
-      if (this.unity && e.callee.name === '设Z驱动') return `Unity运行时.设关节体驱动(${target}, 2, ${args[0]})`
-      if (this.unity && e.callee.name === '取视口矩形') return `${target}.rect`
-      if (this.unity && e.callee.name === '设视口矩形') return `${target}.rect = ${args[0]}`
-      if (this.unity && e.callee.name === '取目标纹理') return `${target}.targetTexture`
-      if (this.unity && e.callee.name === '设目标纹理') return `${target}.targetTexture = ${args[0]}`
-      if (this.unity && e.callee.name === '取允许HDR') return `${target}.allowHDR`
-      if (this.unity && e.callee.name === '设允许HDR') return `${target}.allowHDR = ${args[0]}`
-      if (this.unity && e.callee.name === '取允许MSAA') return `${target}.allowMSAA`
-      if (this.unity && e.callee.name === '设允许MSAA') return `${target}.allowMSAA = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用遮挡剔除') return `${target}.useOcclusionCulling`
-      if (this.unity && e.callee.name === '设使用遮挡剔除') return `${target}.useOcclusionCulling = ${args[0]}`
-      if (this.unity && e.callee.name === '取深度纹理模式') return `${target}.depthTextureMode`
-      if (this.unity && e.callee.name === '设深度纹理模式') return `${target}.depthTextureMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取UV矩形') return `${target}.uvRect`
-      if (this.unity && e.callee.name === '设UV矩形') return `${target}.uvRect = ${args[0]}`
-      if (this.unity && e.callee.name === '取效果颜色') return `${target}.effectColor`
-      if (this.unity && e.callee.name === '设效果颜色') return `${target}.effectColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取效果距离') return `${target}.effectDistance`
-      if (this.unity && e.callee.name === '设效果距离') return `${target}.effectDistance = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用图形透明度') return `${target}.useGraphicAlpha`
-      if (this.unity && e.callee.name === '设使用图形透明度') return `${target}.useGraphicAlpha = ${args[0]}`
-      if (this.unity && e.callee.name === '取矩形') return `${target}.rect`
-      if (this.unity && e.callee.name === '取宽') return `${target}.width`
-      if (this.unity && e.callee.name === '取高') return `${target}.height`
-      if (this.unity && e.callee.name === '取刷新率') return `Unity运行时.取刷新率(${target})`
-      if (this.unity && e.callee.name === '设宽') return `${target}.width = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设高') return `${target}.height = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设X') return `${target}.x = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设Y') return `${target}.y = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取命中2D点') return `${target}.point`
-      if (this.unity && e.callee.name === '取命中2D法线') return `${target}.normal`
-      if (this.unity && e.callee.name === '取命中2D距离') return `${target}.distance`
-      if (this.unity && e.callee.name === '取命中2D对象') return `${target}.collider.gameObject`
-      if (this.unity && e.callee.name === '取命中2D碰撞体') return `${target}.collider`
-      if (this.unity && e.callee.name === '取命中2D比例') return `${target}.fraction`
-      if (this.unity && e.callee.name === '取命中2D刚体') return `${target}.rigidbody`
-      if (this.unity && e.callee.name === '取命中2D变换') return `${target}.transform`
-      if (this.unity && e.callee.name === '取命中点') return `${target}.point`
-      if (this.unity && e.callee.name === '取命中法线') return `${target}.normal`
-      if (this.unity && e.callee.name === '取命中距离') return `${target}.distance`
-      if (this.unity && e.callee.name === '取命中对象') return `${target}.collider.gameObject`
-      if (this.unity && e.callee.name === '取命中三角形') return `${target}.triangleIndex`
-      if (this.unity && e.callee.name === '取纹理坐标') return `${target}.textureCoord`
-      if (this.unity && e.callee.name === '取纹理坐标2') return `${target}.textureCoord2`
-      if (this.unity && e.callee.name === '取光照坐标') return `${target}.lightmapCoord`
-      if (this.unity && e.callee.name === '取重心坐标') return `${target}.barycentricCoordinate`
-      if (this.unity && e.callee.name === '取命中碰撞体') return `${target}.collider`
-      if (this.unity && e.callee.name === '取命中刚体') return `${target}.rigidbody`
-      if (this.unity && e.callee.name === '取命中变换') return `${target}.transform`
-      if (this.unity && e.callee.name === '取对象') return `${target}.gameObject`
-      if (this.unity && e.callee.name === '取碰撞体组件') return `${target}.collider`
-      if (this.unity && e.callee.name === '取其他碰撞体组件') return `${target}.otherCollider`
-      if (this.unity && e.callee.name === '取刚体组件') return `${target}.rigidbody`
-      if (this.unity && e.callee.name === '取相对速度') return `${target}.relativeVelocity`
-      if (this.unity && e.callee.name === '取碰撞冲量') return `${target}.impulse`
-      if (this.unity && e.callee.name === '取接触数量') return `${target}.contactCount`
-      if (this.unity && e.callee.name === '取接触点') return `${target}.GetContact(${args[0]}).point`
-      if (this.unity && e.callee.name === '取接触法线') return `${target}.GetContact(${args[0]}).normal`
-      if (this.unity && e.callee.name === '取接触分离距离') return `${target}.GetContact(${args[0]}).separation`
-      if (this.unity && e.callee.name === '取接触此碰撞体') return `${target}.GetContact(${args[0]}).thisCollider`
-      if (this.unity && e.callee.name === '取接触其他碰撞体') return `${target}.GetContact(${args[0]}).otherCollider`
-      if (this.unity && e.callee.name === '取接触2D分离距离') return `${target}.GetContact(${args[0]}).separation`
-      if (this.unity && e.callee.name === '取接触2D碰撞体') return `${target}.GetContact(${args[0]}).collider`
-      if (this.unity && e.callee.name === '取接触2D其他碰撞体') return `${target}.GetContact(${args[0]}).otherCollider`
-      if (this.unity && e.callee.name === '加向量') return `(${target} + ${args[0]})`
-      if (this.unity && e.callee.name === '减向量') return `(${target} - ${args[0]})`
-      if (this.unity && e.callee.name === '乘标量') return `(${target} * ${args[0]})`
-      if (this.unity && e.callee.name === '取长度') return `${target}.magnitude`
-      if (this.unity && e.callee.name === '取平方长度') return `${target}.sqrMagnitude`
-      if (this.unity && e.callee.name === '归一化') return `${target}.normalized`
-      const vectorType = this.exprType(e.callee.target) === 'Vector2' ? 'Vector2' : 'Vector3'
-      if (this.unity && e.callee.name === '投影') return `UnityEngine.${vectorType}.Project(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '反射') return `UnityEngine.${vectorType}.Reflect(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '缩放') return `UnityEngine.${vectorType}.Scale(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '移动朝向') return `UnityEngine.${vectorType}.MoveTowards(${target}, ${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '限制长度') return `UnityEngine.${vectorType}.ClampMagnitude(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取距离') return `UnityEngine.${vectorType}.Distance(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取点积') return `UnityEngine.${vectorType}.Dot(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取叉积') return `UnityEngine.Vector3.Cross(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取向量角度') return `UnityEngine.${vectorType}.Angle(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取分量最小') return `UnityEngine.${vectorType}.Min(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取分量最大') return `UnityEngine.${vectorType}.Max(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '旋转向量朝向') return `UnityEngine.Vector3.RotateTowards(${target}, ${args[0]}, (float)(${args[1]}), (float)(${args[2]}))`
-      if (this.unity && e.callee.name === '取X') return `${target}.x`
-      if (this.unity && e.callee.name === '取Y') return `${target}.y`
-      if (this.unity && e.callee.name === '取Z') return `${target}.z`
-      if (this.unity && e.callee.name === '取W') return `${target}.w`
-      if (this.unity && e.callee.name === '取R') return `${target}.r`
-      if (this.unity && e.callee.name === '取G') return `${target}.g`
-      if (this.unity && e.callee.name === '取B') return `${target}.b`
-      if (this.unity && e.callee.name === '取A') return `${target}.a`
-      if (this.unity && e.callee.name === '绕点旋转') return `${target}.RotateAround(${args[0]}, ${args[1]}, (float)(${args[2]}))`
-      if (this.unity && e.callee.name === '变换方向') return `${target}.TransformDirection(${args[0]})`
-      if (this.unity && e.callee.name === '逆变换方向') return `${target}.InverseTransformDirection(${args[0]})`
-      if (this.unity && e.callee.name === '变换向量') return `${target}.TransformVector(${args[0]})`
-      if (this.unity && e.callee.name === '逆变换向量') return `${target}.InverseTransformVector(${args[0]})`
-      if (this.unity && e.callee.name === '变换点') return `${target}.TransformPoint(${args[0]})`
-      if (this.unity && e.callee.name === '逆变换点') return `${target}.InverseTransformPoint(${args[0]})`
-      if (this.unity && e.callee.name === '取父') return `${target}.parent`
-      if (this.unity && e.callee.name === '设父') return `${target}.parent = ${args[0]}`
-      if (this.unity && e.callee.name === '设父并保持位置') return `${target}.SetParent(${args[0]}, true)`
-      if (this.unity && e.callee.name === '脱离父级') return `${target}.SetParent(null)`
-      if (this.unity && e.callee.name === '取根') return `${target}.root`
-      if (this.unity && e.callee.name === '是子对象') return `${target}.IsChildOf(${args[0]})`
-      if (this.unity && e.callee.name === '取世界缩放') return `${target}.lossyScale`
-      if (this.unity && e.callee.name === '取子对象变换') return `${target}.GetChild(${args[0]})`
-      if (this.unity && e.callee.name === '取子对象数量') return `${target}.childCount`
-      if (this.unity && e.callee.name === '取子对象') return `${target}.GetChild(${args[0]}).gameObject`
-      if (this.unity && e.callee.name === '查找子对象') return `${target}.Find(${args[0]})?.gameObject`
-      if (this.unity && e.callee.name === '取兄弟索引') return `${target}.GetSiblingIndex()`
-      if (this.unity && e.callee.name === '设兄弟索引') return `${target}.SetSiblingIndex(${args[0]})`
-      if (this.unity && e.callee.name === '设为首个子对象') return `${target}.SetAsFirstSibling()`
-      if (this.unity && e.callee.name === '设为末尾子对象') return `${target}.SetAsLastSibling()`
-      if (this.unity && e.callee.name === '脱离所有子级') return `${target}.DetachChildren()`
-      if (this.unity && e.callee.name === '取位置') return `${target}.position`
-      if (this.unity && e.callee.name === '取局部位置') return `${target}.localPosition`
-      if (this.unity && e.callee.name === '设局部位置') return `${target}.localPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '设局部位置和旋转') {
-        return `${target}.localPosition = ${args[0]}; ${target}.localRotation = Quaternion.Euler(${args[1]})`
-      }
-      if (this.unity && e.callee.name === '取欧拉角') return `${target}.eulerAngles`
-      if (this.unity && e.callee.name === '乘四元数') return `(${target} * ${args[0]})`
-      if (this.unity && e.callee.name === '取逆') return `Quaternion.Inverse(${target})`
-      if (this.unity && e.callee.name === '取四元数前') return `(${target} * UnityEngine.Vector3.forward)`
-      if (this.unity && e.callee.name === '取四元数右') return `(${target} * UnityEngine.Vector3.right)`
-      if (this.unity && e.callee.name === '取四元数上') return `(${target} * UnityEngine.Vector3.up)`
-      if (this.unity && e.callee.name === '取角度') return `Quaternion.Angle(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '旋转朝向') return `Quaternion.RotateTowards(${target}, ${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '插值') {
-        if (this.exprType(e.callee.target) === 'Vector3') {
-          return `UnityEngine.Vector3.Lerp(${target}, ${args[0]}, (float)(${args[1]}))`
+      if (this.unity) {
+        const name = e.callee.name
+        if (Object.hasOwn(unityCalls, name)) {
+          const emit = unityCalls[name]
+          return typeof emit === 'string' ? target + emit : emit(target, args)
         }
-        if (this.exprType(e.callee.target) === 'Vector2') {
-          return `UnityEngine.Vector2.Lerp(${target}, ${args[0]}, (float)(${args[1]}))`
+        if (Object.hasOwn(unityVectorCalls, name)) {
+          const vectorType = this.exprType(e.callee.target) === 'Vector2' ? 'Vector2' : 'Vector3'
+          return unityVectorCalls[name](target, args, vectorType)
         }
-        return `Quaternion.Slerp(${target}, ${args[0]}, (float)(${args[1]}))`
+        if (name === '取精灵' && args.length === 0) return `${target}.sprite`
+        if (name === '取精灵' && args.length === 1) return `${target}.GetSprite(${args[0]})`
+        if (name === '添加爆炸力') {
+          return `${target}.AddExplosionForce((float)(${args[0]}), ${args[1]}, (float)(${args[2]}), (float)(${args[3]}))`
+        }
+        if (name === '设局部位置和旋转') {
+          return `${target}.localPosition = ${args[0]}; ${target}.localRotation = Quaternion.Euler(${args[1]})`
+        }
+        if (name === '插值') {
+          if (this.exprType(e.callee.target) === 'Vector3') {
+            return `UnityEngine.Vector3.Lerp(${target}, ${args[0]}, (float)(${args[1]}))`
+          }
+          if (this.exprType(e.callee.target) === 'Vector2') {
+            return `UnityEngine.Vector2.Lerp(${target}, ${args[0]}, (float)(${args[1]}))`
+          }
+          return `Quaternion.Slerp(${target}, ${args[0]}, (float)(${args[1]}))`
+        }
+        if (name === '设位置和旋转') {
+          return `${target}.SetPositionAndRotation(${args[0]}, Quaternion.Euler(${args[1]}))`
+        }
+        if (['取高度图宽度', '取高度图高度', '取高度图分辨率'].includes(name)) return `${target}.heightmapResolution`
       }
-      if (this.unity && e.callee.name === '取旋转') return `${target}.eulerAngles`
-      if (this.unity && e.callee.name === '设旋转') return `${target}.eulerAngles = ${args[0]}`
-      if (this.unity && e.callee.name === '取变换朝向') return `${target}.rotation`
-      if (this.unity && e.callee.name === '设变换朝向') return `${target}.rotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取局部旋转') return `${target}.localEulerAngles`
-      if (this.unity && e.callee.name === '设局部旋转') return `${target}.localEulerAngles = ${args[0]}`
-      if (this.unity && e.callee.name === '取局部朝向') return `${target}.localRotation`
-      if (this.unity && e.callee.name === '设局部朝向') return `${target}.localRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取缩放') return `${target}.localScale`
-      if (this.unity && e.callee.name === '设缩放') return `${target}.localScale = ${args[0]}`
-      if (this.unity && e.callee.name === '取局部缩放') return `${target}.localScale`
-      if (this.unity && e.callee.name === '设局部缩放') return `${target}.localScale = ${args[0]}`
-      if (this.unity && e.callee.name === '取右') return `${target}.right`
-      if (this.unity && e.callee.name === '取上') return `${target}.up`
-      if (this.unity && e.callee.name === '取左边界') return `${target}.left`
-      if (this.unity && e.callee.name === '设左边界') return `${target}.left = ${args[0]}`
-      if (this.unity && e.callee.name === '取右边界') return `${target}.right`
-      if (this.unity && e.callee.name === '设右边界') return `${target}.right = ${args[0]}`
-      if (this.unity && e.callee.name === '取上边界') return `${target}.top`
-      if (this.unity && e.callee.name === '设上边界') return `${target}.top = ${args[0]}`
-      if (this.unity && e.callee.name === '取下边界') return `${target}.bottom`
-      if (this.unity && e.callee.name === '设下边界') return `${target}.bottom = ${args[0]}`
-      if (this.unity && e.callee.name === '取内边距') return `${target}.padding`
-      if (this.unity && e.callee.name === '设内边距') return `${target}.padding = ${args[0]}`
-      if (this.unity && e.callee.name === '取前') return `${target}.forward`
-      if (this.unity && e.callee.name === '设位置') return `${target}.position = ${args[0]}`
-      if (this.unity && e.callee.name === '设位置和旋转') {
-        return `${target}.SetPositionAndRotation(${args[0]}, Quaternion.Euler(${args[1]}))`
-      }
-      if (this.unity && e.callee.name === '播放') return `${target}.Play(${args.join(', ')})`
-      if (this.unity && e.callee.name === '播放层') return `${target}.Play(${args[0]}, ${args[1]}, (float)(${args[2]}))`
-      if (this.unity && e.callee.name === '播放粒子') return `${target}.Play()`
-      if (this.unity && e.callee.name === '停止粒子') return `${target}.Stop()`
-      if (this.unity && e.callee.name === '暂停粒子') return `${target}.Pause()`
-      if (this.unity && e.callee.name === '清空粒子') return `${target}.Clear()`
-      if (this.unity && e.callee.name === '取粒子数量') return `${target}.particleCount`
-      if (this.unity && e.callee.name === '取粒子播放中') return `${target}.isPlaying`
-      if (this.unity && e.callee.name === '取凸') return `${target}.convex`
-      if (this.unity && e.callee.name === '设凸') return `${target}.convex = ${args[0]}`
-      if (this.unity && e.callee.name === '取网格') return `${target}.mesh`
-      if (this.unity && e.callee.name === '设网格') return `${target}.mesh = ${args[0]}`
-      if (this.unity && e.callee.name === '取共享网格') return `${target}.sharedMesh`
-      if (this.unity && e.callee.name === '设共享网格') return `${target}.sharedMesh = ${args[0]}`
-      if (this.unity && e.callee.name === '取根骨骼') return `${target}.rootBone`
-      if (this.unity && e.callee.name === '设根骨骼') return `${target}.rootBone = ${args[0]}`
-      if (this.unity && e.callee.name === '取更新关闭屏幕') return `${target}.updateWhenOffscreen`
-      if (this.unity && e.callee.name === '设更新关闭屏幕') return `${target}.updateWhenOffscreen = ${args[0]}`
-      if (this.unity && e.callee.name === '取局部包围盒') return `${target}.localBounds`
-      if (this.unity && e.callee.name === '设局部包围盒') return `${target}.localBounds = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针强度') return `${target}.intensity`
-      if (this.unity && e.callee.name === '设探针强度') return `${target}.intensity = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针范围') return `${target}.size`
-      if (this.unity && e.callee.name === '设探针范围') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设探针中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针分辨率') return `${target}.resolution`
-      if (this.unity && e.callee.name === '设探针分辨率') return `${target}.resolution = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针盒投影') return `${target}.boxProjection`
-      if (this.unity && e.callee.name === '设探针盒投影') return `${target}.boxProjection = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针裁剪面近') return `${target}.nearClipPlane`
-      if (this.unity && e.callee.name === '设探针裁剪面近') return `${target}.nearClipPlane = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针裁剪面远') return `${target}.farClipPlane`
-      if (this.unity && e.callee.name === '设探针裁剪面远') return `${target}.farClipPlane = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针阴影距离') return `${target}.shadowDistance`
-      if (this.unity && e.callee.name === '设探针阴影距离') return `${target}.shadowDistance = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针清除标志') return `${target}.clearFlags`
-      if (this.unity && e.callee.name === '设探针清除标志') return `${target}.clearFlags = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针背景色') return `${target}.backgroundColor`
-      if (this.unity && e.callee.name === '设探针背景色') return `${target}.backgroundColor = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针时间切片模式') return `${target}.timeSlicingMode`
-      if (this.unity && e.callee.name === '设探针时间切片模式') return `${target}.timeSlicingMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针刷新模式') return `${target}.refreshMode`
-      if (this.unity && e.callee.name === '设探针刷新模式') return `${target}.refreshMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针模式') return `${target}.mode`
-      if (this.unity && e.callee.name === '设探针模式') return `${target}.mode = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针HDR') return `${target}.hdr`
-      if (this.unity && e.callee.name === '设探针HDR') return `${target}.hdr = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针混合距离') return `${target}.blendDistance`
-      if (this.unity && e.callee.name === '设探针混合距离') return `${target}.blendDistance = ${args[0]}`
-      if (this.unity && e.callee.name === '取探针重要性') return `${target}.importance`
-      if (this.unity && e.callee.name === '设探针重要性') return `${target}.importance = ${args[0]}`
-      if (this.unity && e.callee.name === '取布料启用') return `${target}.enabled`
-      if (this.unity && e.callee.name === '设布料启用') return `${target}.enabled = ${args[0]}`
-      if (this.unity && e.callee.name === '取布料阻尼') return `${target}.damping`
-      if (this.unity && e.callee.name === '设布料阻尼') return `${target}.damping = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料刚度') return `${target}.stiffnessFrequency`
-      if (this.unity && e.callee.name === '设布料刚度') return `${target}.stiffnessFrequency = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料弯曲刚度') return `${target}.bendingStiffness`
-      if (this.unity && e.callee.name === '设布料弯曲刚度') return `${target}.bendingStiffness = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料拉伸刚度') return `${target}.stretchingStiffness`
-      if (this.unity && e.callee.name === '设布料拉伸刚度') return `${target}.stretchingStiffness = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料摩擦力') return `${target}.friction`
-      if (this.unity && e.callee.name === '设布料摩擦力') return `${target}.friction = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料碰撞质量') return `${target}.collisionMassScale`
-      if (this.unity && e.callee.name === '设布料碰撞质量') return `${target}.collisionMassScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料外部加速度') return `${target}.externalAcceleration`
-      if (this.unity && e.callee.name === '设布料外部加速度') return `${target}.externalAcceleration = ${args[0]}`
-      if (this.unity && e.callee.name === '取布料随机加速度') return `${target}.randomAcceleration`
-      if (this.unity && e.callee.name === '设布料随机加速度') return `${target}.randomAcceleration = ${args[0]}`
-      if (this.unity && e.callee.name === '取布料使用重力') return `${target}.useGravity`
-      if (this.unity && e.callee.name === '设布料使用重力') return `${target}.useGravity = ${args[0]}`
-      if (this.unity && e.callee.name === '取布料自碰撞距离') return `${target}.selfCollisionDistance`
-      if (this.unity && e.callee.name === '设布料自碰撞距离') return `${target}.selfCollisionDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料自碰撞刚度') return `${target}.selfCollisionStiffness`
-      if (this.unity && e.callee.name === '设布料自碰撞刚度') return `${target}.selfCollisionStiffness = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料睡眠阈值') return `${target}.sleepThreshold`
-      if (this.unity && e.callee.name === '设布料睡眠阈值') return `${target}.sleepThreshold = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料求解器频率') return `${target}.clothSolverFrequency`
-      if (this.unity && e.callee.name === '设布料求解器频率') return `${target}.clothSolverFrequency = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料世界速度') return `${target}.worldVelocityScale`
-      if (this.unity && e.callee.name === '设布料世界速度') return `${target}.worldVelocityScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取布料世界加速度') return `${target}.worldAccelerationScale`
-      if (this.unity && e.callee.name === '设布料世界加速度') return `${target}.worldAccelerationScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取蒙皮质量') return `${target}.quality`
-      if (this.unity && e.callee.name === '设蒙皮质量') return `${target}.quality = ${args[0]}`
-      if (this.unity && e.callee.name === '取混合形状数量') return `${target}.sharedMesh.blendShapeCount`
-      if (this.unity && e.callee.name === '取混合形状名称') return `${target}.sharedMesh.GetBlendShapeName(${args[0]})`
-      if (this.unity && e.callee.name === '取混合形状索引') return `${target}.sharedMesh.GetBlendShapeIndex(${args[0]})`
-      if (this.unity && e.callee.name === '取混合形状权重') return `${target}.GetBlendShapeWeight(${args[0]})`
-      if (this.unity && e.callee.name === '设混合形状权重') return `${target}.SetBlendShapeWeight(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取顶点数') return `${target}.vertexCount`
-      if (this.unity && e.callee.name === '取顶点') return `Unity运行时.取网格顶点(${target})`
-      if (this.unity && e.callee.name === '设顶点') return `Unity运行时.设网格顶点(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取三角形') return `Unity运行时.取网格三角形(${target})`
-      if (this.unity && e.callee.name === '设三角形') return `Unity运行时.设网格三角形(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取UV') return `Unity运行时.取网格UV(${target})`
-      if (this.unity && e.callee.name === '设UV') return `Unity运行时.设网格UV(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取顶点颜色') return `Unity运行时.取网格颜色(${target})`
-      if (this.unity && e.callee.name === '设顶点颜色') return `Unity运行时.设网格颜色(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取法线') return `Unity运行时.取网格法线(${target})`
-      if (this.unity && e.callee.name === '设法线') return `Unity运行时.设网格法线(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取切线') return `Unity运行时.取网格切线(${target})`
-      if (this.unity && e.callee.name === '设切线') return `Unity运行时.设网格切线(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取子网格数') return `${target}.subMeshCount`
-      if (this.unity && e.callee.name === '设子网格数') return `${target}.subMeshCount = ${args[0]}`
-      if (this.unity && e.callee.name === '取子网格三角形') return `Unity运行时.取网格子网格三角形(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '设子网格三角形') return `Unity运行时.设网格子网格三角形(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取索引格式') return `${target}.indexFormat`
-      if (this.unity && e.callee.name === '设索引格式') return `${target}.indexFormat = ${args[0]}`
-      if (this.unity && e.callee.name === '标记动态') return `${target}.MarkDynamic()`
-      if (this.unity && e.callee.name === '取包围盒') return `${target}.bounds`
-      if (this.unity && e.callee.name === '设包围盒') return `${target}.bounds = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设盒中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设盒尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒最小') return `${target}.min`
-      if (this.unity && e.callee.name === '设盒最小') return `${target}.min = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒最大') return `${target}.max`
-      if (this.unity && e.callee.name === '设盒最大') return `${target}.max = ${args[0]}`
-      if (this.unity && e.callee.name === '包含点') return `${target}.Contains(${args[0]})`
-      if (this.unity && e.callee.name === '扩展') return `${target}.Expand(${args[0]})`
-      if (this.unity && e.callee.name === '加密点') return `${target}.Encapsulate(${args[0]})`
-      if (this.unity && e.callee.name === '设定最小最大') return `${target}.SetMinMax(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '重新计算法线') return `${target}.RecalculateNormals()`
-      if (this.unity && e.callee.name === '重新计算切线') return `${target}.RecalculateTangents()`
-      if (this.unity && e.callee.name === '重新计算包围盒') return `${target}.RecalculateBounds()`
-      if (this.unity && e.callee.name === '清除网格') return `${target}.Clear()`
-      if (this.unity && e.callee.name === '卸载') return `${target}.Unload(${args[0]})`
-      if (this.unity && e.callee.name === '手动发射') return `${target}.Emit(${args[0]})`
-      if (this.unity && e.callee.name === '取播放速度') return `${target}.playbackSpeed`
-      if (this.unity && e.callee.name === '设播放速度') return `${target}.playbackSpeed = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取粒子运行') return `${target}.isPlaying`
-      if (this.unity && e.callee.name === '取粒子暂停') return `${target}.isPaused`
-      if (this.unity && e.callee.name === '取粒子时间') return `${target}.time`
-      if (this.unity && e.callee.name === '模拟粒子') return `${target}.Simulate((float)(${args[0]}), ${args[1]}, ${args[2]})`
-      if (this.unity && e.callee.name === '取粒子停止') return `${target}.isStopped`
-      if (this.unity && e.callee.name === '取粒子发射') return `Unity运行时.取粒子发射(${target})`
-      if (this.unity && e.callee.name === '设粒子发射') return `Unity运行时.设粒子发射(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子循环') return `Unity运行时.取粒子循环(${target})`
-      if (this.unity && e.callee.name === '设粒子循环') return `Unity运行时.设粒子循环(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子启动速度') return `Unity运行时.取粒子启动速度(${target})`
-      if (this.unity && e.callee.name === '设粒子启动速度') return `Unity运行时.设粒子启动速度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子启动寿命') return `Unity运行时.取粒子启动寿命(${target})`
-      if (this.unity && e.callee.name === '设粒子启动寿命') return `Unity运行时.设粒子启动寿命(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子启动大小') return `Unity运行时.取粒子启动大小(${target})`
-      if (this.unity && e.callee.name === '设粒子启动大小') return `Unity运行时.设粒子启动大小(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子重力影响') return `Unity运行时.取粒子重力影响(${target})`
-      if (this.unity && e.callee.name === '设粒子重力影响') return `Unity运行时.设粒子重力影响(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子启动颜色') return `Unity运行时.取粒子启动颜色(${target})`
-      if (this.unity && e.callee.name === '设粒子启动颜色') return `Unity运行时.设粒子启动颜色(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子形状') return `Unity运行时.取粒子形状(${target})`
-      if (this.unity && e.callee.name === '设粒子形状') return `Unity运行时.设粒子形状(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子最大数量') return `Unity运行时.取粒子最大数量(${target})`
-      if (this.unity && e.callee.name === '设粒子最大数量') return `Unity运行时.设粒子最大数量(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子模拟空间') return `Unity运行时.取粒子模拟空间(${target})`
-      if (this.unity && e.callee.name === '设粒子模拟空间') return `Unity运行时.设粒子模拟空间(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子缩放模式') return `Unity运行时.取粒子缩放模式(${target})`
-      if (this.unity && e.callee.name === '设粒子缩放模式') return `Unity运行时.设粒子缩放模式(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子唤醒播放') return `Unity运行时.取粒子唤醒播放(${target})`
-      if (this.unity && e.callee.name === '设粒子唤醒播放') return `Unity运行时.设粒子唤醒播放(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子发射速率') return `Unity运行时.取粒子发射速率(${target})`
-      if (this.unity && e.callee.name === '设粒子发射速率') return `Unity运行时.设粒子发射速率(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子发射距离速率') return `Unity运行时.取粒子发射距离速率(${target})`
-      if (this.unity && e.callee.name === '设粒子发射距离速率') return `Unity运行时.设粒子发射距离速率(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子启动旋转') return `Unity运行时.取粒子启动旋转(${target})`
-      if (this.unity && e.callee.name === '设粒子启动旋转') return `Unity运行时.设粒子启动旋转(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子启动延迟') return `Unity运行时.取粒子启动延迟(${target})`
-      if (this.unity && e.callee.name === '设粒子启动延迟') return `Unity运行时.设粒子启动延迟(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子预热') return `Unity运行时.取粒子预热(${target})`
-      if (this.unity && e.callee.name === '设粒子预热') return `Unity运行时.设粒子预热(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子模拟速度') return `Unity运行时.取粒子模拟速度(${target})`
-      if (this.unity && e.callee.name === '设粒子模拟速度') return `Unity运行时.设粒子模拟速度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子持续时间') return `Unity运行时.取粒子持续时间(${target})`
-      if (this.unity && e.callee.name === '取粒子自动随机种子') return `Unity运行时.取粒子自动随机种子(${target})`
-      if (this.unity && e.callee.name === '设粒子自动随机种子') return `Unity运行时.设粒子自动随机种子(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子随机种子') return `Unity运行时.取粒子随机种子(${target})`
-      if (this.unity && e.callee.name === '设粒子随机种子') return `Unity运行时.设粒子随机种子(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子停止动作') return `Unity运行时.取粒子停止动作(${target})`
-      if (this.unity && e.callee.name === '设粒子停止动作') return `Unity运行时.设粒子停止动作(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子剔除模式') return `Unity运行时.取粒子剔除模式(${target})`
-      if (this.unity && e.callee.name === '设粒子剔除模式') return `Unity运行时.设粒子剔除模式(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子形状半径') return `Unity运行时.取粒子形状半径(${target})`
-      if (this.unity && e.callee.name === '设粒子形状半径') return `Unity运行时.设粒子形状半径(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取粒子形状角度') return `Unity运行时.取粒子形状角度(${target})`
-      if (this.unity && e.callee.name === '设粒子形状角度') return `Unity运行时.设粒子形状角度(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '停止动画') return `${target}.StopPlayback()`
-      if (this.unity && e.callee.name === '停止声音') return `${target}.Stop()`
-      if (this.unity && e.callee.name === '暂停声音') return `${target}.Pause()`
-      if (this.unity && e.callee.name === '继续声音') return `${target}.UnPause()`
-      if (this.unity && e.callee.name === '播放音频') return `${target}.PlayOneShot(${args[0]})`
-      if (this.unity && e.callee.name === '播放音频音量') return `${target}.PlayOneShot(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取输出混合器组') return `${target}.outputAudioMixerGroup`
-      if (this.unity && e.callee.name === '设输出混合器组') return `${target}.outputAudioMixerGroup = ${args[0]}`
-      if (this.unity && e.callee.name === '取音频片段') return `${target}.clip`
-      if (this.unity && e.callee.name === '取忽略监听音量') return `${target}.ignoreListenerVolume`
-      if (this.unity && e.callee.name === '设忽略监听音量') return `${target}.ignoreListenerVolume = ${args[0]}`
-      if (this.unity && e.callee.name === '取绕过效果') return `${target}.bypassEffects`
-      if (this.unity && e.callee.name === '设绕过效果') return `${target}.bypassEffects = ${args[0]}`
-      if (this.unity && e.callee.name === '取绕过监听效果') return `${target}.bypassListenerEffects`
-      if (this.unity && e.callee.name === '设绕过监听效果') return `${target}.bypassListenerEffects = ${args[0]}`
-      if (this.unity && e.callee.name === '取绕过混响区') return `${target}.bypassReverbZones`
-      if (this.unity && e.callee.name === '设绕过混响区') return `${target}.bypassReverbZones = ${args[0]}`
-      if (this.unity && e.callee.name === '设音频片段') return `${target}.clip = ${args[0]}`
-      if (this.unity && e.callee.name === '取空间混合') return `${target}.spatialBlend`
-      if (this.unity && e.callee.name === '设空间混合') return `${target}.spatialBlend = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取多普勒') return `${target}.dopplerLevel`
-      if (this.unity && e.callee.name === '设多普勒') return `${target}.dopplerLevel = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最小距离') return `${target}.minDistance`
-      if (this.unity && e.callee.name === '设最小距离') return `${target}.minDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最大距离') return `${target}.maxDistance`
-      if (this.unity && e.callee.name === '设最大距离') return `${target}.maxDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取优先级') return `${target}.priority`
-      if (this.unity && e.callee.name === '设优先级') return `${target}.priority = ${args[0]}`
-      if (this.unity && e.callee.name === '取声道') return `${target}.panStereo`
-      if (this.unity && e.callee.name === '设声道') return `${target}.panStereo = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取混响混合') return `${target}.reverbZoneMix`
-      if (this.unity && e.callee.name === '设混响混合') return `${target}.reverbZoneMix = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取空间化') return `${target}.spatialize`
-      if (this.unity && e.callee.name === '设空间化') return `${target}.spatialize = ${args[0]}`
-      if (this.unity && e.callee.name === '取扩散') return `${target}.spread`
-      if (this.unity && e.callee.name === '设扩散') return `${target}.spread = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取滚降模式') return `${target}.rolloffMode`
-      if (this.unity && e.callee.name === '设滚降模式') return `${target}.rolloffMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取混合器音量') return `Unity运行时.取混合器音量(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '设混合器音量') return `${target}.SetFloat(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '查找快照') return `${target}.FindSnapshot(${args[0]})`
-      if (this.unity && e.callee.name === '查找组') return `new List<UnityEngine.Audio.AudioMixerGroup>(${target}.FindMatchingGroups(${args[0]}))`
-      if (this.unity && e.callee.name === '取混合器更新模式') return `${target}.updateMode`
-      if (this.unity && e.callee.name === '设混合器更新模式') return `${target}.updateMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取混合器输出组') return `${target}.outputAudioMixerGroup`
-      if (this.unity && e.callee.name === '设混合器输出组') return `${target}.outputAudioMixerGroup = ${args[0]}`
-      if (this.unity && e.callee.name === '取音频混合器') return `${target}.audioMixer`
-      if (this.unity && e.callee.name === '取快照混合器') return `${target}.audioMixer`
-      if (this.unity && e.callee.name === '过渡到') return `${target}.TransitionTo((float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取播放时间') return `${target}.time`
-      if (this.unity && e.callee.name === '设播放时间') return `${target}.time = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取时间采样') return `${target}.timeSamples`
-      if (this.unity && e.callee.name === '设时间采样') return `${target}.timeSamples = ${args[0]}`
-      if (this.unity && e.callee.name === '取忽略监听暂停') return `${target}.ignoreListenerPause`
-      if (this.unity && e.callee.name === '设忽略监听暂停') return `${target}.ignoreListenerPause = ${args[0]}`
-      if (this.unity && e.callee.name === '取音频唤醒播放') return `${target}.playOnAwake`
-      if (this.unity && e.callee.name === '设音频唤醒播放') return `${target}.playOnAwake = ${args[0]}`
-      if (this.unity && e.callee.name === '取进度') return `${target}.progress`
-      if (this.unity && e.callee.name === '取完成') return `${target}.isDone`
-      if (this.unity && e.callee.name === '取允许场景激活') return `${target}.allowSceneActivation`
-      if (this.unity && e.callee.name === '设允许场景激活') return `${target}.allowSceneActivation = ${args[0]}`
-      if (this.unity && e.callee.name === '取加载优先级') return `${target}.priority`
-      if (this.unity && e.callee.name === '设加载优先级') return `${target}.priority = ${args[0]}`
-      if (this.unity && e.callee.name === '允许激活') return `${target}.allowSceneActivation = true`
-      if (this.unity && e.callee.name === '设置触发器') return `${target}.SetTrigger(${args[0]})`
-      if (this.unity && e.callee.name === '重置触发器') return `${target}.ResetTrigger(${args[0]})`
-      if (this.unity && e.callee.name === '取根位置') return `${target}.rootPosition`
-      if (this.unity && e.callee.name === '设根位置') return `${target}.rootPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取根旋转') return `${target}.rootRotation`
-      if (this.unity && e.callee.name === '设根旋转') return `${target}.rootRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '设置浮点参数') return `${target}.SetFloat(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '设置浮点参数平滑') return `${target}.SetFloat(${args[0]}, (float)(${args[1]}), (float)(${args[2]}), (float)(${args[3]}))`
-      if (this.unity && e.callee.name === '设置整数参数') return `${target}.SetInteger(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设置真假参数') return `${target}.SetBool(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取浮点参数') return `${target}.GetFloat(${args[0]})`
-      if (this.unity && e.callee.name === '取整数参数') return `${target}.GetInteger(${args[0]})`
-      if (this.unity && e.callee.name === '取真假参数') return `${target}.GetBool(${args[0]})`
-      if (this.unity && e.callee.name === '取应用根运动') return `${target}.applyRootMotion`
-      if (this.unity && e.callee.name === '设应用根运动') return `${target}.applyRootMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取更新模式') return `${target}.updateMode`
-      if (this.unity && e.callee.name === '设更新模式') return `Unity运行时.设更新模式(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取剔除模式') return `${target}.cullingMode`
-      if (this.unity && e.callee.name === '设剔除模式') return `${target}.cullingMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取动画速度') return `${target}.speed`
-      if (this.unity && e.callee.name === '设动画速度') return `${target}.speed = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取层权重') return `${target}.GetLayerWeight(${args[0]})`
-      if (this.unity && e.callee.name === '设层权重') return `${target}.SetLayerWeight(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取层数') return `${target}.layerCount`
-      if (this.unity && e.callee.name === '取层名') return `${target}.GetLayerName(${args[0]})`
-      if (this.unity && e.callee.name === '取层索引') return `${target}.GetLayerIndex(${args[0]})`
-      if (this.unity && e.callee.name === '取当前动画哈希') return `${target}.GetCurrentAnimatorStateInfo(${args[0]}).fullPathHash`
-      if (this.unity && e.callee.name === '取当前动画进度') return `${target}.GetCurrentAnimatorStateInfo(${args[0]}).normalizedTime`
-      if (this.unity && e.callee.name === '取当前动画长度') return `${target}.GetCurrentAnimatorStateInfo(${args[0]}).length`
-      if (this.unity && e.callee.name === '取当前动画是否') return `${target}.GetCurrentAnimatorStateInfo(${args[0]}).IsName(${args[1]})`
-      if (this.unity && e.callee.name === '取当前动画过渡') return `${target}.IsInTransition(${args[0]})`
-      if (this.unity && e.callee.name === '取当前动画片段数量') return `${target}.GetCurrentAnimatorClipInfoCount(${args[0]})`
-      if (this.unity && e.callee.name === '取当前动画片段名') return `${target}.GetCurrentAnimatorClipInfo(${args[0]})[${args[1]}].clip.name`
-      if (this.unity && e.callee.name === '取当前动画片段权重') return `${target}.GetCurrentAnimatorClipInfo(${args[0]})[${args[1]}].weight`
-      if (this.unity && e.callee.name === '取下一动画片段数量') return `${target}.GetNextAnimatorClipInfoCount(${args[0]})`
-      if (this.unity && e.callee.name === '取下一动画片段名') return `${target}.GetNextAnimatorClipInfo(${args[0]})[${args[1]}].clip.name`
-      if (this.unity && e.callee.name === '取下一动画片段权重') return `${target}.GetNextAnimatorClipInfo(${args[0]})[${args[1]}].weight`
-      if (this.unity && e.callee.name === '添加关键帧') return `${target}.AddKey(new UnityEngine.Keyframe((float)(${args[0]}), (float)(${args[1]})))`
-      if (this.unity && e.callee.name === '删除关键帧') return `${target}.RemoveKey(${args[0]})`
-      if (this.unity && e.callee.name === '移动关键帧') return `Unity运行时.移动动画关键帧(${target}, ${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '设关键帧切线') return `Unity运行时.设动画关键帧切线(${target}, ${args[0]}, (float)(${args[1]}), (float)(${args[2]}))`
-      if (this.unity && e.callee.name === '清除关键帧') return `${target}.keys = System.Array.Empty<UnityEngine.Keyframe>()`
-      if (this.unity && e.callee.name === '取关键帧数量') return `${target}.length`
-      if (this.unity && e.callee.name === '取关键帧时间') return `${target}.keys[${args[0]}].time`
-      if (this.unity && e.callee.name === '取关键帧值') return `${target}.keys[${args[0]}].value`
-      if (this.unity && e.callee.name === '求值') return `${target}.Evaluate((float)(${args[0]}))`
-      if (this.unity && e.callee.name === '平滑切线') return `${target}.SmoothTangents(${args[0]}, 0f)`
-      if (this.unity && e.callee.name === '取前循环模式') return `${target}.preWrapMode`
-      if (this.unity && e.callee.name === '设前循环模式') return `${target}.preWrapMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取后循环模式') return `${target}.postWrapMode`
-      if (this.unity && e.callee.name === '设后循环模式') return `${target}.postWrapMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取动画参数数量') return `${target}.parameterCount`
-      if (this.unity && e.callee.name === '取动画参数名') return `${target}.GetParameter(${args[0]}).name`
-      if (this.unity && e.callee.name === '取动画参数类型') return `${target}.GetParameter(${args[0]}).type`
-      if (this.unity && e.callee.name === '交叉淡入') return `${target}.CrossFade(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '交叉淡入层') return `${target}.CrossFade(${args[0]}, (float)(${args[1]}), ${args[2]}, (float)(${args[3]}))`
-      if (this.unity && e.callee.name === '交叉淡入固定') return `${target}.CrossFadeInFixedTime(${args[0]}, (float)(${args[1]}), ${args[2]})`
-      if (this.unity && e.callee.name === '设IK位置') return `${target}.SetIKPosition(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设IK旋转') return `${target}.SetIKRotation(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设IK位置权重') return `${target}.SetIKPositionWeight(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '设IK旋转权重') return `${target}.SetIKRotationWeight(${args[0]}, (float)(${args[1]}))`
-      if (this.unity && e.callee.name === '取IK位置') return `${target}.GetIKPosition(${args[0]})`
-      if (this.unity && e.callee.name === '取IK旋转') return `${target}.GetIKRotation(${args[0]})`
-      if (this.unity && e.callee.name === '设看向位置') return `${target}.SetLookAtPosition(${args[0]})`
-      if (this.unity && e.callee.name === '设看向权重') return `${target}.SetLookAtWeight((float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取音量') return `${target}.volume`
-      if (this.unity && e.callee.name === '设音量') return `${target}.volume = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取循环') return `${target}.loop`
-      if (this.unity && e.callee.name === '设循环') return `${target}.loop = ${args[0]}`
-      if (this.unity && e.callee.name === '取音高') return `${target}.pitch`
-      if (this.unity && e.callee.name === '设音高') return `${target}.pitch = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取静音') return `${target}.mute`
-      if (this.unity && e.callee.name === '设静音') return `${target}.mute = ${args[0]}`
-      if (this.unity && e.callee.name === '取正在播放') return `${target}.isPlaying`
-      if (this.unity && e.callee.name === '移动') return `${target}.Move(${args[0]})`
-      if (this.unity && e.callee.name === '移动并取碰撞') return `${target}.Move(${args[0]})`
-      if (this.unity && e.callee.name === '简单移动') return `${target}.SimpleMove(${args[0]})`
-      if (this.unity && e.callee.name === '简单移动并取着地') return `${target}.SimpleMove(${args[0]})`
-      if (this.unity && e.callee.name === '取碰撞标志') return `${target}.collisionFlags`
-      if (this.unity && e.callee.name === '取重叠恢复') return `${target}.enableOverlapRecovery`
-      if (this.unity && e.callee.name === '设重叠恢复') return `${target}.enableOverlapRecovery = ${args[0]}`
-      if (this.unity && e.callee.name === '着地') return `${target}.isGrounded`
-      if (this.unity && e.callee.name === '取皮肤宽度') return `${target}.skinWidth`
-      if (this.unity && e.callee.name === '设皮肤宽度') return `${target}.skinWidth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最小移动距离') return `${target}.minMoveDistance`
-      if (this.unity && e.callee.name === '设最小移动距离') return `${target}.minMoveDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取检测碰撞') return `${target}.detectCollisions`
-      if (this.unity && e.callee.name === '设检测碰撞') return `${target}.detectCollisions = ${args[0]}`
-      if (this.unity && e.callee.name === '取坡度限制') return `${target}.slopeLimit`
-      if (this.unity && e.callee.name === '设坡度限制') return `${target}.slopeLimit = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取台阶偏移') return `${target}.stepOffset`
-      if (this.unity && e.callee.name === '设台阶偏移') return `${target}.stepOffset = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设目的地') return `${target}.SetDestination(${args[0]})`
-      if (this.unity && e.callee.name === '取剩余距离') return `${target}.remainingDistance`
-      if (this.unity && e.callee.name === '取移动速度') return `${target}.speed`
-      if (this.unity && e.callee.name === '设移动速度') return `${target}.speed = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取停止距离') return `${target}.stoppingDistance`
-      if (this.unity && e.callee.name === '设停止距离') return `${target}.stoppingDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取加速度') return `${target}.acceleration`
-      if (this.unity && e.callee.name === '设加速度') return `${target}.acceleration = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '停止导航') return `${target}.isStopped = true`
-      if (this.unity && e.callee.name === '恢复导航') return `${target}.isStopped = false`
-      if (this.unity && e.callee.name === '取路径待定') return `${target}.pathPending`
-      if (this.unity && e.callee.name === '取有路径') return `${target}.hasPath`
-      if (this.unity && e.callee.name === '取期望速度') return `${target}.desiredVelocity`
-      if (this.unity && e.callee.name === '取地形数据') return `${target}.terrainData`
-      if (this.unity && e.callee.name === '设地形数据') return `${target}.terrainData = ${args[0]}`
-      if (this.unity && e.callee.name === '取基础贴图距离') return `${target}.basemapDistance`
-      if (this.unity && e.callee.name === '设基础贴图距离') return `${target}.basemapDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取树距离') return `${target}.treeDistance`
-      if (this.unity && e.callee.name === '设树距离') return `${target}.treeDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取细节距离') return `${target}.detailObjectDistance`
-      if (this.unity && e.callee.name === '设细节距离') return `${target}.detailObjectDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取高度图误差') return `${target}.heightmapPixelError`
-      if (this.unity && e.callee.name === '设高度图误差') return `${target}.heightmapPixelError = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取绘制树木') return `${target}.drawTreesAndFoliage`
-      if (this.unity && e.callee.name === '设绘制树木') return `${target}.drawTreesAndFoliage = ${args[0]}`
-      if (this.unity && e.callee.name === '取绘制高度图') return `${target}.drawHeightmap`
-      if (this.unity && e.callee.name === '设绘制高度图') return `${target}.drawHeightmap = ${args[0]}`
-      if (this.unity && e.callee.name === '取绘制实例') return `${target}.drawInstanced`
-      if (this.unity && e.callee.name === '设绘制实例') return `${target}.drawInstanced = ${args[0]}`
-      if (this.unity && e.callee.name === '取树广告牌距离') return `${target}.treeBillboardDistance`
-      if (this.unity && e.callee.name === '设树广告牌距离') return `${target}.treeBillboardDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取树交叉淡出长度') return `${target}.treeCrossFadeLength`
-      if (this.unity && e.callee.name === '设树交叉淡出长度') return `${target}.treeCrossFadeLength = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取树最大完整LOD数') return `${target}.treeMaximumFullLODCount`
-      if (this.unity && e.callee.name === '设树最大完整LOD数') return `${target}.treeMaximumFullLODCount = ${args[0]}`
-      if (this.unity && e.callee.name === '取细节对象密度') return `${target}.detailObjectDensity`
-      if (this.unity && e.callee.name === '设细节对象密度') return `${target}.detailObjectDensity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取地形尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设地形尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && ['取高度图宽度', '取高度图高度', '取高度图分辨率'].includes(e.callee.name)) return `${target}.heightmapResolution`
-      if (this.unity && e.callee.name === '设高度图分辨率') return `${target}.heightmapResolution = ${args[0]}`
-      if (this.unity && e.callee.name === '取高度图点') return `${target}.GetHeight(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '设高度图点') return `Unity运行时.设高度图点(${target}, ${args.join(', ')})`
-      if (this.unity && e.callee.name === '取高度图数据') return `Unity运行时.取地形高度图(${target})`
-      if (this.unity && e.callee.name === '设高度图数据') return `Unity运行时.设地形高度图(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取路径') return `Unity运行时.取导航路径(${target})`
-      if (this.unity && e.callee.name === '取路径状态') return `${target}.pathStatus`
-      if (this.unity && e.callee.name === '取在导航网格') return `${target}.isOnNavMesh`
-      if (this.unity && e.callee.name === '重置路径') return `${target}.ResetPath()`
-      if (this.unity && e.callee.name === '取更新位置') return `${target}.updatePosition`
-      if (this.unity && e.callee.name === '设更新位置') return `${target}.updatePosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取更新旋转') return `${target}.updateRotation`
-      if (this.unity && e.callee.name === '设更新旋转') return `${target}.updateRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取避障优先级') return `${target}.avoidancePriority`
-      if (this.unity && e.callee.name === '设避障优先级') return `${target}.avoidancePriority = (int)(${args[0]})`
-      if (this.unity && e.callee.name === '取基础偏移') return `${target}.baseOffset`
-      if (this.unity && e.callee.name === '取导航半径') return `${target}.radius`
-      if (this.unity && e.callee.name === '设导航半径') return `${target}.radius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取导航高度') return `${target}.height`
-      if (this.unity && e.callee.name === '设导航高度') return `${target}.height = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取自动重新寻路') return `${target}.autoRepath`
-      if (this.unity && e.callee.name === '设自动重新寻路') return `${target}.autoRepath = ${args[0]}`
-      if (this.unity && e.callee.name === '取代理类型ID') return `${target}.agentTypeID`
-      if (this.unity && e.callee.name === '设代理类型ID') return `${target}.agentTypeID = ${args[0]}`
-      if (this.unity && e.callee.name === '设基础偏移') return `${target}.baseOffset = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取自动刹车') return `${target}.autoBraking`
-      if (this.unity && e.callee.name === '设自动刹车') return `${target}.autoBraking = ${args[0]}`
-      if (this.unity && e.callee.name === '取避障类型') return `${target}.obstacleAvoidanceType`
-      if (this.unity && e.callee.name === '设避障类型') return `${target}.obstacleAvoidanceType = ${args[0]}`
-      if (this.unity && e.callee.name === '取避让层遮罩') return `${target}.avoidanceLayerMask`
-      if (this.unity && e.callee.name === '设避让层遮罩') return `${target}.avoidanceLayerMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取区域遮罩') return `${target}.areaMask`
-      if (this.unity && e.callee.name === '设区域遮罩') return `${target}.areaMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取形状') return `${target}.shape`
-      if (this.unity && e.callee.name === '设形状') return `${target}.shape = ${args[0]}`
-      if (this.unity && e.callee.name === '取障碍尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设障碍尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取雕刻') return `${target}.carving`
-      if (this.unity && e.callee.name === '设雕刻') return `${target}.carving = ${args[0]}`
-      if (this.unity && e.callee.name === '取仅静止雕刻') return `${target}.carveOnlyStationary`
-      if (this.unity && e.callee.name === '设仅静止雕刻') return `${target}.carveOnlyStationary = ${args[0]}`
-      if (this.unity && e.callee.name === '取雕刻移动阈值') return `${target}.carvingMoveThreshold`
-      if (this.unity && e.callee.name === '设雕刻移动阈值') return `${target}.carvingMoveThreshold = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取雕刻时间') return `${target}.carvingTimeToStationary`
-      if (this.unity && e.callee.name === '设雕刻时间') return `${target}.carvingTimeToStationary = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取高度') return `${target}.height`
-      if (this.unity && e.callee.name === '设高度') return `${target}.height = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取半径') return `${target}.radius`
-      if (this.unity && e.callee.name === '设半径') return `${target}.radius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取重力缩放') return `${target}.gravityScale`
-      if (this.unity && e.callee.name === '设重力缩放') return `${target}.gravityScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取强度') return `${target}.intensity`
-      if (this.unity && e.callee.name === '设强度') return `${target}.intensity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取范围') return `${target}.range`
-      if (this.unity && e.callee.name === '设范围') return `${target}.range = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取灯光类型') return `${target}.type`
-      if (this.unity && e.callee.name === '设灯光类型') return `${target}.type = ${args[0]}`
-      if (this.unity && e.callee.name === '取阴影') return `${target}.shadows`
-      if (this.unity && e.callee.name === '设阴影') return `${target}.shadows = ${args[0]}`
-      if (this.unity && e.callee.name === '取阴影分辨率') return `${target}.shadowResolution`
-      if (this.unity && e.callee.name === '设阴影分辨率') return `${target}.shadowResolution = ${args[0]}`
-      if (this.unity && e.callee.name === '取阴影自定义分辨率') return `${target}.shadowCustomResolution`
-      if (this.unity && e.callee.name === '设阴影自定义分辨率') return `${target}.shadowCustomResolution = ${args[0]}`
-      if (this.unity && e.callee.name === '取渲染模式') return `${target}.renderMode`
-      if (this.unity && e.callee.name === '设渲染模式') return `${target}.renderMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取光斑') return `${target}.flare`
-      if (this.unity && e.callee.name === '设光斑') return `${target}.flare = ${args[0]}`
-      if (this.unity && e.callee.name === '取光照遮罩') return `${target}.cullingMask`
-      if (this.unity && e.callee.name === '设光照遮罩') return `${target}.cullingMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取阴影近平面') return `${target}.shadowNearPlane`
-      if (this.unity && e.callee.name === '设阴影近平面') return `${target}.shadowNearPlane = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取投影纹理') return `${target}.cookie`
-      if (this.unity && e.callee.name === '设投影纹理') return `${target}.cookie = ${args[0]}`
-      if (this.unity && e.callee.name === '取聚光角') return `${target}.spotAngle`
-      if (this.unity && e.callee.name === '设聚光角') return `${target}.spotAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取内聚光角') return `${target}.innerSpotAngle`
-      if (this.unity && e.callee.name === '设内聚光角') return `${target}.innerSpotAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阴影强度') return `${target}.shadowStrength`
-      if (this.unity && e.callee.name === '设阴影强度') return `${target}.shadowStrength = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阴影偏移') return `${target}.shadowBias`
-      if (this.unity && e.callee.name === '设阴影偏移') return `${target}.shadowBias = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阴影法线偏移') return `${target}.shadowNormalBias`
-      if (this.unity && e.callee.name === '设阴影法线偏移') return `${target}.shadowNormalBias = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阴影半径') return `${target}.shadowRadius`
-      if (this.unity && e.callee.name === '设阴影半径') return `${target}.shadowRadius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阴影角度') return `${target}.shadowAngle`
-      if (this.unity && e.callee.name === '设阴影角度') return `${target}.shadowAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取间接光强度') return `${target}.bounceIntensity`
-      if (this.unity && e.callee.name === '设间接光强度') return `${target}.bounceIntensity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用色温') return `${target}.useColorTemperature`
-      if (this.unity && e.callee.name === '设使用色温') return `${target}.useColorTemperature = ${args[0]}`
-      if (this.unity && e.callee.name === '取色温') return `${target}.colorTemperature`
-      if (this.unity && e.callee.name === '设色温') return `${target}.colorTemperature = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取启用') return `${target}.enabled`
-      if (this.unity && e.callee.name === '设启用') return `${target}.enabled = ${args[0]}`
-      if (this.unity && e.callee.name === '取是触发器') return `${target}.isTrigger`
-      if (this.unity && e.callee.name === '设是触发器') return `${target}.isTrigger = ${args[0]}`
-      if (this.unity && e.callee.name === '取物理材质') return `${target}.sharedMaterial`
-      if (this.unity && e.callee.name === '设物理材质') return `${target}.sharedMaterial = ${args[0]}`
-      if (this.unity && e.callee.name === '取物理材质实例') return `${target}.material`
-      if (this.unity && e.callee.name === '设物理材质实例') return `${target}.material = ${args[0]}`
-      if (this.unity && e.callee.name === '取动态摩擦') return `${target}.dynamicFriction`
-      if (this.unity && e.callee.name === '设动态摩擦') return `${target}.dynamicFriction = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取静态摩擦') return `${target}.staticFriction`
-      if (this.unity && e.callee.name === '设静态摩擦') return `${target}.staticFriction = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取弹力') return `${target}.bounciness`
-      if (this.unity && e.callee.name === '设弹力') return `${target}.bounciness = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取摩擦组合') return `${target}.frictionCombine`
-      if (this.unity && e.callee.name === '设摩擦组合') return `${target}.frictionCombine = ${args[0]}`
-      if (this.unity && e.callee.name === '取弹力组合') return `${target}.bounceCombine`
-      if (this.unity && e.callee.name === '设弹力组合') return `${target}.bounceCombine = ${args[0]}`
-      if (this.unity && e.callee.name === '取透明度') return `${target}.alpha`
-      if (this.unity && e.callee.name === '设透明度') return `${target}.alpha = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阻挡射线') return `${target}.blocksRaycasts`
-      if (this.unity && e.callee.name === '设阻挡射线') return `${target}.blocksRaycasts = ${args[0]}`
-      if (this.unity && e.callee.name === '取忽略父级组') return `${target}.ignoreParentGroups`
-      if (this.unity && e.callee.name === '设忽略父级组') return `${target}.ignoreParentGroups = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒子2D尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设盒子2D尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒子2D偏移') return `${target}.offset`
-      if (this.unity && e.callee.name === '设盒子2D偏移') return `${target}.offset = ${args[0]}`
-      if (this.unity && e.callee.name === '取圆2D半径') return `${target}.radius`
-      if (this.unity && e.callee.name === '设圆2D半径') return `${target}.radius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取圆2D偏移') return `${target}.offset`
-      if (this.unity && e.callee.name === '设圆2D偏移') return `${target}.offset = ${args[0]}`
-      if (this.unity && e.callee.name === '取边缘半径') return `${target}.edgeRadius`
-      if (this.unity && e.callee.name === '设边缘半径') return `${target}.edgeRadius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取点数量') return `${target}.pointCount`
-      if (this.unity && e.callee.name === '取边点') return `Unity运行时.取边点(${target})`
-      if (this.unity && e.callee.name === '设边点') return `Unity运行时.设边点(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '取边点索引') return `Unity运行时.取边点索引(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '设边点索引') return `Unity运行时.设边点索引(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取多边形点') return `Unity运行时.取多边形点(${target}, ${args[0]})`
-      if (this.unity && e.callee.name === '设多边形点') return `Unity运行时.设多边形点(${target}, ${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取胶囊尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设胶囊尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取胶囊方向') return `${target}.direction`
-      if (this.unity && e.callee.name === '设胶囊方向') return `${target}.direction = ${args[0]}`
-      if (this.unity && e.callee.name === '取路径数') return `${target}.pathCount`
-      if (this.unity && e.callee.name === '取总点数') return `${target}.GetTotalPointCount()`
-      if (this.unity && e.callee.name === '取几何类型') return `${target}.geometryType`
-      if (this.unity && e.callee.name === '设几何类型') return `${target}.geometryType = ${args[0]}`
-      if (this.unity && e.callee.name === '取生成类型') return `${target}.generationType`
-      if (this.unity && e.callee.name === '设生成类型') return `${target}.generationType = ${args[0]}`
-      if (this.unity && e.callee.name === '取偏移距离') return `${target}.offsetDistance`
-      if (this.unity && e.callee.name === '设偏移距离') return `${target}.offsetDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取复合路径数') return `${target}.pathCount`
-      if (this.unity && e.callee.name === '生成几何') return `${target}.GenerateGeometry()`
-      if (this.unity && e.callee.name === '取球半径') return `${target}.radius`
-      if (this.unity && e.callee.name === '设球半径') return `${target}.radius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取球中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设球中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取胶囊半径') return `${target}.radius`
-      if (this.unity && e.callee.name === '设胶囊半径') return `${target}.radius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取胶囊高度') return `${target}.height`
-      if (this.unity && e.callee.name === '设胶囊高度') return `${target}.height = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取胶囊中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设胶囊中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取轮半径') return `${target}.radius`
-      if (this.unity && e.callee.name === '设轮半径') return `${target}.radius = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取悬挂距离') return `${target}.suspensionDistance`
-      if (this.unity && e.callee.name === '设悬挂距离') return `${target}.suspensionDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取轮质量') return `${target}.mass`
-      if (this.unity && e.callee.name === '设轮质量') return `${target}.mass = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取马达扭矩') return `${target}.motorTorque`
-      if (this.unity && e.callee.name === '设马达扭矩') return `${target}.motorTorque = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取刹车扭矩') return `${target}.brakeTorque`
-      if (this.unity && e.callee.name === '设刹车扭矩') return `${target}.brakeTorque = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取转向角') return `${target}.steerAngle`
-      if (this.unity && e.callee.name === '设转向角') return `${target}.steerAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取转速') return `${target}.rpm`
-      if (this.unity && e.callee.name === '取接地') return `${target}.isGrounded`
-      if (this.unity && e.callee.name === '取悬挂弹簧') return `Unity运行时.取轮悬挂弹簧(${target})`
-      if (this.unity && e.callee.name === '设悬挂弹簧') return `Unity运行时.设轮悬挂弹簧(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取悬挂阻尼') return `Unity运行时.取轮悬挂阻尼(${target})`
-      if (this.unity && e.callee.name === '设悬挂阻尼') return `Unity运行时.设轮悬挂阻尼(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取悬挂目标位置') return `Unity运行时.取轮悬挂目标位置(${target})`
-      if (this.unity && e.callee.name === '设悬挂目标位置') return `Unity运行时.设轮悬挂目标位置(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取前进摩擦刚度') return `Unity运行时.取轮前进摩擦刚度(${target})`
-      if (this.unity && e.callee.name === '设前进摩擦刚度') return `Unity运行时.设轮前进摩擦刚度(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取侧向摩擦刚度') return `Unity运行时.取轮侧向摩擦刚度(${target})`
-      if (this.unity && e.callee.name === '设侧向摩擦刚度') return `Unity运行时.设轮侧向摩擦刚度(${target}, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取车轮阻尼率') return `${target}.wheelDampingRate`
-      if (this.unity && e.callee.name === '设车轮阻尼率') return `${target}.wheelDampingRate = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取力应用点距离') return `${target}.forceAppPointDistance`
-      if (this.unity && e.callee.name === '设力应用点距离') return `${target}.forceAppPointDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取车轮中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设车轮中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取车轮世界位置') return `Unity运行时.取车轮世界位置(${target})`
-      if (this.unity && e.callee.name === '取车轮世界旋转') return `Unity运行时.取车轮世界旋转(${target})`
-      if (this.unity && e.callee.name === '取连接刚体') return `${target}.connectedBody`
-      if (this.unity && e.callee.name === '设连接刚体') return `${target}.connectedBody = ${args[0]}`
-      if (this.unity && e.callee.name === '取锚点') return `${target}.anchor`
-      if (this.unity && e.callee.name === '设锚点') return `${target}.anchor = ${args[0]}`
-      if (this.unity && e.callee.name === '取连接锚点') return `${target}.connectedAnchor`
-      if (this.unity && e.callee.name === '设连接锚点') return `${target}.connectedAnchor = ${args[0]}`
-      if (this.unity && e.callee.name === '取轴') return `${target}.axis`
-      if (this.unity && e.callee.name === '设轴') return `${target}.axis = ${args[0]}`
-      if (this.unity && e.callee.name === '取自动配置连接') return `${target}.autoConfigureConnectedAnchor`
-      if (this.unity && e.callee.name === '设自动配置连接') return `${target}.autoConfigureConnectedAnchor = ${args[0]}`
-      if (this.unity && e.callee.name === '取启用预处理') return `${target}.enablePreprocessing`
-      if (this.unity && e.callee.name === '设启用预处理') return `${target}.enablePreprocessing = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用马达') return `${target}.useMotor`
-      if (this.unity && e.callee.name === '设使用马达') return `${target}.useMotor = ${args[0]}`
-      if (this.unity && e.callee.name === '取马达力') return `${target}.motor.force`
-      if (this.unity && e.callee.name === '设马达力') return `${target}.motor.force = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取马达速度') return `${target}.motor.targetVelocity`
-      if (this.unity && e.callee.name === '设马达速度') return `${target}.motor.targetVelocity = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用弹簧') return `${target}.useSpring`
-      if (this.unity && e.callee.name === '设使用弹簧') return `${target}.useSpring = ${args[0]}`
-      if (this.unity && e.callee.name === '取弹簧力') return `${target}.spring.spring`
-      if (this.unity && e.callee.name === '设弹簧力') return `${target}.spring.spring = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取弹簧阻尼') return `${target}.spring.damper`
-      if (this.unity && e.callee.name === '设弹簧阻尼') return `${target}.spring.damper = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用限制') return `${target}.useLimits`
-      if (this.unity && e.callee.name === '设使用限制') return `${target}.useLimits = ${args[0]}`
-      if (this.unity && e.callee.name === '取最小角度') return `${target}.limits.min`
-      if (this.unity && e.callee.name === '设最小角度') return `${target}.limits.min = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最大角度') return `${target}.limits.max`
-      if (this.unity && e.callee.name === '设最大角度') return `${target}.limits.max = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取弹簧') return `${target}.spring`
-      if (this.unity && e.callee.name === '设弹簧') return `${target}.spring = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取阻尼') return `${target}.damper`
-      if (this.unity && e.callee.name === '设阻尼') return `${target}.damper = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最小距离') return `${target}.minDistance`
-      if (this.unity && e.callee.name === '设最小距离') return `${target}.minDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最大距离') return `${target}.maxDistance`
-      if (this.unity && e.callee.name === '设最大距离') return `${target}.maxDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取容差') return `${target}.tolerance`
-      if (this.unity && e.callee.name === '设容差') return `${target}.tolerance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取断裂力') return `${target}.breakForce`
-      if (this.unity && e.callee.name === '设断裂力') return `${target}.breakForce = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取断裂扭矩') return `${target}.breakTorque`
-      if (this.unity && e.callee.name === '设断裂扭矩') return `${target}.breakTorque = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取质量比例') return `${target}.massScale`
-      if (this.unity && e.callee.name === '设质量比例') return `${target}.massScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取连接质量比例') return `${target}.connectedMassScale`
-      if (this.unity && e.callee.name === '设连接质量比例') return `${target}.connectedMassScale = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取摆动轴') return `${target}.swingAxis`
-      if (this.unity && e.callee.name === '设摆动轴') return `${target}.swingAxis = ${args[0]}`
-      if (this.unity && e.callee.name === '取低扭曲限制') return `Unity运行时.取角色关节限制(${target}, 0)`
-      if (this.unity && e.callee.name === '设低扭曲限制') return `Unity运行时.设角色关节限制(${target}, 0, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取高扭曲限制') return `Unity运行时.取角色关节限制(${target}, 1)`
-      if (this.unity && e.callee.name === '设高扭曲限制') return `Unity运行时.设角色关节限制(${target}, 1, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取摆动1限制') return `Unity运行时.取角色关节限制(${target}, 2)`
-      if (this.unity && e.callee.name === '设摆动1限制') return `Unity运行时.设角色关节限制(${target}, 2, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取摆动2限制') return `Unity运行时.取角色关节限制(${target}, 3)`
-      if (this.unity && e.callee.name === '设摆动2限制') return `Unity运行时.设角色关节限制(${target}, 3, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取启用投影') return `${target}.enableProjection`
-      if (this.unity && e.callee.name === '设启用投影') return `${target}.enableProjection = ${args[0]}`
-      if (this.unity && e.callee.name === '取投影距离') return `${target}.projectionDistance`
-      if (this.unity && e.callee.name === '设投影距离') return `${target}.projectionDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取投影角度') return `${target}.projectionAngle`
-      if (this.unity && e.callee.name === '设投影角度') return `${target}.projectionAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取X运动') return `${target}.xMotion`
-      if (this.unity && e.callee.name === '设X运动') return `${target}.xMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取Y运动') return `${target}.yMotion`
-      if (this.unity && e.callee.name === '设Y运动') return `${target}.yMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取Z运动') return `${target}.zMotion`
-      if (this.unity && e.callee.name === '设Z运动') return `${target}.zMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取角X运动') return `${target}.angularXMotion`
-      if (this.unity && e.callee.name === '设角X运动') return `${target}.angularXMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取角Y运动') return `${target}.angularYMotion`
-      if (this.unity && e.callee.name === '设角Y运动') return `${target}.angularYMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取角Z运动') return `${target}.angularZMotion`
-      if (this.unity && e.callee.name === '设角Z运动') return `${target}.angularZMotion = ${args[0]}`
-      if (this.unity && e.callee.name === '取线性限制') return `Unity运行时.取可配置关节限制(${target}, 0)`
-      if (this.unity && e.callee.name === '设线性限制') return `Unity运行时.设可配置关节限制(${target}, 0, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角X下限') return `Unity运行时.取可配置关节限制(${target}, 1)`
-      if (this.unity && e.callee.name === '设角X下限') return `Unity运行时.设可配置关节限制(${target}, 1, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角X上限') return `Unity运行时.取可配置关节限制(${target}, 2)`
-      if (this.unity && e.callee.name === '设角X上限') return `Unity运行时.设可配置关节限制(${target}, 2, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角Y限制') return `Unity运行时.取可配置关节限制(${target}, 3)`
-      if (this.unity && e.callee.name === '设角Y限制') return `Unity运行时.设可配置关节限制(${target}, 3, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取角Z限制') return `Unity运行时.取可配置关节限制(${target}, 4)`
-      if (this.unity && e.callee.name === '设角Z限制') return `Unity运行时.设可配置关节限制(${target}, 4, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取目标位置') return `${target}.targetPosition`
-      if (this.unity && e.callee.name === '设目标位置') return `${target}.targetPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取目标旋转') return `${target}.targetRotation`
-      if (this.unity && e.callee.name === '设目标旋转') return `${target}.targetRotation = ${args[0]}`
-      if (this.unity && e.callee.name === '取次要轴') return `${target}.secondaryAxis`
-      if (this.unity && e.callee.name === '设次要轴') return `${target}.secondaryAxis = ${args[0]}`
-      if (this.unity && e.callee.name === '取在世界空间配置') return `${target}.configuredInWorldSpace`
-      if (this.unity && e.callee.name === '设在世界空间配置') return `${target}.configuredInWorldSpace = ${args[0]}`
-      if (this.unity && e.callee.name === '取交换刚体') return `${target}.swapBodies`
-      if (this.unity && e.callee.name === '设交换刚体') return `${target}.swapBodies = ${args[0]}`
-      if (this.unity && e.callee.name === '取角X驱动') return `Unity运行时.取可配置关节驱动(${target}, 0)`
-      if (this.unity && e.callee.name === '设角X驱动') return `Unity运行时.设可配置关节驱动(${target}, 0, ${args[0]})`
-      if (this.unity && e.callee.name === '取角YZ驱动') return `Unity运行时.取可配置关节驱动(${target}, 1)`
-      if (this.unity && e.callee.name === '设角YZ驱动') return `Unity运行时.设可配置关节驱动(${target}, 1, ${args[0]})`
-      if (this.unity && e.callee.name === '取球面驱动') return `Unity运行时.取可配置关节驱动(${target}, 2)`
-      if (this.unity && e.callee.name === '设球面驱动') return `Unity运行时.设可配置关节驱动(${target}, 2, ${args[0]})`
-      if (this.unity && e.callee.name === '取旋转驱动模式') return `${target}.rotationDriveMode`
-      if (this.unity && e.callee.name === '设旋转驱动模式') return `${target}.rotationDriveMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取连接刚体2D') return `${target}.connectedBody`
-      if (this.unity && e.callee.name === '设连接刚体2D') return `${target}.connectedBody = ${args[0]}`
-      if (this.unity && e.callee.name === '取连接锚点2D') return `${target}.connectedAnchor`
-      if (this.unity && e.callee.name === '设连接锚点2D') return `${target}.connectedAnchor = ${args[0]}`
-      if (this.unity && e.callee.name === '取启用碰撞') return `${target}.enableCollision`
-      if (this.unity && e.callee.name === '设启用碰撞') return `${target}.enableCollision = ${args[0]}`
-      if (this.unity && e.callee.name === '取关节距离') return `${target}.distance`
-      if (this.unity && e.callee.name === '设关节距离') return `${target}.distance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取仅最大距离') return `${target}.maxDistanceOnly`
-      if (this.unity && e.callee.name === '设仅最大距离') return `${target}.maxDistanceOnly = ${args[0]}`
-      if (this.unity && e.callee.name === '取弹簧频率') return `${target}.frequency`
-      if (this.unity && e.callee.name === '设弹簧频率') return `${target}.frequency = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取弹簧阻尼比') return `${target}.dampingRatio`
-      if (this.unity && e.callee.name === '设弹簧阻尼比') return `${target}.dampingRatio = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取自动配置距离') return `${target}.autoConfigureDistance`
-      if (this.unity && e.callee.name === '设自动配置距离') return `${target}.autoConfigureDistance = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用限制2D') return `${target}.useLimits`
-      if (this.unity && e.callee.name === '设使用限制2D') return `${target}.useLimits = ${args[0]}`
-      if (this.unity && e.callee.name === '取限制2D最小') return `Unity运行时.取关节限制2D(${target}, 0)`
-      if (this.unity && e.callee.name === '设限制2D最小') return `Unity运行时.设关节限制2D(${target}, 0, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取限制2D最大') return `Unity运行时.取关节限制2D(${target}, 1)`
-      if (this.unity && e.callee.name === '设限制2D最大') return `Unity运行时.设关节限制2D(${target}, 1, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取使用马达2D') return `${target}.useMotor`
-      if (this.unity && e.callee.name === '设使用马达2D') return `${target}.useMotor = ${args[0]}`
-      if (this.unity && e.callee.name === '取马达2D速度') return `Unity运行时.取关节马达2D(${target}, 0)`
-      if (this.unity && e.callee.name === '设马达2D速度') return `Unity运行时.设关节马达2D(${target}, 0, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取马达2D最大扭矩') return `Unity运行时.取关节马达2D(${target}, 1)`
-      if (this.unity && e.callee.name === '设马达2D最大扭矩') return `Unity运行时.设关节马达2D(${target}, 1, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取关节角度2D') return `${target}.jointAngle`
-      if (this.unity && e.callee.name === '取关节平移2D') return `${target}.jointTranslation`
-      if (this.unity && e.callee.name === '取关节速度2D') return `${target}.jointSpeed`
-      if (this.unity && e.callee.name === '取参考角度2D') return `${target}.referenceAngle`
-      if (this.unity && e.callee.name === '设参考角度2D') return `${target}.referenceAngle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取使用弹簧2D') return `${target}.useSpring`
-      if (this.unity && e.callee.name === '设使用弹簧2D') return `${target}.useSpring = ${args[0]}`
-      if (this.unity && e.callee.name === '取角度2D') return `${target}.angle`
-      if (this.unity && e.callee.name === '设角度2D') return `${target}.angle = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取自动配置角度2D') return `${target}.autoConfigureAngle`
-      if (this.unity && e.callee.name === '设自动配置角度2D') return `${target}.autoConfigureAngle = ${args[0]}`
-      if (this.unity && e.callee.name === '取马达扭矩2D') return `${target}.GetMotorTorque((float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取悬挂2D阻尼') return `Unity运行时.取车轮悬挂2D(${target}, 0)`
-      if (this.unity && e.callee.name === '设悬挂2D阻尼') return `Unity运行时.设车轮悬挂2D(${target}, 0, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取悬挂2D频率') return `Unity运行时.取车轮悬挂2D(${target}, 1)`
-      if (this.unity && e.callee.name === '设悬挂2D频率') return `Unity运行时.设车轮悬挂2D(${target}, 1, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取悬挂2D角度') return `Unity运行时.取车轮悬挂2D(${target}, 2)`
-      if (this.unity && e.callee.name === '设悬挂2D角度') return `Unity运行时.设车轮悬挂2D(${target}, 2, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取固定阻尼2D') return `Unity运行时.取固定关节2D(${target}, 0)`
-      if (this.unity && e.callee.name === '设固定阻尼2D') return `Unity运行时.设固定关节2D(${target}, 0, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取固定频率2D') return `Unity运行时.取固定关节2D(${target}, 1)`
-      if (this.unity && e.callee.name === '设固定频率2D') return `Unity运行时.设固定关节2D(${target}, 1, (float)(${args[0]}))`
-      if (this.unity && e.callee.name === '取盒子尺寸') return `${target}.size`
-      if (this.unity && e.callee.name === '设盒子尺寸') return `${target}.size = ${args[0]}`
-      if (this.unity && e.callee.name === '取盒子中心') return `${target}.center`
-      if (this.unity && e.callee.name === '设盒子中心') return `${target}.center = ${args[0]}`
-      if (this.unity && e.callee.name === '取尺寸') return `${target}.sizeDelta`
-      if (this.unity && e.callee.name === '设尺寸') return `${target}.sizeDelta = ${args[0]}`
-      if (this.unity && e.callee.name === '取锚定位置') return `${target}.anchoredPosition`
-      if (this.unity && e.callee.name === '设锚定位置') return `${target}.anchoredPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取锚点最小') return `${target}.anchorMin`
-      if (this.unity && e.callee.name === '设锚点最小') return `${target}.anchorMin = ${args[0]}`
-      if (this.unity && e.callee.name === '取锚点最大') return `${target}.anchorMax`
-      if (this.unity && e.callee.name === '设锚点最大') return `${target}.anchorMax = ${args[0]}`
-      if (this.unity && e.callee.name === '取轴心') return `${target}.pivot`
-      if (this.unity && e.callee.name === '设轴心') return `${target}.pivot = ${args[0]}`
-      if (this.unity && e.callee.name === '取偏移最小') return `${target}.offsetMin`
-      if (this.unity && e.callee.name === '设偏移最小') return `${target}.offsetMin = ${args[0]}`
-      if (this.unity && e.callee.name === '取偏移最大') return `${target}.offsetMax`
-      if (this.unity && e.callee.name === '设偏移最大') return `${target}.offsetMax = ${args[0]}`
-      if (this.unity && e.callee.name === '设锚定位置') return `${target}.anchoredPosition = ${args[0]}`
-      if (this.unity && e.callee.name === '取可见') return `${target}.isVisible`
-      if (this.unity && e.callee.name === '取动态遮挡') return `${target}.allowOcclusionWhenDynamic`
-      if (this.unity && e.callee.name === '设动态遮挡') return `${target}.allowOcclusionWhenDynamic = ${args[0]}`
-      if (this.unity && e.callee.name === '取排序层') return `${target}.sortingOrder`
-      if (this.unity && e.callee.name === '设排序层') return `${target}.sortingOrder = ${args[0]}`
-      if (this.unity && e.callee.name === '取排序层名称') return `${target}.sortingLayerName`
-      if (this.unity && e.callee.name === '设排序层名称') return `${target}.sortingLayerName = ${args[0]}`
-      if (this.unity && e.callee.name === '取排序层ID') return `${target}.sortingLayerID`
-      if (this.unity && e.callee.name === '设排序层ID') return `${target}.sortingLayerID = ${args[0]}`
-      if (this.unity && e.callee.name === '取遮罩交互') return `${target}.maskInteraction`
-      if (this.unity && e.callee.name === '设遮罩交互') return `${target}.maskInteraction = ${args[0]}`
-      if (this.unity && e.callee.name === '取覆盖排序') return `${target}.overrideSorting`
-      if (this.unity && e.callee.name === '设覆盖排序') return `${target}.overrideSorting = ${args[0]}`
-      if (this.unity && e.callee.name === '取根画布') return `${target}.rootCanvas`
-      if (this.unity && e.callee.name === '取像素完美') return `${target}.pixelPerfect`
-      if (this.unity && e.callee.name === '设像素完美') return `${target}.pixelPerfect = ${args[0]}`
-      if (this.unity && e.callee.name === '取渲染模式') return `${target}.renderMode`
-      if (this.unity && e.callee.name === '设渲染模式') return `${target}.renderMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取世界相机') return `${target}.worldCamera`
-      if (this.unity && e.callee.name === '设世界相机') return `${target}.worldCamera = ${args[0]}`
-      if (this.unity && e.callee.name === '取平面距离') return `${target}.planeDistance`
-      if (this.unity && e.callee.name === '取画布目标显示') return `${target}.targetDisplay`
-      if (this.unity && e.callee.name === '设平面距离') return `${target}.planeDistance = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设画布目标显示') return `${target}.targetDisplay = ${args[0]}`
-      if (this.unity && e.callee.name === '取忽略反转图形') return `${target}.ignoreReversedGraphics`
-      if (this.unity && e.callee.name === '取阻挡遮罩') return `${target}.blockingMask`
-      if (this.unity && e.callee.name === '设忽略反转图形') return `${target}.ignoreReversedGraphics = ${args[0]}`
-      if (this.unity && e.callee.name === '设阻挡遮罩') return `${target}.blockingMask = ${args[0]}`
-      if (this.unity && e.callee.name === '取阻挡对象') return `${target}.blockingObjects`
-      if (this.unity && e.callee.name === '设阻挡对象') return `${target}.blockingObjects = ${args[0]}`
-      if (this.unity && e.callee.name === '取缩放模式') return `${target}.uiScaleMode`
-      if (this.unity && e.callee.name === '设缩放模式') return `${target}.uiScaleMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取缩放因子') return `${target}.scaleFactor`
-      if (this.unity && e.callee.name === '设缩放因子') return `${target}.scaleFactor = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取参考分辨率') return `${target}.referenceResolution`
-      if (this.unity && e.callee.name === '设参考分辨率') return `${target}.referenceResolution = ${args[0]}`
-      if (this.unity && e.callee.name === '取屏幕匹配模式') return `${target}.screenMatchMode`
-      if (this.unity && e.callee.name === '设屏幕匹配模式') return `${target}.screenMatchMode = ${args[0]}`
-      if (this.unity && e.callee.name === '取匹配宽高比') return `${target}.matchWidthOrHeight`
-      if (this.unity && e.callee.name === '设匹配宽高比') return `${target}.matchWidthOrHeight = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取参考像素每单位') return `${target}.referencePixelsPerUnit`
-      if (this.unity && e.callee.name === '取动态像素每单位') return `${target}.dynamicPixelsPerUnit`
-      if (this.unity && e.callee.name === '设参考像素每单位') return `${target}.referencePixelsPerUnit = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '设动态像素每单位') return `${target}.dynamicPixelsPerUnit = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最小宽度') return `${target}.minWidth`
-      if (this.unity && e.callee.name === '设最小宽度') return `${target}.minWidth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取最小高度') return `${target}.minHeight`
-      if (this.unity && e.callee.name === '设最小高度') return `${target}.minHeight = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取首选宽度') return `${target}.preferredWidth`
-      if (this.unity && e.callee.name === '设首选宽度') return `${target}.preferredWidth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取首选高度') return `${target}.preferredHeight`
-      if (this.unity && e.callee.name === '设首选高度') return `${target}.preferredHeight = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取灵活宽度') return `${target}.flexibleWidth`
-      if (this.unity && e.callee.name === '设灵活宽度') return `${target}.flexibleWidth = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取灵活高度') return `${target}.flexibleHeight`
-      if (this.unity && e.callee.name === '设灵活高度') return `${target}.flexibleHeight = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取忽略布局') return `${target}.ignoreLayout`
-      if (this.unity && e.callee.name === '设忽略布局') return `${target}.ignoreLayout = ${args[0]}`
-      if (this.unity && e.callee.name === '取起始角') return `${target}.startCorner`
-      if (this.unity && e.callee.name === '设起始角') return `${target}.startCorner = ${args[0]}`
-      if (this.unity && e.callee.name === '取起始轴') return `${target}.startAxis`
-      if (this.unity && e.callee.name === '设起始轴') return `${target}.startAxis = ${args[0]}`
-      if (this.unity && e.callee.name === '取单元格大小') return `${target}.cellSize`
-      if (this.unity && e.callee.name === '设单元格大小') return `${target}.cellSize = ${args[0]}`
-      if (this.unity && e.callee.name === '取单元格间距') return `${target}.cellGap`
-      if (this.unity && e.callee.name === '设单元格间距') return `${target}.cellGap = ${args[0]}`
-      if (this.unity && e.callee.name === '取单元格布局') return `${target}.cellLayout`
-      if (this.unity && e.callee.name === '设单元格布局') return `${target}.cellLayout = ${args[0]}`
-      if (this.unity && e.callee.name === '取单元格透视') return `${target}.cellSwizzle`
-      if (this.unity && e.callee.name === '设单元格透视') return `${target}.cellSwizzle = ${args[0]}`
-      if (this.unity && e.callee.name === '世界转单元格') return `${target}.WorldToCell(${args[0]})`
-      if (this.unity && e.callee.name === '单元格转世界') return `${target}.CellToWorld(${args[0]})`
-      if (this.unity && e.callee.name === '取单元格中心世界') return `${target}.GetCellCenterWorld(${args[0]})`
-      if (this.unity && e.callee.name === '取瓦片') return `${target}.GetTile(${args[0]})`
-      if (this.unity && e.callee.name === '设瓦片') return `${target}.SetTile(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '取瓦片颜色') return `${target}.GetColor(${args[0]})`
-      if (this.unity && e.callee.name === '设瓦片颜色') return `${target}.SetColor(${args[0]}, ${args[1]})`
-      if (this.unity && e.callee.name === '清除所有瓦片') return `${target}.ClearAllTiles()`
-      if (this.unity && e.callee.name === '刷新所有瓦片') return `${target}.RefreshAllTiles()`
-      if (this.unity && e.callee.name === '刷新瓦片') return `${target}.RefreshTile(${args[0]})`
-      if (this.unity && e.callee.name === '压缩瓦片边界') return `${target}.CompressBounds()`
-      if (this.unity && e.callee.name === '取瓦片锚点') return `${target}.tileAnchor`
-      if (this.unity && e.callee.name === '设瓦片锚点') return `${target}.tileAnchor = ${args[0]}`
-      if (this.unity && e.callee.name === '取瓦片方向') return `${target}.orientation`
-      if (this.unity && e.callee.name === '设瓦片方向') return `${target}.orientation = ${args[0]}`
-      if (this.unity && e.callee.name === '取瓦片渲染模式') return `${target}.mode`
-      if (this.unity && e.callee.name === '设瓦片渲染模式') return `${target}.mode = ${args[0]}`
-      if (this.unity && e.callee.name === '取使用Delaunay网格') return `${target}.useDelaunayMesh`
-      if (this.unity && e.callee.name === '设使用Delaunay网格') return `${target}.useDelaunayMesh = ${args[0]}`
-      if (this.unity && e.callee.name === '取最大瓦片变化数') return `${target}.maximumTileChangeCount`
-      if (this.unity && e.callee.name === '设最大瓦片变化数') return `${target}.maximumTileChangeCount = (uint)(${args[0]})`
-      if (this.unity && e.callee.name === '取挤出因子') return `${target}.extrusionFactor`
-      if (this.unity && e.callee.name === '设挤出因子') return `${target}.extrusionFactor = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取间距') return `${target}.spacing`
-      if (this.unity && e.callee.name === '设间距') return `${target}.spacing = ${args[0]}`
-      if (this.unity && e.callee.name === '取网格约束') return `${target}.constraint`
-      if (this.unity && e.callee.name === '设网格约束') return `${target}.constraint = ${args[0]}`
-      if (this.unity && e.callee.name === '取约束列数') return `${target}.constraintCount`
-      if (this.unity && e.callee.name === '设约束列数') return `${target}.constraintCount = ${args[0]}`
-      if (this.unity && e.callee.name === '取子间距') return `${target}.spacing`
-      if (this.unity && e.callee.name === '设子间距') return `${target}.spacing = (float)(${args[0]})`
-      if (this.unity && e.callee.name === '取子对齐') return `${target}.childAlignment`
-      if (this.unity && e.callee.name === '设子对齐') return `${target}.childAlignment = ${args[0]}`
-      if (this.unity && e.callee.name === '取控制子宽') return `${target}.childControlWidth`
-      if (this.unity && e.callee.name === '设控制子宽') return `${target}.childControlWidth = ${args[0]}`
-      if (this.unity && e.callee.name === '取控制子高') return `${target}.childControlHeight`
-      if (this.unity && e.callee.name === '设控制子高') return `${target}.childControlHeight = ${args[0]}`
-      if (this.unity && e.callee.name === '取扩展子宽') return `${target}.childForceExpandWidth`
-      if (this.unity && e.callee.name === '设扩展子宽') return `${target}.childForceExpandWidth = ${args[0]}`
-      if (this.unity && e.callee.name === '取扩展子高') return `${target}.childForceExpandHeight`
-      if (this.unity && e.callee.name === '设扩展子高') return `${target}.childForceExpandHeight = ${args[0]}`
-      if (this.unity && e.callee.name === '取水平适配') return `${target}.horizontalFit`
-      if (this.unity && e.callee.name === '设水平适配') return `${target}.horizontalFit = ${args[0]}`
-      if (this.unity && e.callee.name === '取垂直适配') return `${target}.verticalFit`
-      if (this.unity && e.callee.name === '设垂直适配') return `${target}.verticalFit = ${args[0]}`
-      return this.emitMemberCall(e.callee, target, args, typedArgs)
+      return this.emitMemberCall(e.callee, target, args, this.memberName(e.callee.name))
     }
     return `${this.expr(e.callee)}(${args.join(', ')})`
   }
 
-  private emitMemberCall(callee: Extract<Expr, { kind: 'member' }>, target: string, args: string[],
-    typedArgs: (types: TypeRef[]) => string[]): string {
-    let owner = this.exprType(callee.target)
-    if (owner === undefined && callee.target.kind === 'name' && this.typeKind.has(callee.target.name)) {
-      owner = callee.target.name
-    }
-    const signatures = owner === undefined ? undefined : this.methodParams.get(owner)?.get(callee.name)
-    const signature = signatures?.find((parameters) => parameters.length === args.length)
-    if (signature !== undefined) args = typedArgs(signature)
-    const name = callee.csayMethod ? callee.name : this.memberName(callee.name)
+  private emitMemberCall(callee: Extract<Expr, { kind: 'member' }>, target: string, args: string[], name: string, ret?: TypeRef): string {
+    const contract = callee.boundMember?.interfaceType
+    if (contract) target = `((${this.resolveType(contract)})(${target}))`
     const raw = `${target}${callee.nullSafe === true ? '?.' : '.'}${name}(${args.join(', ')})`
-    return callee.nullSafe === true ? this.nullSafe(raw, callee.name) : raw
+    return callee.nullSafe === true ? this.nullSafe(raw, callee.name, ret) : raw
   }
 
   private builtin(name: string, args: string[], argExprs?: Expr[], rendered?: string[]): string | null {
     if (ERRORS[name] !== undefined) return `new ${ERRORS[name]}(${args.join(', ')})`
     switch (name) {
-      case '打印':
-        if (this.unity) return args.length === 0 ? 'UnityEngine.Debug.Log("")' : `UnityEngine.Debug.Log(Csay运行时.显示(${args[0]}))`
-        return args.length === 0 ? 'Console.WriteLine()' : `Console.WriteLine(Csay运行时.显示(${args[0]}))`
+      case '打印': {
+        const line = args.map(arg => `Csay运行时.显示(${arg})`).join(' + " " + ')
+        return this.unity ? `UnityEngine.Debug.Log(${line || '""'})` : `Console.WriteLine(${line})`
+      }
 
       case '断言':
         return `Csay运行时.断言(${args.join(', ')})`
+      case '输入':
       case '询问':
-        return `Csay运行时.询问(${args[0]})`
+        return `Csay运行时.询问(${args.join(', ')})`
       case '格式化':
         return `Csay运行时.格式化(${args[0]}, ${args[1]})`
       case '文本长度':
@@ -5688,13 +4877,13 @@ export class CSharpGen {
       case '反正切2':
         return `Math.Atan2(${args[0]}, ${args[1]})`
       case '向下取整':
-        if (this.exprType(argExprs?.[0]) === 'Csay十进制') return `Csay十进制.向下取整(${args[0]})`
+        if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.向下取整(${args[0]})`
         return `Math.Floor(${args[0]})`
       case '向上取整':
-        if (this.exprType(argExprs?.[0]) === 'Csay十进制') return `Csay十进制.向上取整(${args[0]})`
+        if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.向上取整(${args[0]})`
         return `Math.Ceiling(${args[0]})`
       case '截断':
-        if (this.exprType(argExprs?.[0]) === 'Csay十进制') return `Csay十进制.截断(${args[0]})`
+        if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.截断(${args[0]})`
         return `Math.Truncate(${args[0]})`
       case '符号':
         if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.符号(${this.arg(argExprs[0], 'Csay十进制', rendered?.[0])})`
@@ -5712,7 +4901,7 @@ export class CSharpGen {
       case '圆周率':
         return 'Math.PI'
       case '四舍五入':
-        if (this.exprType(argExprs?.[0]) === 'Csay十进制') return `Csay十进制.四舍五入(${args[0]})`
+        if (argExprs && this.exprType(argExprs[0]) === 'Csay十进制') return `Csay十进制.四舍五入(${args[0]})`
         return `(int)Math.Round((double)(${args[0]}), MidpointRounding.AwayFromZero)`
       case '随机':
         return this.unity ? 'UnityEngine.Random.value' : '随机运行时.随机小数()'
@@ -5735,8 +4924,8 @@ export class CSharpGen {
       }
       case 'JSON解析':
         return `Csay运行时.JSON解析(${args[0]})`
-      case 'JSON取值':
-        return `Csay运行时.JSON取值(${args[0]}, ${args[1]})`
+      case 'JSON取值': case 'JSON取原文':
+        return `Csay运行时.${name}(${args[0]}, ${args[1]})`
       case 'JSON设置':
         return `Csay运行时.JSON设置(${args[0]}, ${args[1]}, ${args[2]})`
       case '正则匹配':
@@ -6672,10 +5861,8 @@ export class CSharpGen {
         return this.unity ? `Input.gyro.enabled = ${args[0]}` : null
       case '取陀螺仪姿态':
         return this.unity ? 'Input.gyro.attitude' : null
-      case '输入':
-        return 'Console.ReadLine()'
       case '命令行参数':
-        return 'new List<string>(Environment.GetCommandLineArgs())'
+        return 'Csay运行时.命令行参数()'
       case '回收':
         return 'GC.Collect()'
       case '内存字节数':
@@ -6683,10 +5870,14 @@ export class CSharpGen {
       case '内存块数':
         return '(int)(GC.GetTotalMemory(false) / 1024)'
       case '退出':
-        return `Environment.Exit(${args[0]})`
+        return `Environment.Exit(${args[0] ?? '0'})`
       default:
         return null
     }
+  }
+
+  private memberType(member: Extract<Expr, { kind: 'member' }>): TypeRef | undefined {
+    return member.csayType ?? member.unityAlias?.type ?? this.memberTypes.get(member.name)
   }
 
   /** Csay 的 ?. 返回结果类型的默认值，而 C# 返回 null，需要补默认值。 */
@@ -6722,7 +5913,7 @@ export class CSharpGen {
 
   private arrayElemType(first: Expr): string | null {
     switch (first.kind) {
-      case 'int': return 'int'
+      case 'int': return PRIM[integerLiteralType(first.text) ?? '整数']
       case 'float': return 'double'
       case 'string': return 'string'
       case 'char': return 'char'
@@ -6732,7 +5923,7 @@ export class CSharpGen {
         const inner = first.elems.length > 0 ? this.arrayElemType(first.elems[0]) : null
         return inner === null ? null : `List<${inner}>`
       }
-      default: return null
+      default: return this.exprType(first) ?? null
     }
   }
 
@@ -6743,20 +5934,6 @@ export class CSharpGen {
       return inner === null ? null : `${inner}.${target.name}`
     }
     return null
-  }
-
-  private collectExprNames(node: unknown, out: Set<string>): void {
-    if (node === null || typeof node !== 'object') return
-    if (Array.isArray(node)) {
-      for (const item of node) this.collectExprNames(item, out)
-      return
-    }
-    const rec = node as Record<string, unknown>
-    if (rec.kind === 'name' && typeof rec.name === 'string') out.add(rec.name)
-    for (const [key, value] of Object.entries(rec)) {
-      if (key === 'line' || key === 'col' || key === 'type') continue
-      this.collectExprNames(value, out)
-    }
   }
 
   private exprType(target: Expr): string | undefined {
@@ -6772,14 +5949,57 @@ export class CSharpGen {
     return inferred
   }
 
+  // 取表或条目的两个泛型实参，跳过嵌套泛型里的逗号。
+  private mapPart(type: string, key = false): string | undefined {
+    const inner = type.slice(type.indexOf('<') + 1, -1)
+    let depth = 0
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '<') depth++
+      else if (inner[i] === '>') depth--
+      else if (inner[i] === ',' && depth === 0) return (key ? inner.slice(0, i) : inner.slice(i + 1)).trim()
+    }
+  }
+
   private inferExprType(target: Expr): string | undefined {
-    if (target.kind === 'int') return 'long'
+    if (target.kind === 'value') return this.setterType
+    if ((target.kind === 'member' || target.kind === 'name') && target.boundMember)
+      return this.resolveType(target.boundMember.type)
+    if (target.kind === 'call' && (target.callee.kind === 'member' || target.callee.kind === 'name') && target.callee.boundMember)
+      return this.resolveType(target.callee.boundMember.type)
+    if ((target.kind === 'binary' || target.kind === 'assign') && target.uint64)
+      return ['==', '!=', '<', '<=', '>', '>='].includes(target.op) ? 'bool' : 'ulong'
+    if ((target.kind === 'binary' || target.kind === 'assign') && target.textConcat) return 'string'
+    if (target.kind === 'unary' && target.op === '等待') {
+      const type = this.exprType(target.operand)
+      return type?.startsWith('global::System.Threading.Tasks.Task<') ? type.slice(type.indexOf('<') + 1, -1) : undefined
+    }
+    if (target.kind === 'int') return PRIM[integerLiteralType(target.text) ?? '整数']
     if (target.kind === 'float') return 'double'
+    if (target.kind === 'string') return 'string'
     let type: TypeRef | undefined
+    if (target.kind === 'name' && this.iterationTypes.has(target.name)) return this.iterationTypes.get(target.name)
     if (target.kind === 'name') type = this.localTypes.get(target.name) ?? this.memberTypes.get(target.name)
-    else if (target.kind === 'member') type = target.unityAlias?.type ?? this.memberTypes.get(target.name)
-    else if (target.kind === 'call') {
+    else if (target.kind === 'member') {
+      if (target.name === '键' || target.name === '值') {
+        const owner = this.exprType(target.target)
+        if (owner?.startsWith('Csay运行时.表条目<')) return this.mapPart(owner, target.name === '键')
+      }
+      type = this.memberType(target)
+    } else if (target.kind === 'call') {
+      if (target.methodOwner && target.overload !== undefined && (target.callee.kind === 'member' || target.callee.kind === 'name')) {
+        const method = this.methodSignatures(target.methodOwner, target.callee.name)?.[target.overload]
+        if (method) return this.resolveType(method.ret)
+      }
       if (target.callee.kind === 'member') {
+        if (target.callee.name === '条目' || target.callee.name === '取值') {
+          const map = this.exprType(target.callee.target)
+          if (map?.startsWith('Dictionary<')) return target.callee.name === '条目'
+            ? `List<Csay运行时.表条目${map.slice('Dictionary'.length)}>` : this.mapPart(map)
+        }
+        if (target.callee.name === '切片') {
+          const source = this.exprType(target.callee.target)
+          if (source?.startsWith('List<')) return source
+        }
         if (target.textQuery) return target.callee.name === '截取' ? 'string' : 'bool'
         if (target.listQuery) {
           const output = target.typeArgs?.[0] === undefined ? undefined : this.resolveType(target.typeArgs[0])
@@ -6795,7 +6015,7 @@ export class CSharpGen {
           }
           return 'bool'
         }
-        type = target.callee.unityAlias?.type ?? this.memberTypes.get(target.callee.name)
+        type = this.memberType(target.callee)
       }
       else if (target.callee.kind === 'name') {
         const callable = this.localTypes.get(target.callee.name) ?? this.memberTypes.get(target.callee.name)
@@ -6803,8 +6023,29 @@ export class CSharpGen {
           const signature = builtinCallable(callable, this.typeKind.has(callable.name))
           if (signature) return this.resolveType(signature.ret)
         }
-        const generic = this.genericFunctionReturns.get(target.callee.name)
-        if (generic !== undefined) return this.resolveType(generic)
+        const name = target.callee.name
+        const signatures = this.functions.get(name)
+        const ret = signatures?.[target.overload ?? 0]?.ret
+        if (ret && (target.overload !== undefined || signatures?.length === 1)) return this.resolveType(ret)
+        if (!callable && !signatures && target.overload === undefined) {
+          const task = 'global::System.Threading.Tasks.Task'
+          if (name === '延时' || name === '让出') return task
+          if (name === '限时等待' && target.args.length) return this.exprType(target.args[0])
+          if (name === 'JSON解析') return 'Dictionary<string, string>'
+          if (name === '命令行参数') return 'List<string>'
+          if (name === '输入' || name === '询问') return 'string'
+          if (name === 'JSON字符串' || name === 'JSON取值' || name === 'JSON取原文' || name === 'JSON序列化' || name === 'JSON设置') return 'string'
+          if ((name === '全部完成' || name === '任一完成') && target.args.length === 1) {
+            let arg = target.args[0]
+            while (arg.kind === 'paren') arg = arg.expr
+            const element = arg.kind === 'array' ? (arg.elems.length ? this.exprType(arg.elems[0]) : undefined)
+              : this.exprType(arg)?.slice(5, -1)
+            if (element?.startsWith(task)) {
+              if (name === '任一完成') return `${task}<${element}>`
+              return element === task ? task : `${task}<List${element.slice(task.length)}>`
+            }
+          }
+        }
         if (target.callee.name === '取可空值' && target.args[0] !== undefined) {
           return this.exprType(target.args[0])?.replace(/\?$/, '')
         }
@@ -6814,18 +6055,14 @@ export class CSharpGen {
         type = this.memberTypes.get(target.callee.name)
       }
     } else if (target.kind === 'index') {
+      if (target.sequence === 'text') return 'string'
       const container = this.exprType(target.target)
       if (container?.startsWith('List<')) return container.slice(5, -1)
-      if (container?.startsWith('Dictionary<')) {
-        const inner = container.slice(11, -1)
-        let depth = 0
-        for (let i = 0; i < inner.length; i++) {
-          if (inner[i] === '<') depth++
-          else if (inner[i] === '>') depth--
-          else if (inner[i] === ',' && depth === 0) return inner.slice(i + 1).trim()
-        }
-      }
+      if (container?.startsWith('Dictionary<')) return this.mapPart(container)
+      if (container === 'string') return 'string'
+      if (target.target.kind === 'array') return this.listElement(target.target)
     } else if (target.kind === 'binary') {
+      if (target.op === '是') return 'bool'
       const l = this.exprType(target.left)
       const r = this.exprType(target.right)
       if (target.op === '??' && l?.endsWith('?')) {
@@ -6846,14 +6083,21 @@ export class CSharpGen {
     return this.exprType(target)
   }
 
-  private listQueryElement(target: Expr, callback: Expr, paramIndex = 0): string | undefined {
+  private listElement(target: Expr): string | undefined {
+    while (target.kind === 'paren') target = target.expr
+    if (target.kind === 'array' && target.elems.length) return this.arrayElemType(target.elems[0]) ?? undefined
     const source = target.kind === 'new' ? this.resolveType(target.type) : this.collectionType(target)
-    if (source?.startsWith('List<')) return source.slice(5, -1)
+    return source?.startsWith('List<') ? source.slice(5, -1) : undefined
+  }
+
+  private listQueryElement(target: Expr, callback: Expr, paramIndex = 0): string | undefined {
+    const element = this.listElement(target)
+    if (element !== undefined) return element
     while (callback.kind === 'paren') callback = callback.expr
     if (callback.kind === 'lambda') return this.resolveType(callback.params[paramIndex].type)
     if (callback.kind === 'name') {
-      const param = this.funcParams.get(callback.name)?.[0]?.[paramIndex]
-      return param === undefined ? undefined : this.resolveType(param)
+      const param = this.functions.get(callback.name)?.[0]?.params[paramIndex]
+      return param === undefined ? undefined : this.resolveType(param.type)
     }
     return undefined
   }

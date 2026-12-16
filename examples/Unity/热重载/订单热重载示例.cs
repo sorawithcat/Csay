@@ -5,13 +5,14 @@ using UnityEngine;
 public sealed class 订单热重载示例 : MonoBehaviour
 {
     private CsayHotScript rules;
+    private System.Func<int, int, int> price;
     private int quantity = 3;
     private string result = "点击结算";
 
     private void Awake()
     {
         rules = GetComponent<CsayHotScript>();
-        rules.Require("应付金额", CsayHotType.Int, CsayHotType.Int, CsayHotType.Int);
+        price = rules.Bind<int, int, int>("应付金额");
     }
 
     private void OnGUI()
@@ -21,14 +22,14 @@ public sealed class 订单热重载示例 : MonoBehaviour
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("少一件") && quantity > 0) quantity--;
         if (GUILayout.Button("多一件")) quantity++;
-        GUI.enabled = rules.IsReady;
+        var enabledBefore = GUI.enabled;
+        GUI.enabled = enabledBefore && rules.IsReady;
         if (GUILayout.Button("结算"))
         {
-            if (rules.TryInvoke("应付金额", out var value, out var error, 3000, quantity))
-                result = $"应付 {(int)value / 100m:0.00} 元";
-            else result = error;
+            try { result = $"应付 {price(3000, quantity) / 100m:0.00} 元"; }
+            catch (CsayHotExecutionException error) { result = error.Message; }
         }
-        GUI.enabled = true;
+        GUI.enabled = enabledBefore;
         GUILayout.EndHorizontal();
         GUILayout.Label(rules.IsReady ? result : "等待模块。可指定默认规则，或启动 Csay 监听。");
         if (rules.ModulePath != null) GUILayout.TextField(rules.ModulePath);

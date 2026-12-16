@@ -2,7 +2,10 @@
 //   node tools/editor.mjs [文件 | 文件夹] [--no-open]
 // 工作区文件树、多标签、新建/删除文件与文件夹、实时诊断、一键编译运行。零依赖，只用 node 内置模块。
 
-import { constants as fsConstants, createReadStream, createWriteStream, readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, readdirSync, statSync, rmSync, renameSync, copyFileSync, cpSync, watch } from 'node:fs'
+import { constants as fsConstants, createReadStream, createWriteStream, readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, readdirSync, statSync, rmSync, renameSync, copyFileSync, cpSync } from 'node:fs'
+import { diskEvents, diskMonitor, fileDiskStamp } from './editor-disk.mjs'
+import { projectPathKey } from '../src/project-paths.ts'
+import { startTiming } from '../src/timings.ts'
 import { copyFile, link, lstat as lstatFile, mkdtemp, rm, open as openFileForRead, readdir as readDirectory, readFile as readTextFile, stat as statFile } from 'node:fs/promises'
 import { pipeline } from 'node:stream/promises'
 import { execFile, spawn, spawnSync } from 'node:child_process'
@@ -13,6 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 const contentHash = (str) => createHash('sha1').update(String(str), 'utf8').digest('hex').slice(0, 16)
 import http from 'node:http'
 import { createHash, randomUUID } from 'node:crypto'
+import { replaceSourceFile } from './editor-source-file.mjs'
 import { findUnityAssetProject, findUnityProject, usesUnitySource } from './editor-workspace.mjs'
 import lexical from '../src/lexical-rules.cjs'
 import { readExternalEditorConfig, saveExternalEditorConfig } from './external-editor-config.mjs'
@@ -20,7 +24,7 @@ import { findExternalEditors, installExternalEditor, readExternalEditorExtension
 import { validateEditorRepairs } from './editor-repairs.mjs'
 import { closeDebugSessions, getDebugSession, startDebugSession } from './editor-debug.mjs'
 import { closeEditorRuns, getEditorRun, startEditorRun } from './editor-run.mjs'
-import { cleanFileName as cleanName, projectRelativePath, reservedOnWindows } from '../src/project-paths.ts'
+import { cleanFileName as cleanName, conflictingResource, projectFile, projectRelativePath, projectTarget, reservedOnWindows } from '../src/project-paths.ts'
 import { checkEditorRelease, installEditorRelease, supportsEditorRelease, waitForEditorRelease } from './editor-release.mjs'
 import { deleteTimelineVersion, getTimelineLimit, listTimeline, moveTimeline, prepareTimelineVersion, readTimelineVersion, renameTimelineVersion, setTimelineLimit } from './editor-timeline.mjs'
 import { defaultPort, editorPortOccupied, editorPortShared, editorPosition, editorUrl, fallbackPorts, findRunningEditor, openEditorUrl, readEditorStartupBuild, rememberEditor, reuseEditor } from './editor-startup.mjs'
@@ -29,7 +33,6 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const stateDirectory = process.env.CSAY_EDITOR_STATE_DIR || ROOT
 const BUILD = join(stateDirectory, 'build')
 const DIST = join(stateDirectory, 'dist')
-const PROJECT_FILE = '项目.csayproj'
 const editorExtensions = {
   vscode: ['Csay.VSCode.vsix', ['Csay.VSCode.vsix']],
   visualstudio: ['Csay.VisualStudio.vsix', ['VisualStudio', 'Csay.VisualStudio.vsix']],
@@ -51,15 +54,19 @@ function loadCompiler() {
     import('../src/loader.ts'),
     import('../src/checker.ts'),
     import('../src/semantics.ts'),
-    import('../src/printer.ts'),
-  ]).then(([parser, loader, checker, semantics, printer]) => ({
-    parse: parser.parse,
-    loadProgram: loader.loadProgram,
-    loadProgramSource: loader.loadProgramSource,
-    checkNames: checker.checkNames,
-    checkSemantics: semantics.checkSemantics,
-    printUnit: printer.printUnit,
-  }))
+    import('../src/source-cache.ts'),
+  ]).then(([parser, loader, checker, semantics, cache]) => {
+    const runDependencies = cache.createDependencyCache(256)
+    diskEvents.on('change', runDependencies.invalidate)
+    return {
+      parse: parser.parse,
+      loadProgram: loader.loadProgram,
+      loadProgramSource: loader.loadProgramSource,
+      checkNames: checker.checkNames,
+      checkSemantics: semantics.checkSemantics,
+      runDependencies,
+    }
+  })
   return compilerModules
 }
 
@@ -68,11 +75,15 @@ function loadSymbols() {
   symbolModules ??= Promise.all([
     import('./符号索引.mjs'),
     import('./改名.mjs'),
-  ]).then(([index, rename]) => {
+    import('./workspace-symbols.mjs'),
+  ]).then(([index, rename, symbols]) => {
     index.setIndexCache(join(BUILD, '符号索引.bin'))
+    diskEvents.on('change', symbols.invalidateSymbols)
     return {
       findDefinition: index.findDefinition,
-      findReferences: index.findReferences,
+      documentHighlights: index.documentHighlights,
+      findReferences: symbols.workspaceReferences,
+      searchSymbols: symbols.searchSymbols,
       loadProgramSources: index.loadProgramSources,
       renameWorkspaceSymbol: rename.renameSymbol,
     }
@@ -116,8 +127,34 @@ if (startArg) {
 const initialUnityProject = findUnityProject(WORKSPACE)
 if (initialUnityProject) WORKSPACE = initialUnityProject.assets
 const editorViews = new Set()
-const editorPages = new Set()
+const diskViews = new Set()
+let diskNotice
+const editorPages = new Map()
 const closedEditorPages = new Set()
+const editorPageId = /^[0-9a-f-]{36}$/
+
+function trackEditorPage(page, view) {
+  if (!background || closedEditorPages.has(page)) return
+  let state = editorPages.get(page)
+  if (!state) editorPages.set(page, state = {})
+  if (view) {
+    clearTimeout(state.timer)
+    state.timer = null
+    state.view = view
+    view.on('close', () => {
+      if (closingEditor || state.view !== view || editorPages.get(page) !== state) return
+      state.view = null
+      // 页面被强制关闭时可能没有 pagehide。预留 EventSource 重连时间。
+      state.timer = setTimeout(() => {
+        editorPages.delete(page)
+        scheduleEditorExit()
+      }, 12_000).unref()
+    })
+  } else if (state.timer) {
+    state.timer.refresh()
+  }
+  scheduleEditorExit()
+}
 const editorStartupGrace = 120_000
 let editorExitTimer
 let closingEditor = false
@@ -127,8 +164,15 @@ if (!existsSync(WORKSPACE)) {
   process.exit(1)
 }
 
+function validBreakpoint(item) {
+  if (Number.isSafeInteger(item)) return item > 0
+  return Number.isSafeInteger(item?.line) && item.line > 0 &&
+    ['condition', 'hitCondition', 'logMessage'].every(key => item[key] === undefined ||
+      (typeof item[key] === 'string' && item[key].length <= 1024))
+}
+
 function editorSourceOverride(buffers) {
-  const key = (path) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path)
+  const key = (path) => projectPathKey(resolve(path))
   const sources = new Map()
   for (const [path, text] of Object.entries(buffers ?? {})) {
     if (extname(path).toLowerCase() === '.csay' && typeof text === 'string') sources.set(key(path), text)
@@ -136,16 +180,8 @@ function editorSourceOverride(buffers) {
   return (path) => sources.get(key(path))
 }
 
-async function analyzeText(text, file, sourceOverride) {
-  const { loadProgramSource, parse, checkNames, checkSemantics } = await loadCompiler()
-  if (file) {
-    const unitySource = usesUnitySource(file)
-    const { diags, files } = loadProgramSource(file, text, { unity: unitySource, quickFixes: true, sourceOverride })
-    return { diags: validateEditorRepairs(diags, (path) => {
-      if (!path || relative(file, path) === '') return text
-      try { return sourceOverride?.(path) ?? readFileSync(path, 'utf8') } catch { return undefined }
-    }), files, unitySource }
-  }
+async function analyzeText(text) {
+  const { parse, checkNames, checkSemantics } = await loadCompiler()
   const parsed = parse(text, true, true)
   const diags = parsed.diags
   // 语法干净时才做名字检查，否则满屏噪音
@@ -245,15 +281,18 @@ async function buildAndRun(file, res, text, entryStat) {
   }
   const sources = new Map([[file, entrySource]])
   const inputs = new Map()
+  const { loadProgramSource, runDependencies } = await loadCompiler()
   function readSource(path) {
     if (!sources.has(path)) {
-      inputs.set(path, readRunDiskStamp(path))
-      sources.set(path, readFileSync(path, 'utf8'))
+      const { source, stat } = runDependencies.read(path)
+      inputs.set(path, runDiskStamp(stat))
+      sources.set(path, source)
     }
     return sources.get(path)
   }
-  const { loadProgramSource } = await loadCompiler()
-  const loaded = loadProgramSource(file, entrySource, { sourceOverride: readSource })
+  const loaded = loadProgramSource(file, entrySource, {
+    sourceOverride: readSource, parseDependency: runDependencies.parseDependency, parseEntry: runDependencies.parseEntry,
+  })
   const diags = loaded.diags.map((d) => ({ severity: d.severity, line: d.line, col: d.col, message: d.message, hint: d.hint ?? '', file: d.file ?? '', filePath: d.filePath ?? '' }))
   if (diags.some((d) => d.severity === 'error')) {
     return { ok: false, diags, output: '' }
@@ -375,7 +414,7 @@ function editorAssetPath(pathname) {
   }
   const name = decodeURIComponent(pathname.slice('/editor/'.length))
   if (!/^[\w.-]+\.(js|cjs|css)$/.test(name)) return
-  if (name === 'name-match.js' || name === 'lexical-rules.cjs') return join(ROOT, 'src', name)
+  if (name === 'name-match.js' || name === 'pinyin.js' || name === 'lexical-rules.cjs') return join(ROOT, 'src', name)
   return join(ROOT, 'tools', 'editor', name)
 }
 
@@ -383,7 +422,7 @@ function webAssetRevision(entry) {
   return [entry.dev, entry.ino, entry.mtimeNs, entry.ctimeNs, entry.size].join('-')
 }
 
-const editorAssetReference = /\b(?:src|href|data-name-match|data-unity-hints)="(\/(?:codemirror|editor)\/[^"?]+)"/g
+const editorAssetReference = /\b(?:src|href|data-name-match|data-unity-hints|data-pinyin|data-debug-expressions)="(\/(?:codemirror|editor)\/[^"?]+)"/g
 
 async function versionEditorAssets(html) {
   const urls = [...new Set(Array.from(html.matchAll(editorAssetReference), ([, pathname]) => pathname))]
@@ -544,10 +583,6 @@ const imageTypes = new Map(Object.entries({
 const binaryExtensions = /\.(?:pdf|png|jpe?g|gif|webp|bmp|ico|avif|heic|tiff?|mp[34]|wav|ogg|webm|exe|dll|bin|zip|7z|rar|gz|tgz|tar|docx?|xlsx?|pptx?|woff2?|ttf|otf|sqlite3?)$/i
 const legacyTextExtensions = /\.(?:txt|md|log|csv|tsv|ini|cfg|conf|bat|cmd|ps1|json|xml|ya?ml|html?|css|js|ts|py|c|h|cpp|cs)$/i
 
-function fileDiskStamp(entry) {
-  return entry?.isFile() ? `${entry.mtimeNs}:${entry.ctimeNs}:${entry.size}:${entry.ino}` : null
-}
-
 const searchSourceCacheLimit = 16 * 1024 * 1024
 const searchSourceCache = new Map()
 let searchSourceCacheSize = 0
@@ -613,107 +648,25 @@ async function* readSearchBatch(paths, buffers, res) {
   }
 }
 
-const diskWatchDirectories = new Map()
-const diskWatchRefresh = 6000
-const diskWatchIdle = 30_000
-
-function closeDiskWatch(directory, scope) {
-  if (diskWatchDirectories.get(directory) !== scope) return
-  diskWatchDirectories.delete(directory)
-  scope.watcher.close()
-}
-
-const diskWatchCleanup = setInterval(() => {
-  const now = performance.now()
-  for (const [directory, scope] of diskWatchDirectories) {
-    if (now - scope.lastUsed >= diskWatchIdle) {
-      closeDiskWatch(directory, scope)
-      continue
-    }
-    for (const [name, entry] of scope.files) {
-      if (now - entry.checkedAt >= diskWatchIdle) scope.files.delete(name)
-    }
-  }
-}, diskWatchIdle).unref()
-
-function watchDiskDirectory(directory, now) {
-  const active = diskWatchDirectories.get(directory)
-  if (active) return active
-  if (closingEditor || diskWatchDirectories.size >= 64) return
-  const files = new Map()
-  let watcher
-  try {
-    watcher = watch(directory, { persistent: false }, (event, name) => {
-      if (event === 'rename' || typeof name !== 'string') {
-        files.clear()
-      } else {
-        const ignoreCase = process.platform === 'win32'
-        const key = ignoreCase ? name.toLowerCase() : name
-        for (const file of files.keys()) {
-          const filename = basename(file)
-          if ((ignoreCase ? filename.toLowerCase() : filename) === key) files.delete(file)
-        }
+diskEvents.on('change', file => {
+  if (!diskNotice && (editorViews.size || diskViews.size)) {
+    // 只通知页面重新核对版本。文件路径和内容仍由各页面自己的会话请求决定。
+    diskNotice = setTimeout(() => {
+      diskNotice = undefined
+      for (const views of [editorViews, diskViews]) for (const view of views) {
+        if (!view.destroyed && !view.writableEnded && !view.writableNeedDrain) view.write('event: disk\ndata: 1\n\n')
       }
-    })
-  } catch {
-    return
+    }, 8)
   }
-  const scope = { files, watcher, lastUsed: now, nextRefreshSlot: 0 }
-  watcher.on('error', () => closeDiskWatch(directory, scope))
-  watcher.on('close', () => closeDiskWatch(directory, scope))
-  diskWatchDirectories.set(directory, scope)
-  return scope
-}
-
-async function readEditorDiskStamp(file, observation) {
-  try {
-    const options = { bigint: true }
-    let metadata = observation && !observation.linked ? await lstatFile(file, options) : await statFile(file, options)
-    if (observation && (metadata.isSymbolicLink() || metadata.nlink > 1n)) {
-      // 目标文件可以通过另一条路径修改，目录通知不足以判断它有没有变化。
-      observation.linked = true
-      if (metadata.isSymbolicLink()) metadata = await statFile(file, options)
-    }
-    return fileDiskStamp(metadata)
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null
-    return undefined
+  for (const [key, memo] of recentRunBuilds) {
+    if (memo.file === file || memo.inputs.has(file)) recentRunBuilds.delete(key)
   }
-}
-
-function observeEditorDiskStamp(file, active) {
-  if (active) return readEditorDiskStamp(file)
-  const now = performance.now()
-  const scope = watchDiskDirectory(dirname(file), now)
-  if (!scope) return readEditorDiskStamp(file)
-  scope.lastUsed = now
-  const previous = scope.files.get(file)
-  if (previous && (previous.pending || (!previous.linked && now < previous.refreshAt))) {
-    return previous.result
+  const cached = searchSourceCache.get(file)
+  if (cached) {
+    searchSourceCache.delete(file)
+    searchSourceCacheSize -= cached.size
   }
-  // 把同一批打开的文件错开复查，避免某次心跳集中读取全部文件。
-  const refreshAt = previous
-    ? previous.refreshAt + (Math.floor((now - previous.refreshAt) / diskWatchRefresh) + 1) * diskWatchRefresh
-    : now + diskWatchRefresh * ((scope.nextRefreshSlot++ % 3) + 1) / 3
-  const entry = { checkedAt: now, refreshAt, linked: previous?.linked ?? false, pending: true, result: null }
-  entry.result = readEditorDiskStamp(file, entry).then((stamp) => {
-    entry.pending = false
-    if (stamp === undefined && scope.files.get(file) === entry) scope.files.delete(file)
-    return stamp
-  })
-  scope.files.set(file, entry)
-  return entry.result
-}
-
-async function findChangedEditorFiles(files, activeFile) {
-  if (!Array.isArray(files)) return []
-  const changes = await Promise.all(files.map(async (item) => {
-    if (typeof item?.file !== 'string' || !isAbsolute(item.file)) return
-    const diskStamp = await observeEditorDiskStamp(item.file, item.file === activeFile)
-    if (diskStamp !== undefined && diskStamp !== item.diskStamp) return { file: item.file, diskStamp }
-  }))
-  return changes.filter(Boolean)
-}
+})
 
 async function readFilePreview(file, size) {
   const unsupported = { preview: 'unsupported', content: '此文件不可打开。' }
@@ -836,22 +789,6 @@ async function importDroppedFile(request, directory, name) {
   }
 }
 
-function replaceSourceFile(path, previous, next) {
-  const actual = readFileSync(path)
-  if (Buffer.isBuffer(previous) ? !actual.equals(previous) : actual.toString('utf8') !== previous) {
-    const error = new Error(`文件已在其他窗口修改：${path}`)
-    error.status = 409
-    throw error
-  }
-  const temporary = join(dirname(path), `.csay-${randomUUID()}.tmp`)
-  try {
-    writeFileSync(temporary, next, { encoding: 'utf8', flag: 'wx', mode: statSync(path).mode })
-    renameSync(temporary, path)
-  } finally {
-    rmSync(temporary, { force: true })
-  }
-}
-
 function saveEditorText(file, content, textFormat, nextBytes, previousBytes, restored) {
   if (nextBytes === null) return {}
   let version
@@ -865,7 +802,8 @@ function saveEditorText(file, content, textFormat, nextBytes, previousBytes, res
     try { version?.discard() } catch {}
     throw error
   }
-  try { diskStamp = fileDiskStamp(statSync(file, { bigint: true, throwIfNoEntry: false })) } catch {}
+  diskEvents.emit('change', file)
+  try { diskStamp = diskMonitor.stamp(file, statSync(file, { bigint: true, throwIfNoEntry: false })) } catch {}
   try {
     if (historyError) throw historyError
     return { diskStamp, timelineVersion: version.commit() }
@@ -875,12 +813,12 @@ function saveEditorText(file, content, textFormat, nextBytes, previousBytes, res
   }
 }
 
-function projectFile(dir) {
-  try {
-    const found = readdirSync(dir).filter((f) => /\.csayproj$/i.test(f)).sort()[0]
-    if (found) return join(dir, found)
-  } catch {}
-  return join(dir, PROJECT_FILE)
+function projectAt(dir, requested) {
+  if (!requested) return projectFile(dir)
+  const file = resolve(requested)
+  if (relative(dir, dirname(file)) || extname(file).toLowerCase() !== '.csayproj')
+    throw new Error('项目文件必须是所选目录中的 .csayproj 文件')
+  return file
 }
 
 function defaultProject(dir) {
@@ -888,28 +826,30 @@ function defaultProject(dir) {
   return { name, entry: '', output: name, version: '0.2.0', exclude: [], resources: [], dependencies: [], beforeBuild: '', afterBuild: '', targets: [] }
 }
 
-function loadProjectInfo(dir) {
-  const path = projectFile(dir)
+function loadProjectInfo(dir, requested) {
+  const path = projectAt(dir, requested)
   const fallback = defaultProject(dir)
-  if (!existsSync(path)) return { path, exists: false, project: fallback }
+  if (!existsSync(path)) return { path, exists: false, source: null, project: fallback }
   try {
-    const data = JSON.parse(readFileSync(path, 'utf8'))
+    const source = readFileSync(path, 'utf8')
+    const data = JSON.parse(source.replace(/^\uFEFF/, ''))
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('项目配置需要 JSON 对象')
+    const targets = Array.isArray(data.targets) ? data.targets.map(t => projectTarget(t)) : []
+    const first = targets[0] ?? projectTarget(data, fallback.output)
     return {
-      path,
+      path, source,
       exists: true,
       project: {
         name: String(data.name || fallback.name),
-        entry: String(data.entry || fallback.entry),
-        output: String(data.output || fallback.output),
+        entry: first.entry,
+        output: first.output,
         version: String(data.version || fallback.version),
         exclude: Array.isArray(data.exclude) ? data.exclude.map((x) => String(x)) : [],
         resources: Array.isArray(data.resources) ? data.resources.map((x) => String(x)) : [],
         dependencies: Array.isArray(data.dependencies) ? data.dependencies.map((x) => String(x)) : [],
         beforeBuild: String(data.beforeBuild ?? ''),
         afterBuild: String(data.afterBuild ?? ''),
-        targets: Array.isArray(data.targets)
-          ? data.targets.map((t) => ({ name: String(t?.name ?? ''), entry: String(t?.entry ?? ''), output: String(t?.output ?? '') }))
-          : [],
+        targets,
       },
     }
   } catch (e) {
@@ -967,7 +907,7 @@ function normalizeProject(dir, input) {
   for (const rel of dependencies) {
     const dep = resolve(dir, rel)
     if (dep === dir) throw new Error('项目不能依赖自己')
-    if (!existsSync(join(dep, PROJECT_FILE))) throw new Error('依赖项目不存在或没有 ' + PROJECT_FILE + '：' + rel)
+    if (!existsSync(projectFile(dep))) throw new Error('依赖项目不存在或没有 .csayproj 文件：' + rel)
   }
   const rawTargets = Array.isArray(input?.targets) ? input.targets : []
   let targets = rawTargets.map((t) => normalizeTarget(dir, t))
@@ -999,6 +939,21 @@ function normalizeProject(dir, input) {
   const beforeBuild = String(input?.beforeBuild ?? '').trim()
   const afterBuild = String(input?.afterBuild ?? '').trim()
   return { name, entry: targets[0].entry, output: targets[0].output, version, exclude, resources, dependencies, beforeBuild, afterBuild, targets }
+}
+
+function projectText(previous, project) {
+  // 扩展字段不经过表单，保留原始数字，按目标名匹配以支持重新排序。
+  const prior = previous === null ? {} : JSON.parse(previous.replace(/^\uFEFF/, ''), (_, value, context) =>
+    typeof value === 'number' ? JSON.rawJSON(context.source) : value)
+  const old = Array.isArray(prior.targets) ? prior.targets : []
+  const byName = new Map(old.map(t => [projectTarget(t).name, t]))
+  const targets = project.targets.map(t => {
+    const original = old.length === 1 && project.targets.length === 1 ? old[0] : byName.get(t.name)
+    return { ...original, ...t }
+  })
+  const eol = previous?.includes('\r\n') ? '\r\n' : '\n'
+  const text = JSON.stringify({ ...prior, ...project, targets }, null, 2)
+  return (previous?.startsWith('\uFEFF') ? '\uFEFF' : '') + text.replaceAll('\n', eol) + eol
 }
 
 function globRegExp(pattern) {
@@ -1069,11 +1024,21 @@ async function buildProjectDependencies(dir, dependencies) {
 const packageJobs = new Map()
 let packagePreparation = Promise.resolve()
 
-async function packageProject(dir, input) {
+async function packageProject(dir, input, manifest, source) {
   const project = normalizeProject(dir, input)
+  const reserved = ['README.txt', basename(manifest)]
+  if (project.targets.length > 1) {
+    const conflict = conflictingResource(project.targets.map(target => target.name), reserved)
+    if (conflict) throw new Error('目标目录与打包文件重名：' + conflict)
+  }
+  const files = project.targets.map(target => target.output + '.exe')
+  files.push('README.txt')
+  if (project.targets.length === 1) files.push(basename(manifest))
+  const conflict = conflictingResource(project.resources, files)
+  if (conflict) throw new Error('项目资源与打包文件重名：' + conflict)
   const keys = ['stage:' + packageStageKey(project.output), 'zip:' + packageStageKey(packageFileName(project))]
   const previous = keys.map(key => packageJobs.get(key)).filter(Boolean)
-  const job = Promise.allSettled(previous).then(() => buildPackage(dir, project))
+  const job = Promise.allSettled(previous).then(() => buildPackage(dir, project, manifest, source))
   for (const key of keys) packageJobs.set(key, job)
   try {
     return await job
@@ -1088,40 +1053,75 @@ function packageFileName(project) {
   return project.output + '-' + project.version + '.zip'
 }
 
-async function buildPackage(dir, project) {
-  // 不同包的依赖可能使用同一个构建目录。压缩只读各自的暂存目录。
-  const preparation = packagePreparation.then(() => preparePackage(dir, project))
-  packagePreparation = preparation.then(() => {}, () => {})
-  const { stage, built } = await preparation
+async function buildPackage(dir, project, manifest, source) {
   const { createAndVerifyPackage } = await import('./包校验.mjs')
   mkdirSync(DIST, { recursive: true })
+  mkdirSync(join(BUILD, 'package'), { recursive: true })
+  const stage = join(BUILD, 'package', project.output)
+  const work = mkdtempSync(join(BUILD, '.csay-package-'))
+  const pending = join(work, 'next')
+  const backup = join(work, 'previous')
   const zipPath = join(DIST, packageFileName(project))
   const temporaryZip = join(DIST, '.csay-package-' + randomUUID() + '.zip')
-  let verified
+  let installed = false
+  let backedUp = false
+  let preserve = false
   try {
-    verified = await createAndVerifyPackage(temporaryZip, stage)
+    // 在构建后命令执行前切换到约定的目录。只有压缩、校验及替换 ZIP 都成功才释放旧目录。
+    const preparation = packagePreparation.then(async () => {
+      if (source !== undefined && readFileSync(manifest, 'utf8') !== source) throw new Error('项目文件已在磁盘上变化，请重新打包。')
+      const built = await preparePackage(dir, project, pending, manifest, source)
+      const current = await lstatFile(stage).catch(error => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      if (current) {
+        if (!current.isDirectory()) throw new Error('打包目录已被文件或链接占用：' + stage)
+        renameSync(stage, backup)
+        backedUp = true
+      }
+      renameSync(pending, stage)
+      installed = true
+      if (project.afterBuild) runProjectHook(project.afterBuild, dir, '构建后命令')
+      for (const target of built) {
+        target.exe = join(stage, relative(pending, target.exe))
+        if (!statSync(target.exe, { throwIfNoEntry: false })?.isFile()) throw new Error('打包缺少程序：' + target.exe)
+      }
+      return built
+    })
+    packagePreparation = preparation.then(() => {}, () => {})
+    const built = await preparation
+    const verified = await createAndVerifyPackage(temporaryZip, stage)
+    if (source !== undefined && readFileSync(manifest, 'utf8') !== source) throw new Error('打包期间项目文件已在磁盘上变化，请重新打包。')
     renameSync(temporaryZip, zipPath)
+    return { ok: true, zip: zipPath, exe: built[0]?.exe, targets: built, project,
+      output: '已打包：' + zipPath + '（校验 ' + verified.files + ' 个文件）' }
+  } catch (error) {
+    try {
+      if (installed) renameSync(stage, pending)
+      if (backedUp) renameSync(backup, stage)
+    } catch (failure) {
+      preserve = true
+      throw new Error(`${error.message}。还原打包目录失败，保留现场 ${work}：${failure.message}`)
+    }
+    throw error
   } finally {
+    if (!preserve) rmSync(work, { recursive: true, force: true, maxRetries: 3 })
     rmSync(temporaryZip, { force: true })
   }
-  return { ok: true, zip: zipPath, exe: built[0]?.exe, targets: built, project,
-    output: '已打包：' + zipPath + '（校验 ' + verified.files + ' 个文件）' }
 }
 
-async function preparePackage(dir, project) {
+async function preparePackage(dir, project, stage, manifest, source) {
   const [{ loadProgram }, { findCompiler, compile }, { generate }, native] = await Promise.all([
     loadCompiler(), import('../src/compiler.ts'), import('../src/codegen.ts'), import('../src/native-cache.ts'),
   ])
   if (project.dependencies.length > 0) await buildProjectDependencies(dir, project.dependencies)
   if (project.beforeBuild) runProjectHook(project.beforeBuild, dir, '构建前命令')
-  const info = loadProjectInfo(dir)
   const targets = project.targets
   const multi = targets.length > 1
-  const stage = join(BUILD, 'package', project.output)
-  rmSync(stage, { recursive: true, force: true })
   mkdirSync(stage, { recursive: true })
   const cc = findCompiler(undefined, true)
   const artifactDir = join(BUILD, 'package-artifacts', project.output)
+  mkdirSync(artifactDir, { recursive: true })
   const entries = new Map()
   const packagedInputs = new Map()
   const exclusions = project.exclude.map(globRegExp)
@@ -1136,9 +1136,9 @@ async function preparePackage(dir, project) {
     if (!artifact) {
       cache = native.nativeBuildCache(ROOT, entry, join(artifactDir, target.output + '.exe'),
         join(artifactDir, target.output + '.stamp'), cc, build.revision)
-      const record = cache && existsSync(cachedC) ? native.readNativeBuildRecord(cache) : undefined
+      const record = cache && existsSync(cachedC) ? native.readNativeBuildRecord(cache, packagedInputs) : undefined
       if (record) {
-        artifact = { cPath: cachedC, exePath: cache.exePath, files: record.inputs.map(([file]) => file), inputs: record.inputs }
+        artifact = { exePath: cache.exePath, files: record.inputs.map(([file]) => file), inputs: record.inputs }
       } else {
         loaded = loadProgram(entry, { beforeRead: cache ? path => native.recordNativeInput(cache, path) : undefined })
         const error = loaded.diags.find(d => d.severity === 'error')
@@ -1153,29 +1153,21 @@ async function preparePackage(dir, project) {
       mkdirSync(dirname(dest), { recursive: true })
       cpSync(src, dest, { recursive: true })
     }
-    const cPath = join(BUILD, 'package', (multi ? target.name + '-' : '') + target.output + '.c')
     const exePath = join(targetStage, target.output + '.exe')
     if (!artifact) {
       const code = generate(loaded.unit, basename(entry)).code
       if (cache) {
-        mkdirSync(artifactDir, { recursive: true })
-        try {
-          native.compileNativeBuild(cache, cachedC, code, loaded.files, null, process.env, BUILD)
-        } catch (error) {
-          writeFileSync(cPath, code, 'utf8')
-          throw error
-        }
+        native.compileNativeBuild(cache, cachedC, code, loaded.files, null, process.env, BUILD)
         const record = native.readNativeBuildRecord(cache)
         if (!record) throw new Error('源码在打包编译期间发生变化，请重新打包：' + target.entry)
-        artifact = { cPath: cachedC, exePath: cache.exePath, files: loaded.files, inputs: record.inputs }
+        artifact = { exePath: cache.exePath, files: loaded.files, inputs: record.inputs }
       } else {
-        writeFileSync(cPath, code, 'utf8')
-        compile(cc, cPath, exePath, BUILD)
+        writeFileSync(cachedC, code, 'utf8')
+        compile(cc, cachedC, exePath, BUILD)
       }
     }
     if (artifact) {
       entries.set(entry, artifact)
-      copyFileSync(artifact.cPath, cPath)
       copyFileSync(artifact.exePath, exePath)
       for (const [file, identity] of artifact.inputs) {
         const previous = packagedInputs.get(file)
@@ -1205,9 +1197,10 @@ async function preparePackage(dir, project) {
     built.push({ name: target.name, entry: target.entry, output: target.output, exe: exePath })
   }
   if (!native.nativeInputsMatch(packagedInputs)) throw new Error('源码在打包期间发生变化，请重新打包。')
-  if (project.afterBuild) runProjectHook(project.afterBuild, dir, '构建后命令')
-  if (info.exists) {
-    copyFileSync(info.path, join(stage, basename(info.path)))
+  if (source !== undefined) {
+    writeFileSync(join(stage, basename(manifest)), source)
+  } else if (existsSync(manifest)) {
+    copyFileSync(manifest, join(stage, basename(manifest)))
   }
   if (multi) {
     writeFileSync(join(stage, 'README.txt'), [
@@ -1220,7 +1213,7 @@ async function preparePackage(dir, project) {
     ].join('\r\n'), 'utf8')
   }
 
-  return { stage, built }
+  return built
 }
 
 const server = http.createServer((req, res) => {
@@ -1280,32 +1273,40 @@ async function handleRequest(req, res) {
 
   if (req.method === 'POST' && url.pathname === '/api/editor-session') {
     const { page, closed, files, activeFile } = await readJson(req)
-    if (typeof page !== 'string' || !/^[0-9a-f-]{36}$/.test(page)) {
+    if (typeof page !== 'string' || !editorPageId.test(page)) {
       return json(res, 400, { error: '编辑器页面标识无效。' })
     }
     if (background && !closedEditorPages.has(page)) {
       if (closed === true) {
+        clearTimeout(editorPages.get(page)?.timer)
         editorPages.delete(page)
         closedEditorPages.add(page)
         // 丢弃页面关闭前已发出、比关闭通知晚到的请求。
         setTimeout(() => closedEditorPages.delete(page), 15_000).unref()
-      } else {
-        // 后台标签可能暂停计时器，收不到心跳时仍保留已打开的页面。
-        editorPages.add(page)
-      }
-      scheduleEditorExit()
+        scheduleEditorExit()
+      } else trackEditorPage(page)
     }
-    const changes = closed === true ? [] : await findChangedEditorFiles(files, activeFile)
+    const changes = closed === true ? [] : await diskMonitor.changesSince(files, activeFile)
     return json(res, 200, { instance, changes })
   }
 
   if (req.method === 'GET' && url.pathname === '/api/editor-events') {
+    const page = url.searchParams.get('page')
+    if (page !== null && !editorPageId.test(page)) return json(res, 400, { error: '编辑器页面标识无效。' })
     const workspace = url.searchParams.get('workspace')
-    if (!initialUnityProject || !workspace || relative(WORKSPACE, workspace) !== '') return json(res, 404, { error: '工程不匹配' })
+    const diskOnly = workspace === null && url.searchParams.get('disk') === '1'
+    if (!diskOnly && (!initialUnityProject || !workspace || relative(WORKSPACE, workspace) !== '')) return json(res, 404, { error: '工程不匹配' })
+    // 给同源请求留出连接。额外页面仍可通过定期会话检查得知变化。
+    if (diskOnly && diskViews.size >= 2) {
+      res.writeHead(204)
+      return res.end()
+    }
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' })
     res.write(': ready\n\n')
-    editorViews.add(res)
-    res.on('close', () => editorViews.delete(res))
+    const views = diskOnly ? diskViews : editorViews
+    views.add(res)
+    if (page) trackEditorPage(page, res)
+    res.on('close', () => views.delete(res))
     return
   }
 
@@ -1317,7 +1318,8 @@ async function handleRequest(req, res) {
     const file = join(project.assets, UNITY_ALIAS_FILE)
     let created = false
     try {
-      writeFileSync(file, '{\n  "类型": []\n}\n', { encoding: 'utf8', flag: 'wx' })
+      const settings = { 保留命名空间: body.preserveNamespaces === true, 类型: [] }
+      writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' })
       created = true
     } catch (error) {
       if (error.code !== 'EEXIST' || !statSync(file, { throwIfNoEntry: false })?.isFile()) throw error
@@ -1457,7 +1459,7 @@ async function handleRequest(req, res) {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     return json(res, 200, { file: f, name: basename(f), dir, unityProject, unitySource: type === '.csay' && usesUnitySource(f, unityProject),
-      diskStamp: fileDiskStamp(entry), ...data })
+      diskStamp: diskMonitor.stamp(f, entry), ...data })
   }
 
   if (req.method === 'GET' && url.pathname === '/api/image') {
@@ -1561,19 +1563,20 @@ async function handleRequest(req, res) {
       const changed = content !== data.content || textFormat.encoding !== data.textFormat.encoding || textFormat.bom !== data.textFormat.bom
       const nextBytes = changed ? encodeTextFile(content, textFormat) : null
       const result = saveEditorText(f, content, textFormat, nextBytes, data.bytes, restored !== null)
-      return json(res, 200, { ok: true, file: f, content, textFormat, ...result, diskStamp: result.diskStamp ?? fileDiskStamp(entry) })
+      return json(res, 200, { ok: true, file: f, content, textFormat, ...result, diskStamp: result.diskStamp ?? diskMonitor.stamp(f, entry) })
     }
     const previousBytes = readFileSync(f)
-    const previous = previousBytes.toString('utf8').replace(/^\uFEFF/, '')
+    const raw = previousBytes.toString('utf8')
+    const previous = raw.replace(/^\uFEFF/, '')
     const content = restored ? text : preserveTextNewlines(text, previous)
     if (previous !== content || restored) {
       if (typeof body.baseContent === 'string' && previous !== body.baseContent) {
         return json(res, 409, { error: '磁盘上的文件已修改。本次未保存，请先保留当前编辑内容，再重新打开文件合并改动。' })
       }
     }
-    const nextBytes = previous === content ? null : content
+    const nextBytes = previous === content ? null : raw.startsWith('\uFEFF') ? '\uFEFF' + content : content
     const result = saveEditorText(f, content, null, nextBytes, previousBytes, restored !== null)
-    return json(res, 200, { ok: true, file: f, content, ...result, diskStamp: result.diskStamp ?? fileDiskStamp(entry) })
+    return json(res, 200, { ok: true, file: f, content, ...result, diskStamp: result.diskStamp ?? diskMonitor.stamp(f, entry) })
   }
 
   if (req.method === 'POST' && url.pathname === '/api/import-file') {
@@ -1662,12 +1665,9 @@ async function handleRequest(req, res) {
     const targetMeta = target + '.meta'
     const hasUnitySidecar = unity && (isDir || extname(p).toLowerCase() !== '.meta')
     if (hasUnitySidecar && existsSync(targetMeta)) return json(res, 409, { error: '目标名称已有 Unity .meta 文件，请在 Unity 中核对该资产。' })
-    let changes = []
-    if (isDir || isSource) {
-      const workspace = unity?.assets ?? resolve(String(body.workspace || dirname(p)))
-      const { planImportRename } = await import('./editor-imports.mjs')
-      changes = planImportRename(workspace, p, target, body.openFiles)
-    }
+    const workspace = unity?.assets ?? resolve(String(body.workspace || dirname(p)))
+    const { planImportRename } = await import('./editor-imports.mjs')
+    let changes = planImportRename(workspace, p, target, body.openFiles, isDir || isSource)
     const undo = []
     try {
       if (hasUnitySidecar && existsSync(meta)) {
@@ -1689,10 +1689,19 @@ async function handleRequest(req, res) {
       const recovery = recoveryErrors.length ? '。部分文件未能恢复：' + recoveryErrors.join('；') : ''
       return json(res, 500, { error: '重命名失败：' + e.message + recovery })
     }
+    if (isDir || isSource) {
+      diskEvents.emit('change', p, true)
+      diskEvents.emit('change', target, true)
+    }
+    for (const change of changes) if (change.before !== change.after) diskEvents.emit('change', change.path)
     let timelineError
     try { moveTimeline(p, target, isDir) }
     catch (error) { timelineError = '重命名已完成，时间线迁移未能完成：' + error.message }
-    return json(res, 200, { ok: true, path: target, changes, timelineError })
+    const updated = changes.filter(change => change.before !== change.after).length
+    // 已关闭文件的原文和修改结果只用于磁盘冲突检查与回退，无需发给浏览器。
+    if (Array.isArray(body.openFiles)) changes = changes.filter(change => change.open)
+      .map(({ file, before, after, edits }) => ({ file, before, after, edits }))
+    return json(res, 200, { ok: true, path: target, changes, updated, timelineError })
   }
 
   if (req.method === 'POST' && url.pathname === '/api/reveal') {
@@ -1715,7 +1724,7 @@ async function handleRequest(req, res) {
     return json(res, 200, result)
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/rename-symbol') {
+  if (req.method === 'POST' && (url.pathname === '/api/rename-symbol' || url.pathname === '/api/plan-rename-symbol')) {
     const body = await readJson(req)
     const f = resolve(String(body.file ?? ''))
     if (extname(f).toLowerCase() !== '.csay') return json(res, 400, { error: '只能重命名 .csay 文件' })
@@ -1725,10 +1734,60 @@ async function handleRequest(req, res) {
     }
     try {
       const { renameWorkspaceSymbol } = await loadSymbols()
-      const d = renameWorkspaceSymbol(f, String(body.text ?? ''), Number(body.line), Number(body.col), next, String(body.workspace ?? ''))
+      const staged = url.pathname === '/api/plan-rename-symbol'
+      const { readEditorDocument } = await import('./editor-analysis.mjs')
+      const snapshot = readEditorDocument(f, body, editorSourceOverride, instance)
+      if (!snapshot) return json(res, 409, { needText: true })
+      const { line, character } = body.position ?? { line: body.line - 1, character: body.col - 1 }
+      if (!Number.isSafeInteger(line) || line < 0 || !Number.isSafeInteger(character) || character < 0)
+        return json(res, 400, { error: '请提供有效的改名位置。' })
+      const open = new Map(Object.entries(body.openFiles ?? {}).map(([path, stamp]) => [projectPathKey(resolve(path)), stamp]))
+      const stamp = file => diskMonitor.stamp(file, statSync(file, { bigint: true }))
+      const written = new Map()
+      function describe(file, disk, after) {
+        if (!staged) written.set(file, after.replace(/^\uFEFF/, ''))
+        const key = projectPathKey(file)
+        if (open.has(key)) {
+          const expected = open.get(key)
+          if (expected === false || (expected && expected !== stamp(file)))
+            throw Object.assign(new Error('磁盘上的文件已修改，请先核对改动：' + file), { status: 409 })
+          if (!staged) return { content: written.get(file) }
+          return
+        }
+        if (!staged) return
+        const unityProject = findUnityAssetProject(file)
+        return { tab: {
+          file, name: basename(file), content: disk.replace(/^\uFEFF/, ''), diskStamp: stamp(file),
+          unityProject, unitySource: usesUnitySource(file, unityProject),
+        } }
+      }
+      const d = renameWorkspaceSymbol(f, snapshot.text, line + 1, character + 1, next,
+        String(body.workspace ?? ''), {
+          staged, describe: staged || body.openFiles ? describe : undefined,
+          sourceOverride: snapshot.sourceOverride,
+          extraFiles: staged ? [...Object.keys(body.buffers ?? {}), ...Object.keys(body.bufferVersions ?? {})]
+            .filter(path => /\.csay$/i.test(path)) : undefined,
+        })
+      if (!staged) for (const change of d.changed ?? []) {
+        diskEvents.emit('change', change.file)
+        if (change.content !== undefined) {
+          const metadata = statSync(change.file, { bigint: true, throwIfNoEntry: false })
+          change.diskStamp = diskMonitor.stamp(change.file, metadata)
+        }
+        if (!written.has(change.file)) continue
+        // 整组文件都已成功替换后才登记时间线，避免留下已回退的改名记录。
+        let version
+        try {
+          version = prepareTimelineVersion(change.file, written.get(change.file), null)
+          version.commit()
+        } catch (error) {
+          try { version?.discard() } catch {}
+          change.timelineError = '改名已写入，时间线记录失败：' + change.file + '，' + error.message
+        }
+      }
       return json(res, d.error ? 400 : 200, d)
     } catch (e) {
-      return json(res, 500, { error: '重命名失败：' + String(e.message ?? e) })
+      return json(res, e.status ?? 500, { error: String(e.message ?? e) })
     }
   }
 
@@ -1747,6 +1806,17 @@ async function handleRequest(req, res) {
     } catch (e) {
       return json(res, 200, { files: [], error: String(e.message ?? e) })
     }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/symbols') {
+    const body = await readJson(req)
+    const { searchSymbols } = await loadSymbols()
+    const file = body.file && resolve(body.file)
+    const items = await searchSymbols({ roots: [resolve(body.workspace || WORKSPACE)], file,
+      buffers: Object.entries(body.buffers ?? {}), query: String(body.query ?? ''), limit: 80,
+      cancelled: () => res.destroyed })
+    if (!res.destroyed) return json(res, 200, { items })
+    return
   }
 
   if (req.method === 'GET' && url.pathname === '/api/workspace-files') {
@@ -1805,9 +1875,42 @@ async function handleRequest(req, res) {
     return json(res, 200, { results, truncated: false, replaceable })
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/check') {
+  if (req.method === 'POST' && ['/api/signature-help', '/api/definition', '/api/references', '/api/highlights'].includes(url.pathname)) {
     const body = await readJson(req)
-    return json(res, 200, await analyzeText(String(body.text ?? ''), String(body.file ?? FILE ?? ''), editorSourceOverride(body.buffers)))
+    const { line, character } = body.position ?? { line: body.line - 1, character: body.col - 1 }
+    if (typeof body.file !== 'string' || !body.file || !Number.isSafeInteger(line) || line < 0 ||
+        !Number.isSafeInteger(character) || character < 0) return json(res, 400, { error: '请提供文件和有效的光标位置。' })
+    const { readEditorDocument } = await import('./editor-analysis.mjs')
+    const snapshot = readEditorDocument(body.file, body, editorSourceOverride, instance)
+    if (!snapshot) return json(res, 409, { needText: true })
+    const { entry, text, sourceOverride } = snapshot
+    if (url.pathname === '/api/signature-help') {
+      const { signatureHelp } = await import('./editor-language.mjs')
+      return json(res, 200, { help: signatureHelp(entry, text, { line, character }, sourceOverride) })
+    }
+    const symbols = await loadSymbols()
+    if (url.pathname === '/api/highlights')
+      return json(res, 200, symbols.documentHighlights(entry, text, line + 1, character + 1, sourceOverride))
+    if (url.pathname === '/api/definition')
+      return json(res, 200, symbols.findDefinition(entry, text, line + 1, character + 1, sourceOverride))
+    const extraFiles = [...Object.keys(body.buffers ?? {}), ...Object.keys(body.bufferVersions ?? {})]
+      .filter(path => /\.csay$/i.test(path))
+    return json(res, 200, symbols.findReferences(entry, text, line + 1, character + 1,
+      resolve(String(body.workspace || WORKSPACE)), { sourceOverride, extraFiles }))
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/check') {
+    const elapsed = startTiming('editor-http')
+    const body = await readJson(req)
+    const file = String(body.file ?? FILE ?? '')
+    if (!file) return json(res, 200, await analyzeText(String(body.text ?? '')))
+    const { checkEditorDocument } = await import('./editor-analysis.mjs')
+    const checked = checkEditorDocument(file, body, editorSourceOverride, instance)
+    if (!checked) return json(res, 409, { needText: true })
+    json(res, 200, checked)
+    elapsed?.({ incremental: !!body.edit, reusedBuffers: Object.keys(body.bufferVersions ?? {}).length,
+      variables: checked.variables?.length ?? checked.variableEdit?.rows.length ?? 0 })
+    return
   }
 
   if (req.method === 'POST' && url.pathname === '/api/import-path') {
@@ -1822,44 +1925,20 @@ async function handleRequest(req, res) {
 
   if (req.method === 'POST' && url.pathname === '/api/format') {
     const body = await readJson(req)
-    const { parse, printUnit } = await loadCompiler()
+    const { formatSource } = await import('../src/format-layout.ts')
     const text = String(body.text ?? '')
-    const parsed = parse(text)
-    const err = parsed.diags.find((d) => d.severity === 'error')
-    if (err) return json(res, 200, { ok: false, error: `第 ${err.line} 行，第 ${err.col} 列：${err.message}` })
-    const indent = typeof body.indent === 'string' ? body.indent.slice(0, 8) : undefined
+    const selection = body.selection
+    if (selection !== undefined && (!Number.isSafeInteger(selection?.start) || !Number.isSafeInteger(selection?.end) ||
+        selection.start < 0 || selection.start > selection.end || selection.end > text.length))
+      return json(res, 400, { error: '排版选区超出源码范围。' })
+    const indent = typeof body.indent === 'string' && /^[ \t]{1,8}$/.test(body.indent) ? body.indent : '    '
     const braceStyle = body.braceStyle === 'next' ? 'next' : 'same'
     const blankLines = typeof body.blankLines === 'boolean' ? body.blankLines : undefined
-    if (body.preservePunctuation === true) {
-      const { formatSourceLayout } = await import('../src/format-layout.ts')
-      return json(res, 200, { ok: true, content: formatSourceLayout(text, parsed.unit, { indent: indent ?? '    ', braceStyle, blankLines }) })
-    }
-    const content = printUnit(parsed.unit, { indent, braceStyle, blankLines }).trimEnd()
-    return json(res, 200, { ok: true, content: content + '\n' })
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/definition') {
-    const body = await readJson(req)
-    const file = resolve(String(body.file ?? FILE ?? ''))
-    const text = String(body.text ?? '')
-    try {
-      const { findDefinition } = await loadSymbols()
-      return json(res, 200, findDefinition(file, text, Number(body.line ?? 1), Number(body.col ?? 1)))
-    } catch (e) {
-      return json(res, 200, { found: false, name: '', definition: null, error: String(e.message ?? e) })
-    }
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/references') {
-    const body = await readJson(req)
-    const file = resolve(String(body.file ?? FILE ?? ''))
-    const text = String(body.text ?? '')
-    try {
-      const { findReferences } = await loadSymbols()
-      return json(res, 200, findReferences(file, text, Number(body.line ?? 1), Number(body.col ?? 1), resolve(String(body.workspace ?? WORKSPACE))))
-    } catch (e) {
-      return json(res, 200, { found: false, name: '', refs: [], truncated: false, error: String(e.message ?? e) })
-    }
+    const { diags, content } = formatSource(text, { indent, braceStyle, blankLines,
+      preservePunctuation: body.preservePunctuation === true, finalNewline: !selection }, selection)
+    const err = diags.find(d => d.severity === 'error')
+    if (err) return json(res, 200, { ok: false, error: `第 ${err.line} 行，第 ${err.col} 列：${err.message}` })
+    return json(res, 200, { ok: true, content, selection })
   }
 
   if (req.method === 'POST' && url.pathname === '/api/run-snippet') {
@@ -1910,7 +1989,7 @@ async function handleRequest(req, res) {
     const breakpoints = Object.create(null)
     for (const [path, lines] of Object.entries(body.breakpoints ?? {})) {
       if (extname(path).toLowerCase() !== '.csay' || !Array.isArray(lines) ||
-          !lines.every((line) => Number.isSafeInteger(line) && line >= 1)) {
+          !lines.every(validBreakpoint)) {
         return json(res, 400, { error: '断点文件或行号无效。' })
       }
       breakpoints[resolve(path)] = lines
@@ -1923,11 +2002,25 @@ async function handleRequest(req, res) {
     const session = getDebugSession(url.searchParams.get('session'))
     if (!session) return json(res, 404, { error: '调试会话已经结束。' })
     res.setHeader('Cache-Control', 'no-store')
-    return json(res, 200, session.snapshot(Number(url.searchParams.get('revision'))))
+    const revision = Number(url.searchParams.get('revision'))
+    const state = url.searchParams.has('wait') ? await session.waitForChange(revision, res) : session.snapshot(revision)
+    if (!res.destroyed) return json(res, 200, state)
+    return
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/debug/inspect') {
+    const body = await readJson(req)
+    const session = getDebugSession(body.session)
+    if (!session) return json(res, 404, { error: '调试会话已经结束。' })
+    try {
+      return json(res, 200, await session.inspect(body))
+    } catch (error) {
+      return json(res, error.status ?? 409, { error: error.message })
+    }
   }
 
   if (req.method === 'POST' && url.pathname === '/api/debug/command') {
-    const { session: id, action, file, lines, input, text } = await readJson(req)
+    const { session: id, action, file, lines, input, text, frame } = await readJson(req)
     const session = getDebugSession(id)
     if (!session) return json(res, 404, { error: '调试会话已经结束。' })
     if (action === 'input') {
@@ -1938,29 +2031,40 @@ async function handleRequest(req, res) {
     }
     if (action === 'breakpoints') {
       if (typeof file !== 'string' || extname(file).toLowerCase() !== '.csay' || !Array.isArray(lines) ||
-          !lines.every((line) => Number.isSafeInteger(line) && line >= 1)) {
+          !lines.every(validBreakpoint)) {
         return json(res, 400, { error: '断点文件或行号无效。' })
       }
       return json(res, 200, await session.command(action, resolve(file), lines))
     }
-    return json(res, 200, await session.command(action))
+    return json(res, 200, await session.command(action, undefined, undefined, frame))
   }
 
   if (req.method === 'GET' && url.pathname === '/api/project') {
-    const dir = resolve(url.searchParams.get('dir') || WORKSPACE)
+    const root = resolve(url.searchParams.get('dir') || WORKSPACE)
+    const path = url.searchParams.get('path')
+    const entry = url.searchParams.get('entry')
+    if ((path || entry) && !projectRelativePath(root, resolve(path || entry)))
+      return json(res, 400, { error: '请选择当前工作区内的项目或入口文件。' })
+    let dir = path || entry ? dirname(resolve(path || entry)) : root
+    if (entry && !path) {
+      while (relative(root, dir) && !existsSync(projectFile(dir))) dir = dirname(dir)
+    }
     if (!existsSync(dir) || !statSync(dir).isDirectory()) return json(res, 404, { error: '项目文件夹不存在' })
-    return json(res, 200, loadProjectInfo(dir))
+    return json(res, 200, { dir, ...loadProjectInfo(dir, path) })
   }
 
   if (req.method === 'POST' && url.pathname === '/api/project') {
     const body = await readJson(req)
     const dir = resolve(String(body.dir || WORKSPACE))
     try {
+      const target = projectAt(dir, body.path)
+      const previous = existsSync(target) ? readFileSync(target, 'utf8') : null
+      if (body.source !== previous) return json(res, 409, { error: '项目文件已在磁盘上变化，请重新打开项目设置后再保存。' })
       const project = normalizeProject(dir, body.project)
-      const target = body.path ? resolve(String(body.path)) : projectFile(dir)
-      if (extname(target).toLowerCase() !== '.csayproj') return json(res, 400, { error: '项目文件必须以 .csayproj 结尾' })
-      writeFileSync(target, JSON.stringify(project, null, 2) + '\n', 'utf8')
-      return json(res, 200, { ok: true, path: target, project })
+      const source = projectText(previous, project)
+      if (previous === null) writeFileSync(target, source, { flag: 'wx' })
+      else if (source !== previous) replaceSourceFile(target, previous, source)
+      return json(res, 200, { ok: true, path: target, source, project })
     } catch (e) {
       return json(res, 400, { error: String(e.message ?? e) })
     }
@@ -1970,7 +2074,10 @@ async function handleRequest(req, res) {
     const body = await readJson(req)
     const dir = resolve(String(body.dir || WORKSPACE))
     try {
-      return json(res, 200, await packageProject(dir, body.project))
+      const manifest = projectAt(dir, body.path)
+      if (body.path && (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== body.source))
+        return json(res, 409, { error: '项目文件已在磁盘上变化，请重新打包。' })
+      return json(res, 200, await packageProject(dir, body.project, manifest, body.path ? body.source : undefined))
     } catch (e) {
       return json(res, 400, { ok: false, error: String(e.message ?? e) })
     }
@@ -2043,12 +2150,11 @@ function closeEditor(reason) {
   if (closingEditor) return
   closingEditor = true
   clearTimeout(editorExitTimer)
-  clearInterval(diskWatchCleanup)
-  for (const [directory, scope] of diskWatchDirectories) closeDiskWatch(directory, scope)
-  closeDebugSessions()
+  diskMonitor.close()
+  const debugClosed = closeDebugSessions()
   const runsClosed = closeEditorRuns()
   server.close(async () => {
-    await runsClosed
+    await Promise.all([runsClosed, debugClosed])
     if (editorRunBuildDirectory) {
       try { rmSync(editorRunBuildDirectory, { recursive: true, force: true }) }
       catch (error) { console.error('清理编辑器运行目录失败：' + error.message) }
@@ -2059,6 +2165,8 @@ function closeEditor(reason) {
     else process.exit(0)
   })
   for (const view of editorViews) view.end()
+  clearTimeout(diskNotice)
+  for (const view of diskViews) view.end()
 }
 
 process.on('message', (command) => {

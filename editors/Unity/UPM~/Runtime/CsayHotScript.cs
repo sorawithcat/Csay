@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace Csay.Unity
@@ -13,7 +16,7 @@ namespace Csay.Unity
 
     [AddComponentMenu("Csay/热重载模块")]
     [DisallowMultipleComponent]
-    public sealed class CsayHotScript : MonoBehaviour
+    public sealed partial class CsayHotScript : MonoBehaviour
     {
         [SerializeField] private string moduleName = "订单规则";
         [SerializeField] private CsayHotBackend backend = CsayHotBackend.Auto;
@@ -22,8 +25,8 @@ namespace Csay.Unity
         [SerializeField, Min(0.1f)] private float pollSeconds = 0.3f;
 
         private const int MaximumFileBytes = 4 * 1024 * 1024;
-        private (DateTime Written, long Size)? moduleStamp;
-        private (DateTime Written, long Size)? diagnosticStamp;
+        private CsayModuleFiles files;
+        private long revision;
         private double nextPoll;
         private double nextRecoveryWrite;
         private bool recoveryRead;
@@ -45,6 +48,7 @@ namespace Csay.Unity
         public CsayHotBackend Backend => activeBackend ?? SelectBackend();
         public bool IsReady => UsesAssembly ? assemblyModule.IsReady : Module.IsReady;
         public string ModulePath { get; private set; }
+        public string SourcePath => ModulePath == null ? null : Path.Combine(Path.GetDirectoryName(ModulePath), moduleName + ".csay");
         public string LastError => compilerError ?? runtimeError ?? fileError ?? recoveryError;
 
         public void Require(string name, CsayHotType returnType, params CsayHotType[] parameters)
@@ -56,6 +60,38 @@ namespace Csay.Unity
         public bool TryInvoke(string name, out object result, out string error, params object[] arguments) =>
             UsesAssembly ? assemblyModule.TryInvoke(name, out result, out error, arguments)
                 : Module.TryInvoke(name, out result, out error, arguments);
+
+        // 超过 Func/Action 的参数上限时，保留签名检查和同样的宿主生命周期。
+        public Func<object[], object> Bind(string name, CsayHotType returnType, params CsayHotType[] parameters)
+        {
+            Require(name, returnType, parameters);
+            if (UsesAssembly)
+            {
+                var dll = assemblyModule;
+                return args =>
+                {
+                    if (!dll.IsReady) throw new InvalidOperationException("Csay 热重载 DLL 尚未就绪。");
+                    if (dll.TryInvoke(name, out var result, out var error, args)) return result;
+                    throw new CsayHotExecutionException(error);
+                };
+            }
+            var vm = Module;
+            return args => vm.Invoke(name, args);
+        }
+
+        private (CsayHotModule Vm, CsayHotAssembly Dll) Register(string name, Type result, params Type[] parameters)
+        {
+            Require(name, CsayHotAssembly.TypeOf(result), Array.ConvertAll(parameters, CsayHotAssembly.TypeOf));
+            // 闭包仅持有运行时。宿主销毁时解除事件，外部保存的委托不会保活游戏对象。
+            if (UsesAssembly) return (null, assemblyModule);
+            return (Module, null);
+        }
+
+        private static T Argument<T>(T value)
+        {
+            if (typeof(T) == typeof(string) && value is null) throw new ArgumentNullException(nameof(value));
+            return value;
+        }
 
         private void Awake()
         {
@@ -110,22 +146,44 @@ namespace Csay.Unity
         private void Update()
         {
             if (ModulePath == null || Time.realtimeSinceStartupAsDouble < nextPoll) return;
-            nextPoll = Time.realtimeSinceStartupAsDouble + Mathf.Max(0.1f, pollSeconds);
-            ReloadFromDisk();
+            Poll(false);
         }
 
-        public void ReloadFromDisk()
+        public void ReloadFromDisk() => Poll(true);
+
+        public Task<CsayPlayerCompileResult> CompileSourceAsync(string text, CancellationToken cancellation = default) =>
+            Compile(text ?? "", cancellation);
+
+        public Task<CsayPlayerCompileResult> CompileFileAsync(CancellationToken cancellation = default) =>
+            Compile(null, cancellation);
+
+        private async Task<CsayPlayerCompileResult> Compile(string text, CancellationToken cancellation)
+        {
+            if (ModulePath == null) return new CsayPlayerCompileResult(false, LastError ?? "Csay 规则模块尚未就绪。");
+            var result = text == null
+                ? await CsayPlayerCompiler.CompileFileAsync(SourcePath, ModulePath, cancellation)
+                : await CsayPlayerCompiler.CompileSourceAsync(SourcePath, text, ModulePath, cancellation);
+            if (!result.Success) return result;
+            if (ModulePath == null) return result.LoadFailed("已编译，但目标组件已销毁。");
+            ReloadFromDisk();
+            return LastError == null ? result : result.LoadFailed(LastError);
+        }
+
+        private void Poll(bool force)
         {
             if (ModulePath == null) return;
+            files ??= CsayModuleFiles.Acquire(ModulePath);
             ReadRecoveryModule();
             SaveRecoveryModule();
             try
             {
-                if (ReadChanged(ModulePath, MaximumModuleBytes, ref moduleStamp, out var contents) && contents != null && Load(contents))
+                files.Poll(MaximumModuleBytes, pollSeconds, force, ref nextPoll);
+                if (revision != files.Revision && files.Contents != null && Load(files.Contents))
                     Debug.Log($"已载入 Csay 模块「{moduleName}」。", this);
-                if (ReadChanged(ModulePath + ".error.txt", MaximumFileBytes, ref diagnosticStamp, out var diagnostic))
+                revision = files.Revision;
+                if (compilerError != files.Diagnostic)
                 {
-                    compilerError = diagnostic == null ? null : ReadText(diagnostic);
+                    compilerError = files.Diagnostic;
                     if (compilerError != null) Debug.LogError(compilerError, this);
                 }
                 fileError = null;
@@ -142,7 +200,14 @@ namespace Csay.Unity
             if (recoveryRead) SaveRecoveryModule();
         }
 
-        private void OnDestroy() => assemblyModule.Dispose();
+        private void OnDestroy()
+        {
+            files?.Release();
+            files = null;
+            ModulePath = null;
+            Module.Unload();
+            assemblyModule.Dispose();
+        }
 
         private void ReadRecoveryModule()
         {
@@ -175,7 +240,7 @@ namespace Csay.Unity
             if (Time.realtimeSinceStartupAsDouble < nextRecoveryWrite) return;
             try
             {
-                WriteRecoveryModule(ModulePath + ".last-good", payload);
+                files.SaveRecovery(payload);
                 lastGoodPayload = payload;
                 recoveryError = null;
             }
@@ -238,9 +303,12 @@ namespace Csay.Unity
         }
 
         internal static bool ReadChanged(string path, int maximumBytes, ref (DateTime Written, long Size)? stamp, out byte[] contents)
+            => ReadChanged(new FileInfo(path), maximumBytes, ref stamp, out contents);
+
+        internal static bool ReadChanged(FileInfo file, int maximumBytes, ref (DateTime Written, long Size)? stamp, out byte[] contents)
         {
             contents = null;
-            var file = new FileInfo(path);
+            file.Refresh();
             if (!file.Exists)
             {
                 var wasPresent = stamp.HasValue;
@@ -249,20 +317,105 @@ namespace Csay.Unity
             }
             var next = (Written: file.LastWriteTimeUtc, Size: file.Length);
             if (stamp == next) return false;
+            var path = file.FullName;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
-                if (stream.Length > maximumBytes) throw new FormatException($"Csay 模块或诊断文件超过 {maximumBytes / (1024 * 1024)} MiB：{path}");
-                contents = new byte[(int)stream.Length];
-                var read = 0;
-                while (read < contents.Length)
-                {
-                    var count = stream.Read(contents, read, contents.Length - read);
-                    if (count == 0) throw new IOException($"读取时文件长度发生变化：{path}");
-                    read += count;
-                }
+                contents = new byte[CheckedSize(stream, maximumBytes)];
+                ReadFully(stream, contents, contents.Length);
             }
             stamp = next;
             return true;
+        }
+
+        internal static int CheckedSize(FileStream stream, int maximumBytes)
+        {
+            var size = stream.Length;
+            if (size > maximumBytes) throw new FormatException($"Csay 模块或诊断文件超过 {maximumBytes / (1024 * 1024)} MiB：{stream.Name}");
+            return (int)size;
+        }
+
+        internal static void ReadFully(FileStream stream, byte[] contents, int length)
+        {
+            var read = 0;
+            while (read < length)
+            {
+                var count = stream.Read(contents, read, length - read);
+                if (count == 0) throw new IOException($"读取时文件长度发生变化：{stream.Name}");
+                read += count;
+            }
+        }
+    }
+
+    // 主线程按模块路径共享磁盘快照。实例、回退状态和程序集仍分别由各个组件持有。
+#if UNITY_6000_6_OR_NEWER || UNITY_7000_0_OR_NEWER
+    [global::Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
+#endif
+    internal sealed class CsayModuleFiles
+    {
+        private static readonly Dictionary<string, CsayModuleFiles> Active =
+            new Dictionary<string, CsayModuleFiles>(Path.DirectorySeparatorChar == '\\' ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private readonly FileInfo module;
+        private readonly FileInfo diagnostic;
+        private (DateTime Written, long Size)? moduleStamp;
+        private (DateTime Written, long Size)? diagnosticStamp;
+        private double lastPoll = double.NegativeInfinity;
+        private int users;
+        private object saved;
+        internal byte[] Contents { get; private set; }
+        internal string Diagnostic { get; private set; }
+        internal long Revision { get; private set; }
+
+        private CsayModuleFiles(string path)
+        {
+            module = new FileInfo(path);
+            diagnostic = new FileInfo(path + ".error.txt");
+        }
+
+        internal static CsayModuleFiles Acquire(string path)
+        {
+            path = Path.GetFullPath(path);
+            if (!Active.TryGetValue(path, out var files)) Active.Add(path, files = new CsayModuleFiles(path));
+            files.users++;
+            return files;
+        }
+
+        internal void Release()
+        {
+            if (--users == 0) Active.Remove(module.FullName);
+        }
+
+        internal void Poll(int maximumBytes, float seconds, bool force, ref double nextPoll)
+        {
+            var now = Time.realtimeSinceStartupAsDouble;
+            var interval = Mathf.Max(0.1f, seconds);
+            nextPoll = lastPoll + interval;
+            if (!force && now < nextPoll) return;
+            nextPoll = now + interval;
+            var currentDiagnostic = force ? null : diagnosticStamp;
+            if (CsayHotScript.ReadChanged(diagnostic, 4 * 1024 * 1024, ref currentDiagnostic, out var message) ||
+                currentDiagnostic != diagnosticStamp)
+            {
+                Diagnostic = message == null ? null : CsayHotScript.ReadText(message);
+                diagnosticStamp = currentDiagnostic;
+            }
+            var stamp = force ? null : moduleStamp;
+            if (CsayHotScript.ReadChanged(module, maximumBytes, ref stamp, out var bytes) || stamp != moduleStamp)
+            {
+                moduleStamp = stamp;
+                if (bytes == null || Contents == null || !Contents.AsSpan().SequenceEqual(bytes))
+                {
+                    Contents = bytes;
+                    Revision++;
+                }
+            }
+            lastPoll = now;
+        }
+
+        internal void SaveRecovery(object payload)
+        {
+            if (Equals(saved, payload)) return;
+            CsayHotScript.WriteRecoveryModule(module.FullName + ".last-good", payload);
+            saved = payload;
         }
     }
 }

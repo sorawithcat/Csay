@@ -1,36 +1,33 @@
 // Csay 编辑器：补全菜单
+var editorHintWords = new Set(HINT_WORDS);
 var createEditorNameMatcher;
+var createEditorListMatcher;
+var EditorMemberRankCache;
+var editorHanCandidates;
 var editorDottedNameAt;
+var editorPinyinPrefix;
 var editorHintAssets = document.currentScript?.dataset;
+import(editorHintAssets?.pinyin || '/editor/pinyin.js').then(function (module) {
+  editorPinyinPrefix = module.pinyinPrefix;
+}).catch(function (error) { console.error('拼音补全加载失败', error); });
 import(editorHintAssets?.nameMatch || '/editor/name-match.js').then(function (module) {
   createEditorNameMatcher = module.createNameMatcher;
+  createEditorListMatcher = module.createListMatcher;
+  EditorMemberRankCache = module.MemberRankCache;
+  editorHanCandidates = module.hanCandidates;
   editorDottedNameAt = module.dottedNameAt;
 }).catch(function () {});
 
 function baseTypeName(t) {
   if (!t) return '';
-  if (t.indexOf('<') >= 0) return t.slice(0, t.indexOf('<'));
   if (t.slice(-2) === '[]') return '数组';
+  if (t.indexOf('<') >= 0) return t.slice(0, t.indexOf('<'));
   return t;
 }
 
 function concreteType(t, generic) {
   if (!t || !generic) return t;
   return String(t).replace(/元素/g, generic);
-}
-
-function concreteGenericType(t, base, args) {
-  if (!t || !args || args.length === 0) return t;
-  var out = String(t).replace(/元素/g, args[0] || '元素');
-  if (base === '表') {
-    if (args[0] && out === '键') out = args[0];
-    if (args[1] && out === '值') out = args[1];
-  }
-  if (base === '条目') {
-    if (args[0]) out = out.replace(/键类型/g, args[0]);
-    if (args[1]) out = out.replace(/值类型/g, args[1]);
-  }
-  return out;
 }
 
 function splitGenericArgs(text) {
@@ -63,9 +60,9 @@ function genericArgsOf(typeName) {
 
 function substituteTypeParams(text, params, args) {
   if (!text || !params || params.length === 0) return text;
-  var map = {};
+  var map = Object.create(null);
   for (var i = 0; i < params.length; i++) if (args[i]) map[params[i]] = args[i];
-  return String(text).replace(/[A-Za-z_][A-Za-z0-9_]*/g, function (word) {
+  return String(text).replace(/[A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*/gu, function (word) {
     return map[word] || word;
   });
 }
@@ -73,16 +70,32 @@ function substituteTypeParams(text, params, args) {
 function addHint(out, seen, word, kind, params, ret, desc, type) {
   if (!word || seen[word]) return;
   seen[word] = true;
+  out.push({ word, kind, params, ret, desc, type });
+}
+
+function addCallableHint(out, seen, word, kind, entry, substitute) {
+  if (!entry) return;
+  var count = entry.overloads?.length;
+  var desc = count > 1 ? count + ' 个重载' : entry.doc;
+  addHint(out, seen, word, kind, substitute ? substitute(entry.params) : entry.params,
+    substitute ? substitute(entry.ret) : entry.ret, desc);
+}
+
+function callableHint({ word, kind }) {
+  return kind === 'method' || kind === 'function' || (kind === 'word' && HINT_DETAIL[word] !== undefined);
+}
+
+function makeHint({ word, kind, params, ret, desc, type }, match, isCall) {
   var detail = kind === 'method' ? HINT_METHOD_DETAIL[word] : HINT_DETAIL[word];
   if (params === undefined) params = detail;
-  var isCall = kind === 'method' || kind === 'function' || (kind === 'word' && detail !== undefined);
   var signature = '';
   if (isCall) signature = '(' + (params || '') + ')';
   if (ret) signature += ' : ' + ret;
   var label = word + signature;
   var text = isCall ? word + '()' : word;
   var description = desc || HINT_DESC[word] || '';
-  out.push({
+  return {
+    match: match,
     text: text,
     name: word,
     label: label,
@@ -95,7 +108,7 @@ function addHint(out, seen, word, kind, params, ret, desc, type) {
     call: isCall,
     render: renderHint,
     hint: completeCall
-  });
+  };
 }
 
 function addTypeHints(out, seen, typeName) {
@@ -106,12 +119,12 @@ function addTypeHints(out, seen, typeName) {
   var i;
   for (i = 0; i < meta.fields.length; i++) {
     var f = meta.fields[i];
-    var ft = concreteGenericType(f.type, base, args);
+    var ft = concreteGenericType(f.type, args);
     addHint(out, seen, f.name, 'field', '', ft, f.desc, ft);
   }
   for (i = 0; i < meta.methods.length; i++) {
     var m = meta.methods[i];
-    var ret = concreteGenericType(m.ret, base, args);
+    var ret = concreteGenericType(m.ret, args);
     addHint(out, seen, m.name, 'method', m.params, ret, m.desc, typeName);
   }
   return true;
@@ -138,9 +151,12 @@ function completeCall(editor, data, item) {
   var from = item.from || data.from;
   var to = item.to || data.to;
   var existing = item.call && /^[ \t]*[（(]/.exec(editor.getLine(to.line).slice(to.ch));
-  editor.replaceRange(existing ? item.name : item.text, from, to, 'complete');
+  var suffix = item.kind === 'word' && Object.hasOwn(CsayLexical.logicWords, item.name) &&
+    !/^\s/.test(editor.getLine(to.line).slice(to.ch)) ? ' ' : '';
+  editor.replaceRange(existing ? item.name : item.text + suffix, from, to, 'complete');
   if (item.call) {
     editor.setCursor({ line: from.line, ch: from.ch + item.name.length + (existing ? existing[0].length : 1) });
+    queueCallSignature(editor, '(');
   }
 }
 
@@ -177,6 +193,7 @@ function ensureHintTip() {
 }
 
 function hideHintTip() {
+  cancelCodeHover();
   if (hintTipEl !== null) hintTipEl.style.display = 'none';
 }
 
@@ -188,6 +205,7 @@ function hintTipLine(text, className) {
 }
 
 function showHintTip(li, item) {
+  cancelCodeHover();
   var tip = ensureHintTip();
   tip.textContent = '';
   hintTipLine(item.name + (item.signature || ''), 'hint-tip-title');
@@ -228,56 +246,111 @@ function addFunctionParams(out, decls, cursor) {
     var pieces = splitParamsText(d.paramsText);
     for (var j = 0; j < pieces.length; j++) {
       var pm = /^(?:(引用|输出)\s+)?(.+?)\s+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)(?:\s*=[\s\S]*)?$/u.exec(pieces[j].trim());
-      if (!pm || HINT_WORDS.indexOf(pm[3]) >= 0) continue;
+      if (!pm || editorHintWords.has(pm[3])) continue;
       out[pm[3]] = pm[2].trim();
     }
   }
 }
 
-function scanVariableScopes(text) {
-  var cache = sourceScans(text);
-  if (cache.variableScopes) return cache.variableScopes;
-  var masked = editorAnalysisText(text, true);
-  var decls = scanFunctionDecls(masked);
-  var variables = [];
-  var scopes = [];
-  var braces = /[{}]/g;
-  var brace = braces.exec(masked);
-  var re = /([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*(?:<[^;=(){}]+>)?(?:\[\])*\??)[ \t]+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)[ \t]*(?=[=;,)\n]|$)/gu;
-  var parameterIndex = 0;
-  var m;
-  while (true) {
-    m = re.exec(masked);
-    // 每个候选只需关联最内层作用域。继续扫描结尾可补齐各作用域的闭合位置。
-    while (brace && (!m || brace.index < m.index)) {
-      if (brace[0] === '{') {
-        scopes.push({ end: masked.length });
-      } else if (scopes.length > 0) {
-        scopes.pop().end = brace.index;
-      }
-      brace = braces.exec(masked);
+// 尚未收到此版本的诊断时，只扫描光标可见的声明。跳过其他函数和已经结束的块。
+function pendingVariables(text, cursor, scan, out, capture) {
+  var masked = scan.masked || editorSourceView(text).masked;
+  var declarations = scanFunctionDecls(text, scan);
+  var ends = editorBlockEnds(scan, masked);
+  var re = /\{|([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*(?:<[^;=(){}]+>)?(?:\[\])*\??)[ \t]+([A-Za-z_\p{Script=Han}][\w\p{Script=Han}]*)[ \t]*(?=[=;,)\n]|$)/gu;
+  var next = 0;
+  while (re.lastIndex < cursor) {
+    var m = re.exec(masked);
+    if (!m || m.index >= cursor) break;
+    while (next < declarations.length && declarations[next].closeParen < m.index) next++;
+    var fn = declarations[next];
+    if (fn && m.index >= fn.start && m.index <= fn.closeParen) {
+      re.lastIndex = fn.bodyClose < cursor ? fn.bodyClose + 1 : fn.bodyOpen;
+      next++;
+      continue;
     }
-    if (!m) break;
+    if (m[0] === '{') {
+      if (capture && m.index === capture.open) capture.outer = Object.assign(Object.create(null), out);
+      var close = ends.get(m.index);
+      if (close < cursor) re.lastIndex = close + 1;
+      continue;
+    }
     var type = m[1], name = m[2];
-    if (/^(若|否则|选择|情况|循环|遍历|只要|返回|打印|新|使用|捕获|区域|命名空间)$/.test(type)) continue;
-    if (HINT_WORDS.indexOf(name) >= 0) continue;
-    while (parameterIndex < decls.length && decls[parameterIndex].closeParen <= m.index) parameterIndex++;
-    var parameter = decls[parameterIndex];
-    if (parameter && parameter.openParen < m.index) continue;
-    variables.push({ name: name, type: type, start: m.index, scope: scopes[scopes.length - 1] });
-  }
-  return cache.variableScopes = { variables: variables, declarations: decls };
-}
-
-function scanVariables(text, cursor) {
-  var out = {};
-  var { variables, declarations } = scanVariableScopes(text);
-  for (var i = 0; i < variables.length; i++) {
-    var variable = variables[i];
-    if (variable.start >= cursor) break;
-    if (!variable.scope || cursor <= variable.scope.end) out[variable.name] = variable.type;
+    if (/^(若|否则|选择|情况|循环|遍历|在|只要|返回|等待|异步|打印|新|使用|捕获|区域|命名空间)$/.test(type) || editorHintWords.has(name)) continue;
+    if (TYPE_MEMBERS[type] === TYPE_MEMBERS['异常'] && /捕获\s*\(\s*$/u.test(masked.slice(0, m.index))) {
+      var catchOpen = masked.indexOf('{', re.lastIndex);
+      if (catchOpen >= 0 && ends.get(catchOpen) < cursor) continue;
+    } else if (CsayLexical.followsTypeTest(masked, m.index)) {
+      var open = masked.indexOf('{', re.lastIndex);
+      if (open < 0 || open >= cursor || ends.get(open) < cursor || !/^\)\s*$/.test(masked.slice(re.lastIndex, open))) continue;
+    } else if (type === '是') continue;
+    out[name] = type;
   }
   addFunctionParams(out, declarations, cursor);
+}
+
+function loopElementType(text, scan, loop, vars, localOnly) {
+  if (loop.type && loop.type !== '条目') return loop.type;
+  if (loop.range) return '整数';
+  var masked = scan.masked || text;
+  var end = loop.end;
+  while (end > loop.from && /\s/.test(masked[end - 1])) end--;
+  if (end === loop.from && /^\$?["“＂]/.test(text.slice(loop.from, loop.end))) return '文本';
+  var source = vars[masked.slice(loop.from, end)];
+  if (source) {
+    if (source === '文本') return '文本';
+    if (source.endsWith('[]')) return source.slice(0, -2);
+    if (['列表', '集合', '队列', '栈'].includes(baseTypeName(source))) return genericArgsOf(source)[0] || '';
+  }
+  // 调用和成员链可能需要当前块以外的声明。
+  if (localOnly) return;
+  if (masked[loop.from] === '[' && masked[end - 1] === ']') {
+    var parts = splitParamsText(masked.slice(loop.from + 1, end - 1));
+    var offset = loop.from + 1, element;
+    for (var part of parts) {
+      offset += part.length;
+      var value = text.slice(offset - part.length, offset).trim();
+      var current = detectReceiverType(text, value, loop.from, vars) || receiverAt(text, offset, loop.from, vars)?.typeName;
+      if (!current || element && current !== element) return '';
+      element = current;
+      offset++;
+    }
+    return element || '';
+  }
+  var info = receiverAt(text, end, loop.from, vars);
+  if (info?.base === '文本') return '文本';
+  if (info?.base === '数组') return info.typeName.slice(0, -2);
+  if (info && ['列表', '集合', '队列', '栈'].includes(info.base)) return genericArgsOf(info.typeName)[0] || '';
+  return loop.type || '';
+}
+
+function pendingLoops(text, cursor, scan, vars, localOnly) {
+  for (var [start, loop] of editorLoopHeaders(scan)) {
+    if (start > cursor) break;
+    if (cursor > loop.stop) continue;
+    var type = loopElementType(text, scan, loop, vars, localOnly);
+    if (type === undefined) return false;
+    vars[loop.name] = type;
+  }
+  return true;
+}
+
+function scanVariables(text, cursor, capture) {
+  var scan = sourceScans(text);
+  var out = Object.assign(Object.create(null), scan.globalTypes);
+  if (!scan.checkedVariables) {
+    pendingVariables(text, cursor, scan, out, capture);
+    pendingLoops(text, cursor, scan, out);
+    return out;
+  }
+  scan.checkedVariables.visible(cursor, function (start, end, name, type) {
+    if (cursor === end && !/[\w\p{Script=Han}]$/u.test(text.slice(Math.max(0, cursor - 2), cursor))) return;
+    if (!type || type === '条目') {
+      var loop = editorLoopHeaders(scan).get(start);
+      if (loop?.name === name) type = loopElementType(text, scan, loop, out);
+    }
+    out[name] = type;
+  });
   return out;
 }
 
@@ -298,18 +371,104 @@ function completionPosition(editor, allowCallHead) {
   if (/(?:^|[^\w\p{Script=Han}])引\s*$/u.test(before)) return null;
   var afterNew = /(?:^|[^\w\p{Script=Han}])新\s*$/u.test(before);
   return { cur: cur, line: line, start: start, end: namePrefix.length + suffix.length,
-    word: word, dot: dot, afterNew: afterNew, callHead: callHead };
+    word: word, dot: dot, afterNew: afterNew, afterTest: CsayLexical.followsTypeTest(before), callHead: callHead };
+}
+
+function addVariableHints(pool, seen, vars, ownerMembers) {
+  for (var v in vars) {
+    if (Object.hasOwn(vars, v)) {
+      var fieldType = ownerMembers && ownerMembers._fields ? ownerMembers._fields[v] : '';
+      addHint(pool, seen, v, fieldType ? 'field' : 'variable', '', fieldType || vars[v], '', fieldType || '');
+    }
+  }
+  // 类内补全：把当前类及基类里尚未出现在局部变量中的字段和方法也列出来。
+  if (ownerMembers) {
+    for (var of = 0; of < ownerMembers.length; of++) {
+      var fieldName = ownerMembers[of];
+      var fieldType = ownerMembers._fields[fieldName];
+      if (fieldType && !seen[fieldName]) {
+        addHint(pool, seen, fieldName, 'field', '', fieldType, ownerMembers._docs[fieldName] || '', fieldType);
+      }
+    }
+  }
+}
+
+// 参数表、依赖、外围源码都未变时，仅在当前块重新推导局部变量。
+// 花括号必须配对，注释或原始字符串吞掉块末尾、出现嵌套声明时回到全文件扫描。
+function refreshBodyHints(body, raw, offset, size, cursor) {
+  var end = raw.length - body.suffix.length;
+  if (offset <= body.open || offset + size > end || !raw.startsWith(body.prefix) || !raw.endsWith(body.suffix)) return;
+  var view = editorSourceView(raw.slice(body.open, end + 1));
+  var scan = { masked: view.masked, text: view.text };
+  if (editorBlockEnds(scan, view.masked).get(0) !== view.masked.length - 1 ||
+      /(?:类|结构|接口|枚举)\s/.test(view.masked) || scanFunctionDecls(view.text, scan).length) return;
+  var vars = Object.assign(Object.create(null), body.outer);
+  pendingVariables(view.text, cursor - body.open, scan, vars);
+  Object.assign(vars, body.params);
+  if (!pendingLoops(view.text, cursor - body.open, scan, vars, true)) return;
+  var pool = body.globals.slice();
+  addVariableHints(pool, Object.create(body.seen), vars, body.members);
+  return pool;
 }
 
 function csayHint(editor, position) {
   var context = position || completionPosition(editor);
   if (!context) return null;
   var { cur, line, start, end, word, dot, afterNew, callHead } = context;
+  var tab = editor.state.csayTab;
+  var sourceContext = tab?.sourceContext;
+  var cursorOffset = editor.indexFromPos(cur);
+  // 实参或赋值表达式中连续输入同一个名称时，可见的声明不变。只保留最近一次候选来源。
+  var previous = editor.state.csayHintCache;
+  var doc = editor.getDoc();
+  var checked = tab?.checkedVariables && doc.isClean(tab.checkedVariables.generation);
+  var offset = cursorOffset - (cur.ch - start);
+  var size = end - start;
+  var unity = !!tab?.unitySource && typeof UNITY_FUNCTIONS !== 'undefined';
+  var sameContext = !checked && previous?.doc === doc && previous.sourceContext === sourceContext && previous.unity === unity;
+  // 已解析接收者时，成员名之外的源码完全相同才复用。当前版本的语义结果仍优先。
+  var memberQuery = dot && !checked && !callHead && !/[.．]/u.test(line.charAt(end));
+  var split = editorDottedNameAt?.(line, callHead ? end : cur.ch);
+  var canScanBody = !checked && !dot && !split && !callHead && !afterNew && !context.afterTest && word;
+  var canReuse = memberQuery || canScanBody &&
+    /[(（,，=＝][ \t]*$/.test(line.slice(0, start)) && /^[ \t]*(?:[,，;；)）]|$)/.test(line.slice(end));
+  if (sameContext && (memberQuery ? previous.member : canScanBody && !previous.member) &&
+      (previous.body || previous.prefix.length === offset)) {
+    var current = editor.getValue();
+    if (canReuse && previous.prefix.length === offset && current.length === offset + size + previous.suffix.length &&
+        current.startsWith(previous.prefix) && current.endsWith(previous.suffix)) {
+      if (previous.member && previous.candidates.length >= 64 && !previous.ordered) {
+        previous.ordered = previous.candidates.slice().sort(compareHintKinds);
+        previous.byName = new Map(previous.candidates.map(item => [item.word, item]));
+      }
+      if (previous.ordered && EditorMemberRankCache && editorPinyinPrefix && size === word.length && word.length <= 64) {
+        // 菜单选择和替换区间属于本次输入。只缓存已排好序、带签名的候选。
+        var ranks = previous.ranks ??= new EditorMemberRankCache();
+        var key = (afterNew ? 'new:' : 'member:') + word;
+        var list = ranks.get(key);
+        if (!list) {
+          var entries = rankCsayHints(previous.ordered, context, start, end, word, false, true, previous.byName);
+          list = csayHintItems(entries, false);
+          ranks.set(key, list);
+        }
+        return csayHintMenu(list.map(item => ({ ...item })), cur, start, end);
+      }
+      return filterCsayHints(previous.ordered || previous.candidates, context, start, end, word, false, !!previous.ordered);
+    }
+    var refreshed = previous.body && refreshBodyHints(previous.body, current, offset, size, cursorOffset);
+    if (refreshed) {
+      previous.candidates = refreshed;
+      previous.prefix = current.slice(0, offset);
+      previous.suffix = current.slice(offset + size);
+      return filterCsayHints(refreshed, context, start, end, word, false);
+    }
+  }
+  // 当前版本的语义结果优先，保留上一轮未检查的候选以便继续输入同一名称。
+  if (!checked) editor.state.csayHintCache = null;
   var text = allSourceText(editor);
-  var sourceContext = editor.state.csayTab?.sourceContext;
   var hidden = sourceContext?.hidden;
   var types = scanTypes(text);
-  var ownerName = enclosingClassName(text, editor.indexFromPos(cur));
+  var ownerName = enclosingClassName(text, cursorOffset);
   var ownerMembers = ownerName && types[ownerName] ? classMembers(text, types, ownerName) : null;
   var typeNames = Object.keys(types);
   var enums = scanEnums(text);
@@ -317,18 +476,17 @@ function csayHint(editor, position) {
   var funcs;
   var vars;
   var joined = false;
-  var split = editorDottedNameAt?.(line, callHead ? end : cur.ch);
   if (split) {
     var prefix = line.slice(0, split.start);
     var continuingAccess = /[.．]$/.test(prefix) || /^[ \t]*[?？][.．]/.test(line.slice(split.end));
     var declaration = /(?:^|[^\w\p{Script=Han}])(?:引|新)\s*$/u.test(prefix);
     if (!continuingAccess && !declaration) {
       funcs = scanFunctions(text);
-      vars = scanVariables(text, editor.indexFromPos(cur));
+      vars = scanVariables(text, cursorOffset);
       var root = split.parts[0];
       var knownRoot = Object.hasOwn(vars, root) || Object.hasOwn(funcs, root) || Object.hasOwn(types, root) ||
         Object.hasOwn(enums, root) || ownerMembers?.includes(root) || sourceContext?.globals.includes(root) ||
-        HINT_WORDS.includes(root) || receiverInfo(text, root, editor.indexFromPos(cur), vars);
+        HINT_WORDS.includes(root) || receiverInfo(text, root, cursorOffset, vars);
       if (!knownRoot) {
         joined = true;
         word = split.parts.join('');
@@ -348,17 +506,12 @@ function csayHint(editor, position) {
     if (enums[receiver]) {
       for (var ei = 0; ei < enums[receiver].length; ei++) addHint(pool, seen, enums[receiver][ei], 'field', '', receiver);
     }
-    if (typeof UNITY_ENUM_MEMBERS !== 'undefined' && UNITY_ENUM_MEMBERS[receiver]) {
+    if (unity && typeof UNITY_ENUM_MEMBERS !== 'undefined' && UNITY_ENUM_MEMBERS[receiver]) {
       for (var ui = 0; ui < UNITY_ENUM_MEMBERS[receiver].length; ui++) {
         addHint(pool, seen, UNITY_ENUM_MEMBERS[receiver][ui], 'field', '', receiver);
       }
     }
-    var info = receiverInfo(text, receiver, editor.indexFromPos(cur), vars);
-    if (!info && !receiver && /[)）]/.test(line.charAt(recvEnd - 1))) {
-      var absEnd = editor.indexFromPos(cur) - (cur.ch - recvEnd);
-      var resultType = callResultTypeAt(text, absEnd);
-      if (resultType) info = receiverInfoForType(text, resultType);
-    }
+    var info = receiverAt(text, cursorOffset - (cur.ch - recvEnd), cursorOffset, vars);
     if (info) {
       var genericArgs = genericArgsOf(info.typeName);
       var generic = genericArgs.length === 1 ? genericArgs[0] : '';
@@ -378,28 +531,39 @@ function csayHint(editor, position) {
           var memberStatic = !!(info.members._static && info.members._static[member]);
           var memberPrivate = !!(info.members._private && info.members._private[member]);
           var typeBase = info.typeName.replace(/<.*$/, '');
-          if (memberPrivate && typeBase !== ownerName) continue;
-          if (info.staticOnly && !memberStatic) continue;
-          if (!info.staticOnly && memberStatic) continue;
-          var method = info.members._methods && info.members._methods[member];
+          var method = info.members._methods?.[member];
           if (method) {
-            addHint(pool, seen, member, 'method', substitute(method.params), substitute(method.ret));
+            addCallableHint(pool, seen, member, 'method', visibleMethod(method, typeBase === ownerName, !!info.staticOnly), substitute);
           } else {
+            if (memberPrivate && typeBase !== ownerName) continue;
+            if (!!info.staticOnly !== memberStatic) continue;
             var fieldType = info.members._fields && info.members._fields[member];
             addHint(pool, seen, member, 'field', '', substitute(fieldType), '', substitute(fieldType));
           }
         }
       }
     }
+  } else if (context.afterTest) {
+    for (var testName of CsayLexical.typeTestNames.concat(CsayLexical.containerNames)) addHint(pool, seen, testName, testName === '空' ? 'word' : 'type');
+    for (var candidate of typeNames.concat(enumNames)) {
+      if (hidden?.has(candidate) || types[candidate]?._typeParams?.length) continue;
+      addHint(pool, seen, candidate, 'type', '', '', types[candidate]?._doc);
+    }
+    if (unity && typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+      for (var unityType of Object.keys(UNITY_TYPE_MEMBERS)) addHint(pool, seen, unityType, 'type');
+    }
+    if (unity && typeof UNITY_ENUM_MEMBERS !== 'undefined') {
+      for (var unityEnum of Object.keys(UNITY_ENUM_MEMBERS)) addHint(pool, seen, unityEnum, 'type');
+    }
   } else if (afterNew) {
     // 新 后面只可能是类型。
     for (var bt = 0; bt < HINT_TYPE_NAMES.length; bt++) addHint(pool, seen, HINT_TYPE_NAMES[bt], 'type');
-    if (typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+    if (unity && typeof UNITY_TYPE_MEMBERS !== 'undefined') {
       for (var ut in UNITY_TYPE_MEMBERS) {
         if (UNITY_TYPE_MEMBERS.hasOwnProperty(ut)) addHint(pool, seen, ut, 'type');
       }
     }
-    addUnityStructTypeHints(pool, seen);
+    if (unity) addUnityStructTypeHints(pool, seen);
     for (var tn = 0; tn < typeNames.length; tn++) {
       if (hidden?.has(typeNames[tn])) continue;
       addHint(pool, seen, typeNames[tn], 'type', '', '', types[typeNames[tn]]._doc);
@@ -409,14 +573,14 @@ function csayHint(editor, position) {
       for (var om = 0; om < ownerMembers.length; om++) {
         var methodName = ownerMembers[om];
         var method = ownerMembers._methods && ownerMembers._methods[methodName];
-        if (method) addHint(pool, seen, methodName, 'method', method.params, method.ret, method.doc);
+        addCallableHint(pool, seen, methodName, 'method', method);
       }
     }
     funcs ||= scanFunctions(text);
     for (var fn in funcs) {
-      if (funcs.hasOwnProperty(fn) && !hidden?.has(fn)) addHint(pool, seen, fn, 'function', funcs[fn].params, funcs[fn].ret, funcs[fn].doc);
+      if (Object.hasOwn(funcs, fn) && !hidden?.has(fn)) addCallableHint(pool, seen, fn, 'function', funcs[fn]);
     }
-    if (typeof UNITY_FUNCTIONS !== 'undefined') {
+    if (unity) {
       for (var uf = 0; uf < UNITY_FUNCTIONS.length; uf++) {
         var unityFunc = UNITY_FUNCTIONS[uf];
         addHint(pool, seen, unityFunc.name, 'function', unityFunc.params, unityFunc.ret);
@@ -426,17 +590,21 @@ function csayHint(editor, position) {
       if (hidden?.has(typeNames[un])) continue;
       addHint(pool, seen, typeNames[un], 'type', '', '', types[typeNames[un]]._doc);
     }
-    if (typeof UNITY_TYPE_MEMBERS !== 'undefined') {
+    if (unity && typeof UNITY_TYPE_MEMBERS !== 'undefined') {
       for (var utn in UNITY_TYPE_MEMBERS) {
         if (UNITY_TYPE_MEMBERS.hasOwnProperty(utn)) addHint(pool, seen, utn, 'type');
       }
     }
-    if (typeof UNITY_ENUM_MEMBERS !== 'undefined') {
+    if (unity && typeof UNITY_ENUM_MEMBERS !== 'undefined') {
       for (var uen in UNITY_ENUM_MEMBERS) {
         if (UNITY_ENUM_MEMBERS.hasOwnProperty(uen)) addHint(pool, seen, uen, 'type');
       }
     }
-    addUnityStructTypeHints(pool, seen);
+    if (unity && typeof UNITY_DELEGATES !== 'undefined') {
+      for (var eventType of Object.keys(UNITY_DELEGATES))
+        addHint(pool, seen, eventType, 'type', '', '', '委托 ' + eventType + UNITY_DELEGATES[eventType]);
+    }
+    if (unity) addUnityStructTypeHints(pool, seen);
     for (var en = 0; en < enumNames.length; en++) {
       if (hidden?.has(enumNames[en])) continue;
       addHint(pool, seen, enumNames[en], 'type');
@@ -444,65 +612,127 @@ function csayHint(editor, position) {
     for (var name of sourceContext?.globals || []) addHint(pool, seen, name, 'variable');
     for (var k = 0; k < HINT_WORDS.length; k++) {
       if (HINT_TYPE_NAMES.indexOf(HINT_WORDS[k]) >= 0) addHint(pool, seen, HINT_WORDS[k], 'type');
-      else if (HINT_DETAIL[HINT_WORDS[k]] !== undefined) addHint(pool, seen, HINT_WORDS[k], 'function');
+      else if (HINT_DETAIL[HINT_WORDS[k]] !== undefined) addHint(pool, seen, HINT_WORDS[k], 'function', undefined, BUILTIN_RESULT_TYPES[HINT_WORDS[k]]);
       else addHint(pool, seen, HINT_WORDS[k], 'word');
     }
-    vars ||= scanVariables(text, editor.indexFromPos(cur));
-    for (var v in vars) {
-      if (vars.hasOwnProperty(v)) {
-        var fieldType = ownerMembers && ownerMembers._fields ? ownerMembers._fields[v] : '';
-        addHint(pool, seen, v, fieldType ? 'field' : 'variable', '', fieldType || vars[v], '', fieldType || '');
+    if (canScanBody) {
+      var decls = scanFunctionDecls(text);
+      var index = decls.findIndex(function (fn) { return fn.bodyOpen < offset && offset + size <= fn.bodyClose; });
+      var activeFunction = decls[index];
+      if (activeFunction && !vars && text[activeFunction.bodyOpen] === '{' && text[activeFunction.bodyClose] === '}' &&
+          !(decls[index + 1]?.start < activeFunction.bodyClose) &&
+          !/(?:类|结构|接口|枚举)\s/.test(sourceScans(text).masked.slice(activeFunction.bodyOpen, activeFunction.bodyClose))) {
+        var body = { open: activeFunction.bodyOpen, seen, members: ownerMembers, globals: pool.slice(), params: Object.create(null) };
+        addFunctionParams(body.params, decls, cursorOffset);
+        seen = Object.create(seen);
       }
     }
-    // 类内补全：把当前类及基类里尚未出现在局部变量中的字段和方法也列出来。
-    if (ownerMembers) {
-      for (var of = 0; of < ownerMembers.length; of++) {
-        var fieldName = ownerMembers[of];
-        var fieldType = ownerMembers._fields[fieldName];
-        if (fieldType && !seen[fieldName]) {
-          addHint(pool, seen, fieldName, 'field', '', fieldType, ownerMembers._docs[fieldName] || '', fieldType);
-        }
-      }
-    }
+    vars ||= scanVariables(text, cursorOffset, body);
+    addVariableHints(pool, seen, vars, ownerMembers);
   }
 
-  var list = [];
+  if (activeFunction || memberQuery && !joined && pool.length) {
+    var raw = editor.getValue();
+    if (body?.outer && activeFunction.bodyClose < raw.length) {
+      body.prefix = raw.slice(0, body.open + 1);
+      body.suffix = raw.slice(activeFunction.bodyClose);
+    } else body = null;
+    editor.state.csayHintCache = { doc, sourceContext, unity, candidates: pool, body, member: memberQuery,
+      prefix: raw.slice(0, offset), suffix: raw.slice(offset + size) };
+  }
+  return filterCsayHints(pool, context, start, end, word, joined);
+}
+
+var compareHintNames = new Intl.Collator('zh').compare;
+var hintKindRank = { type: 0, function: 1, method: 2, field: 3, variable: 4, word: 5 };
+
+function compareHintKinds(a, b) {
+  return (hintKindRank[a.kind || 'word'] ?? 9) - (hintKindRank[b.kind || 'word'] ?? 9) ||
+    a.word.length - b.word.length || compareHintNames(a.word, b.word);
+}
+
+function filterCsayHints(candidates, context, start, end, word, joined, ordered) {
+  var entries = rankCsayHints(candidates, context, start, end, word, joined, ordered);
+  return csayHintMenu(csayHintItems(entries, joined), context.cur, start, end);
+}
+
+function rankCsayHints(candidates, context, start, end, word, joined, ordered, byName) {
+  var { line, afterNew, callHead } = context;
+  if (!joined && editorHanCandidates) candidates = editorHanCandidates(word, candidates, 'word');
+  var matcher = joined ? function (name) { return name === word; } :
+    createEditorNameMatcher?.(word, editorPinyinPrefix) ||
+    function (name) { return name.startsWith(word) ? { kind: 'prefix', score: 0 } : null; };
   var currentName = line.slice(start, end);
   var hasCall = /^[ \t]*[（(]/.test(line.slice(end));
-  if (callHead && !joined && pool.some(function (item) { return item.name === currentName; })) return null;
-  var hasExact = pool.some(function (item) { return item.name === currentName && (!hasCall || item.call || afterNew); });
-  if (!joined && hasExact && word && word.length < currentName.length) return null;
-  var matchCandidate = createEditorNameMatcher?.(word);
-  for (var i = 0; i < pool.length; i++) {
-    var item = pool[i];
-    if (callHead && !item.call) continue;
-    if (joined) {
-      if (item.name !== word || (hasCall && !item.call)) continue;
-      item.matchScore = 0;
-      item.matchKind = 'typo';
-      item.detail = item.detail ? '合并名称 · ' + item.detail : '合并名称';
-      list.push(item);
-      continue;
+  var hasExact = false;
+  if (byName) {
+    var exact = byName.get(currentName);
+    hasExact = !!exact && (!hasCall || afterNew || callableHint(exact));
+  } else if (!joined) {
+    for (var exact of candidates) {
+      if (exact.word !== currentName || !matcher(currentName)) continue;
+      if (callHead) return [];
+      if (!hasCall || afterNew || callableHint(exact)) { hasExact = true; break; }
     }
-    if (item.name === currentName && (!item.call || hasCall)) continue;
-    var match = matchCandidate ? matchCandidate(item.name)
-      : item.name.startsWith(word) ? { kind: 'prefix', score: 0 } : null;
-    if (!match || (hasExact && match.kind !== 'prefix')) continue;
-    item.matchScore = match.score + (hasCall && !afterNew && !item.call ? 5 : 0);
-    item.matchKind = match.kind;
-    if (match.kind === 'typo') item.detail = item.detail ? '拼写建议 · ' + item.detail : '拼写建议';
-    if (match.kind === 'homophone') item.detail = item.detail ? '同音建议 · ' + item.detail : '同音建议';
-    list.push(item);
+    if (hasExact && word && word.length < currentName.length) return [];
   }
-  var rank = { type: 0, function: 1, method: 2, field: 3, variable: 4, word: 5 };
-  list.sort(function (a, b) {
-    var ra = rank[a.kind] === undefined ? 9 : rank[a.kind];
-    var rb = rank[b.kind] === undefined ? 9 : rank[b.kind];
-    return a.matchScore - b.matchScore || ra - rb || a.name.length - b.name.length || a.name.localeCompare(b.name, 'zh');
+  var pool = [];
+  if (word && !joined && !context.dot && !callHead && !context.afterTest && /^[qh且或]/i.test(word) &&
+      CsayLexical.followsOperand(line, start)) {
+    for (var [logic, desc] of Object.entries(CsayLexical.logicWords)) {
+      var logicalMatch = matcher(logic);
+      if (logicalMatch && logic !== currentName) {
+        pool.push({ candidate: { word: logic, kind: 'word', desc }, call: false, match: logicalMatch, score: logicalMatch.score });
+      }
+    }
+  }
+  var prefix = hasExact && word.toLowerCase();
+  var matchAt = ordered && !joined && createEditorListMatcher && candidates.length >= 64
+    ? createEditorListMatcher(word, candidates, 'word', editorPinyinPrefix) : matcher;
+  var buckets = ordered ? [] : null;
+  for (var i = 0; i < candidates.length; i++) {
+    var candidate = candidates[i];
+    if (prefix && !candidate.word.startsWith(word) && !candidate.word.toLowerCase().startsWith(prefix)) continue;
+    var match = matchAt(candidate.word, i);
+    if (!match || (hasExact && match.kind !== 'prefix')) continue;
+    var call = callableHint(candidate);
+    if (!call && (callHead || joined && hasCall)) continue;
+    if (!joined && candidate.word === currentName && (!call || hasCall)) continue;
+    var score = joined ? 0 : match.score + (hasCall && !afterNew && !call ? 5 : 0);
+    var bucket = buckets ? (buckets[score] ??= []) : pool;
+    if (bucket.length < 200 || !ordered) bucket.push({ candidate, call, match, score });
+    if (ordered && !word && !hasCall && bucket.length === 200) break;
+  }
+  if (buckets) {
+    for (var group of buckets) {
+      if (!group) continue;
+      for (var entry of group) {
+        pool.push(entry);
+        if (pool.length === 200) return pool;
+      }
+    }
+  } else pool.sort(function (a, b) {
+    return a.score - b.score || compareHintKinds(a.candidate, b.candidate);
   });
+  return pool.length > 200 ? pool.slice(0, 200) : pool;
+}
+
+function csayHintItems(entries, joined) {
+  return entries.map(function (entry) {
+    var item = makeHint(entry.candidate, entry.match, entry.call);
+    item.matchScore = entry.score;
+    item.matchKind = joined ? 'typo' : entry.match.kind;
+    var note = joined ? '合并名称' : item.matchKind === 'pinyin' ? entry.match.filterText :
+      item.matchKind === 'typo' ? '拼写建议' : item.matchKind === 'homophone' ? '同音建议' : '';
+    if (note) item.detail = item.detail ? note + ' · ' + item.detail : note;
+    return item;
+  });
+}
+
+function csayHintMenu(list, cur, start, end) {
   if (!list.length) return null;
   return {
-    list: list.slice(0, 200),
+    list: list,
     from: CodeMirror.Pos(cur.line, start),
     to: CodeMirror.Pos(cur.line, end)
   };
@@ -569,7 +799,7 @@ function completeEditorTab(editor) {
   if (!SETTINGS.tabCompletion || editor.getOption('readOnly') || editor.getMode().name !== 'csay' ||
       editor.somethingSelected() || editor.listSelections().length > 1) return insertEditorIndent(editor);
   var position = completionPosition(editor);
-  if (!position || (!position.dot && !position.afterNew && !/^[A-Za-z_\p{Script=Han}]/u.test(position.word))) return insertEditorIndent(editor);
+  if (!position || (!position.dot && !position.afterNew && !position.afterTest && !/^[A-Za-z_\p{Script=Han}]/u.test(position.word))) return insertEditorIndent(editor);
   var hints = csayHint(editor, position);
   if (!hints) return insertEditorIndent(editor);
   cancelCsayHintRefresh(editor);
@@ -605,11 +835,16 @@ function queueCsayHint(editor) {
     editor.state.csayHintFrame = 0;
     if (!editor.hasFocus() || !csayHintLocationIsCurrent(editor, editor.state.csayHintInput)) return;
     var position = completionPosition(editor, true);
-    var relevant = position && (position.dot || position.afterNew || /^[A-Za-z_\p{Script=Han}]/u.test(position.word));
+    var relevant = position && (position.dot || position.afterNew || position.afterTest || /^[A-Za-z_\p{Script=Han}]/u.test(position.word));
     var hints = relevant ? csayHint(editor, position) : null;
     if (hints) showCsayHint(editor, hints);
     else editor.closeHint();
   });
+}
+
+function unityFunctionHint(enabled, name) {
+  if (!enabled || typeof UNITY_FUNCTIONS === 'undefined') return null;
+  return UNITY_FUNCTIONS.find(function (item) { return item.name === name; }) || null;
 }
 
 var unityHintsScript;
@@ -617,7 +852,9 @@ function loadUnityHints() {
   if (unityHintsScript) return;
   var script = document.createElement('script');
   script.src = editorHintAssets?.unityHints || '/editor/unity-hints.js';
-  script.onload = function () { refreshCsayHintSources(cm); };
+  script.onload = function () {
+    for (var tab of TABS) if (tab.unitySource) refreshCsayHintSources(tab.doc.getEditor());
+  };
   script.onerror = function () { script.remove(); unityHintsScript = null; };
   unityHintsScript = script;
   document.head.appendChild(script);

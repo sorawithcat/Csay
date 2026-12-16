@@ -136,6 +136,7 @@ function bindCsayEditing(editor) {
   editor.addKeyMap({ Enter: expandEditorBraces });
   var input = editor.getInputField();
   input.addEventListener('compositionstart', function () {
+    hideCallSignature(editor);
     editor.state.csayComposition = { doc: editor.getDoc() };
     cancelCsayHintRefresh(editor);
     editor.closeHint();
@@ -149,6 +150,7 @@ function bindCsayEditing(editor) {
       editor.state.csayComposition = null;
       if (editor.getDoc() !== composition.doc) return;
       editingComplete(editor, text);
+      queueCallSignature(editor, text);
       if (text) queueCsayHint(editor);
     }, 0);
   });
@@ -157,14 +159,19 @@ function bindCsayEditing(editor) {
     cancelCsayHintRefresh(editor);
   });
   input.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape') cancelCsayHintRefresh(editor);
+    if (event.key === 'Escape') {
+      hideCallSignature(editor);
+      cancelCsayHintRefresh(editor);
+    }
   });
   editor.on('keydown', function (editor, event) {
     if (editor.state.csayComposition || event.isComposing || event.keyCode === 229) event.codemirrorIgnore = true;
   });
   editor.on('inputRead', function (editor, change) {
     if (editor.state.csayComposition || change.origin !== '+input') return;
-    editingComplete(editor, change.text.join('\n'));
+    var text = change.text.join('\n');
+    editingComplete(editor, text);
+    queueCallSignature(editor, text);
   });
   editor.on('changes', function (editor, changes) {
     if (editor.state.csayComposition) return;

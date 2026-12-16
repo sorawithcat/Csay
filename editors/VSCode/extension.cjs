@@ -29,7 +29,8 @@ async function activate(context) {
   const watchers = ['**/*.csay', '**/Csay中文别名.json'].map(pattern => vscode.workspace.createFileSystemWatcher(pattern));
   context.subscriptions.push(...watchers);
   client = new LanguageClient('csay', 'Csay', { command, args: ['--experimental-strip-types', server], transport: TransportKind.stdio }, {
-    documentSelector: [{ scheme: 'file', language: 'csay' }], synchronize: { fileEvents: watchers },
+    documentSelector: [{ scheme: 'file', language: 'csay' }, { scheme: 'file', pattern: '**/*.csayproj' }],
+    synchronize: { fileEvents: watchers },
   });
   await client.start();
 }

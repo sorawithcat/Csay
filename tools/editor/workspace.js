@@ -86,7 +86,9 @@ async function restoreSessionFiles(session) {
   var files = session.files.filter(function (f) { return f && typeof f.path === 'string' && f.path; });
   var savedOrder = new Map(files.map(function (f, index) { return [editorPathKey(f.path), index]; }));
   var preferred = files.find(function (f) { return f.path === session.active; }) || files[files.length - 1];
+  var initialRequest = treeRequest;
   var treeReady = session.root ? loadTree(session.root) : null;
+  var recoveredDir = '';
   var failures = [];
   async function read(f) {
     try { return await readEditorFile(f.path); }
@@ -94,7 +96,8 @@ async function restoreSessionFiles(session) {
   }
   function restore(data, f, cursor) {
     if (!data) return null;
-    if (!treeReady && !TREE_ROOT) treeReady = loadTree(data.unityProject ? data.unityProject.assets : data.dir);
+    recoveredDir ||= data.unityProject ? data.unityProject.assets : data.dir;
+    if (!treeReady && !TREE_ROOT && treeRequest === initialRequest) treeReady = loadTree(recoveredDir);
     var existing = TABS.find(function (t) { return editorPathKey(t.path) === editorPathKey(data.file); });
     if (existing) return existing;
     var t = addTab(data, f, true);
@@ -112,7 +115,12 @@ async function restoreSessionFiles(session) {
     var loaded = start === 0 ? await firstBatch : await Promise.all(batch.map(read));
     batch.forEach(function (f, index) { restore(loaded[index], f, f.cursor); });
   }
-  await treeReady;
+  var result = await treeReady;
+  // 上次的目录可能已被移动。仅在没有更新的打开请求时恢复文件树。
+  if (!TREE_ROOT && (result?.missing === treeRequest || (!treeReady && treeRequest === initialRequest))) {
+    if (result?.missing) failures.unshift(session.root + '：' + result.error);
+    await loadTree(recoveredDir);
+  }
 
   var selected = current();
   TABS.sort(function (a, b) {
@@ -138,6 +146,7 @@ function showDockedFile(editor, t) {
   if (editor.state.csayTab === t) return;
   loading = true;
   editor.state.csayTab = t;
+  editor.state.csayHintCache = editor.state.csaySourceText = null;
   editor.setOption('readOnly', !!(t && t.readOnly));
   editor.swapDoc(t ? t.doc : new CodeMirror.Doc('', 'csay'));
   if (t) refreshTabFileView(t);
@@ -255,8 +264,7 @@ function activate(idx, focus) {
   if (focus !== false) focusEditorView(cm);
   if (previousDoc !== t.doc || !t.problems) scheduleCheck(t);
   updateCursor();
-  if (!t.preview) loadUnityHints();
-  refreshWorkspaceSources();
+  if (t.unitySource) loadUnityHints();
   saveSession();
 }
 function tabDisplayText(data) {
@@ -284,9 +292,13 @@ function addTab(data, placement, background) {
   };
   if (isMarkdownTab(t)) t.markdownMode = t.markdownPreference = readMarkdownMode(t, placement);
   TABS.push(t);
-  t.doc.on('change', function () {
-    if (t.readOnly || !TABS.includes(t)) return;
-    syncTabDirty(t);
+  t.docSize = t.doc.indexFromPos({ line: t.doc.lastLine(), ch: Infinity });
+  t.doc.on('change', function (doc, change) {
+    if (!TABS.includes(t)) return;
+    t.docSize += changedTextLength(change.text) - changedTextLength(change.removed);
+    if (t.readOnly) return;
+    if (!t.preview) trackDebugBreakpoints(t, change);
+    syncTabDirty(t, change.from.line);
     queueEditorSourceCheck(t);
     if (timelineSelection?.tab === t) {
       clearTimeout(t.timelineDiffTimer);
@@ -296,9 +308,39 @@ function addTab(data, placement, background) {
   if (!background) activate(TABS.length - 1);
   return t;
 }
-function syncTabDirty(t) {
+function changedTextLength(lines) {
+  var size = lines.length - 1;
+  for (var i = 0; i < lines.length; i++) size += lines[i].length;
+  return size;
+}
+
+// 批量替换和撤销时，一次事件到达前文档可能已应用多项改动。只在确实找到不同的行时提前退出。
+function tabContentChanged(t, editedLine) {
+  var base = t.savedLines;
+  if (!base || base.text !== t.savedContent) {
+    base = t.savedLines = { text: t.savedContent, lines: t.doc.splitLines(t.savedContent), mismatch: -1 };
+  }
+  if (base.lines.length !== t.doc.lineCount()) return true;
+  if (editedLine !== undefined && editedLine < base.lines.length && t.doc.getLine(editedLine) !== base.lines[editedLine]) {
+    base.mismatch = editedLine;
+    return true;
+  }
+  if (base.mismatch >= 0 && t.doc.getLine(base.mismatch) !== base.lines[base.mismatch]) return true;
+  base.mismatch = -1;
+  var i = 0;
+  t.doc.iter(function (line) {
+    if (line.text !== base.lines[i]) {
+      base.mismatch = i;
+      return true;
+    }
+    i++;
+  });
+  return base.mismatch >= 0;
+}
+
+function syncTabDirty(t, editedLine) {
   var wasDirty = t.dirty;
-  t.dirty = t.doc.getValue() !== t.savedContent.replace(/\r\n?/g, '\n');
+  t.dirty = tabContentChanged(t, editedLine);
   if (t.dirty) recordEditorDraft(t);
   else if (wasDirty) clearEditorDraft(t);
   if (t.dirty !== wasDirty) renderTabs();
@@ -407,7 +449,7 @@ async function closeOtherTabs(keep) {
 }
 function openPath(path, line, col, placement) {
   if (!path) return Promise.resolve(false);
-  if (/\.csayproj$/i.test(path)) { selectTreePath(path); editProject(); return Promise.resolve(true); }
+  if (/\.csayproj$/i.test(path)) { selectTreePath(path); return editProject(path); }
   for (var i = 0; i < TABS.length; i++) {
     if (editorPathKey(TABS[i].path) === editorPathKey(path)) {
       activate(i);
@@ -477,11 +519,11 @@ function replaceTabText(t, text) {
   t.doc.setCursor(cursor);
 }
 
-function requestFormat(text) {
+function requestFormat(text, selection) {
   return fetch('/api/format', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({
-      text: text,
+      text: text, selection: selection,
       indent: ' '.repeat(Number(SETTINGS.tabSize) || 4),
       braceStyle: SETTINGS.formatBrace,
       blankLines: SETTINGS.formatBlankLines,
@@ -528,7 +570,7 @@ function saveTab(t, options) {
           var savedText = t.savedContent.replace(/\r\n?/g, '\n');
           if (savedText !== text && t.doc.getValue() === text) replaceTabText(t, savedText);
           syncTabDirty(t);
-          refreshWorkspaceSources();
+          recheckDependencies(path, t);
           refreshUnityAliasTabs(path);
           t.timelineError = d.timelineError;
           if (d.timelineError) setStatus(d.timelineError, 'err');
@@ -552,12 +594,30 @@ function doSave(silent) {
     return ok;
   });
 }
-function saveAll() {
-  var chain = Promise.resolve(true);
-  for (var i = 0; i < TABS.length; i++) {
-    (function (t) { chain = chain.then(function (ok) { return ok ? saveTab(t) : false; }); })(TABS[i]);
+async function saveAll(changedTabs) {
+  var tabs = changedTabs || TABS.slice();
+  for (var t of tabs) {
+    if (!TABS.includes(t) || t.readOnly) continue;
+    if (t.pendingSave && !(await t.pendingSave)) return false;
+    if (TABS.includes(t) && (!changedTabs || t.dirty) && !(await saveTab(t))) return false;
   }
-  return chain;
+  if (tabs.some(t => TABS.includes(t) && t.dirty && !t.readOnly)) {
+    setStatus('保存期间有新的修改，请再次保存', 'err');
+    return false;
+  }
+  return true;
+}
+
+async function saveChangedTabs() {
+  var tabs = TABS.filter(t => !t.readOnly && (t.dirty || t.pendingSave));
+  if (!tabs.length) { setStatus('没有需要保存的更改'); return true; }
+  var conflict = tabs.find(t => t.diskChange);
+  if (conflict) { setStatus('请先核对磁盘上的更改：' + conflict.path, 'err'); return false; }
+  setStatus('正在保存 ' + tabs.length + ' 个文件…');
+  if (!(await saveAll(tabs))) return false;
+  var issue = tabs.find(t => t.timelineError);
+  setStatus(issue ? issue.timelineError : '已保存全部更改', issue ? 'err' : 'ok');
+  return true;
 }
 var editorRun = null;
 var runForm = document.getElementById('runInputForm');
@@ -675,7 +735,7 @@ function showReferences(d) {
     setStatus('没有找到引用');
     return;
   }
-  var html = '<div class="prob" style="cursor:default"><strong>' + esc(d.name) + '</strong> 共 ' + d.refs.length + ' 处引用'
+  var html = '<div class="prob" style="cursor:default"><strong>' + esc(d.name) + '</strong> 共 ' + d.total + ' 处引用'
     + (d.truncated ? '（只显示前 200 处）' : '') + '</div>';
   for (var i = 0; i < d.refs.length; i++) {
     var r = d.refs[i];
@@ -691,7 +751,7 @@ function showReferences(d) {
       openLocation(this.dataset.file, Number(this.dataset.line), Number(this.dataset.col));
     });
   }
-  setStatus(d.refs.length + ' 处引用', 'ok');
+  setStatus(d.total + ' 处引用', 'ok');
 }
 function gotoLine(line, col, editor, preserveMarkdownPreview) {
   editor = editor || cm;

@@ -129,7 +129,8 @@ function bindEditorImageView(editor) {
   root.addEventListener('keydown', function (event) {
     if (event.ctrlKey && event.key.toLowerCase() === 's') {
       event.preventDefault();
-      exportEditorImage(view.tab);
+      if (event.shiftKey) saveChangedTabs();
+      else exportEditorImage(view.tab);
     }
   });
   return view;

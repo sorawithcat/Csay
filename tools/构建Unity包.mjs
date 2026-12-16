@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { packageFiles, verifyToolchainFiles } from './包校验.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const unity = join(root, 'editors', 'Unity')
@@ -42,6 +43,7 @@ mkdirSync(toolchain)
 for (const name of ['package.json', 'src', 'tools', 'docs', 'examples']) {
   cpSync(join(root, name), join(toolchain, name), { recursive: true })
 }
+verifyToolchainFiles(packageFiles(toolchain, true))
 
 const nodeStage = join(build, 'node')
 mkdirSync(nodeStage)

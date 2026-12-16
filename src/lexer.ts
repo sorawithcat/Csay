@@ -6,7 +6,6 @@ import {
   type Token, type Diagnostic, type StringSegment,
 } from './token.ts'
 
-const NAME_START = new RegExp(lexical.nameStart, 'u')
 const IDENTIFIER = new RegExp(lexical.identifier, 'uy')
 const SURROGATE = /[\uD800-\uDBFF]/
 const DIGIT = lexical.digit
@@ -34,10 +33,13 @@ export class Lexer {
   private diags: Diagnostic[] = []
   private withRanges = false
   private warnedFullwidthSpace = false
+  /** 只有排版时收集，避免把字符串里的斜杠当成注释。 */
+  commentStarts?: number[]
 
   constructor(src: string, startLine = 1, startCol = 1) {
     // 统一换行，去掉 BOM
-    this.src = src.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '')
+    const text = src.charCodeAt(0) === 0xfeff ? src.slice(1) : src
+    this.src = text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text
     this.line = startLine
     this.col = startCol
   }
@@ -45,11 +47,14 @@ export class Lexer {
   get sourceText(): string { return this.src }
   get diagnostics(): readonly Diagnostic[] { return this.diags }
 
-  tokenize(withRanges = false): { tokens: Token[]; diags: Diagnostic[] } {
+  tokenize(withRanges = false, trackBlocks = false): { tokens: Token[]; diags: Diagnostic[] } {
     this.withRanges = withRanges
     const tokens: Token[] = []
     for (;;) {
       const tok = this.nextToken()
+      if (trackBlocks && !withRanges && tok.kind === 'op' && (tok.text === '{' || tok.text === '}')) {
+        tok.range = { start: this.pos - 1, end: this.pos }
+      }
       tokens.push(tok)
       if (tok.kind === 'eof') break
     }
@@ -59,10 +64,11 @@ export class Lexer {
   nextToken(withRanges?: boolean): Token {
     if (withRanges !== undefined) this.withRanges = withRanges
     this.skipTrivia()
-    const start = this.pos
+    let start = this.pos
     let token = this.readToken()
     while (!token) {
       this.skipTrivia()
+      start = this.pos
       token = this.readToken()
     }
     if (this.withRanges) token.range = { start, end: this.pos }
@@ -105,6 +111,17 @@ export class Lexer {
       return { kind: 'eof', text: '', line, col }
     }
 
+    // 直接在源码当前位置匹配完整名称，省去重复检查首字和分配正则结果数组。
+    if (this.src.charCodeAt(this.pos) >= 65) {
+      IDENTIFIER.lastIndex = this.pos
+      if (IDENTIFIER.test(this.src)) {
+        const text = this.src.slice(this.pos, IDENTIFIER.lastIndex)
+        this.pos = IDENTIFIER.lastIndex
+        this.col += SURROGATE.test(text) ? [...text].length : text.length
+        const kind = KEYWORDS.has(text) ? 'keyword' : 'ident'
+        return { kind, text, line, col }
+      }
+    }
     const ch = this.peek()
 
     if (ch === '"' && this.peek(1) === '"' && this.peek(2) === '"') {
@@ -124,8 +141,6 @@ export class Lexer {
     }
 
     if (DIGIT.test(ch)) return this.readNumber(line, col)
-
-    if (this.isIdentStart(ch)) return this.readIdent(line, col)
 
     const half = operatorChar(ch)
     if (TWO_CHAR_PREFIXES.has(half)) {
@@ -153,7 +168,7 @@ export class Lexer {
     }
     if (OPERATORS_1.has(half)) {
       this.advance(ch)
-      return { kind: 'op', text: half, line, col, ...(ch !== half ? { written: ch } : {}) }
+      return ch === half ? { kind: 'op', text: half, line, col } : { kind: 'op', text: half, line, col, written: ch }
     }
 
     this.advance(ch)
@@ -165,7 +180,7 @@ export class Lexer {
 
   private skipTrivia(): void {
     for (;;) {
-      const ch = this.peek()
+      const ch = this.src[this.pos]
       if (ch === ' ' || ch === '\t' || ch === '\n') {
         this.advance(ch)
         continue
@@ -189,10 +204,12 @@ export class Lexer {
       }
       const next = ch === '/' || ch === '／' ? commentChar(this.peek(1)) : ''
       if (next === '/') {
+        this.commentStarts?.push(this.pos)
         while (this.pos < this.src.length && this.peek() !== '\n') this.advance()
         continue
       }
       if (next === '*') {
+        this.commentStarts?.push(this.pos)
         const start = this.pos
         const line = this.line
         const col = this.col
@@ -224,21 +241,6 @@ export class Lexer {
       }
       return
     }
-  }
-
-  // ---- 标识符与保留字 ----
-
-  private isIdentStart(ch: string): boolean {
-    return NAME_START.test(ch)
-  }
-
-  private readIdent(line: number, col: number): Token {
-    IDENTIFIER.lastIndex = this.pos
-    const text = IDENTIFIER.exec(this.src)![0]
-    this.pos = IDENTIFIER.lastIndex
-    this.col += SURROGATE.test(text) ? [...text].length : text.length
-    const kind = KEYWORDS.has(text) ? 'keyword' : 'ident'
-    return { kind, text, line, col }
   }
 
   // ---- 数字 ----
@@ -453,7 +455,9 @@ export class Lexer {
     if (this.peek() === '}') this.advance() // 吃掉 }
 
     const inner = new Lexer(sub, startLine, startCol + 1)
+    if (this.commentStarts) inner.commentStarts = []
     const r = inner.tokenize(this.withRanges)
+    if (inner.commentStarts) for (const offset of inner.commentStarts) this.commentStarts!.push(start + offset)
     if (this.withRanges) {
       function shift(range: { start: number; end: number } | undefined): void {
         if (range) { range.start += start; range.end += start }

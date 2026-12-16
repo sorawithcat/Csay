@@ -1,0 +1,103 @@
+// 由 Player 编译服务或 --watch 独占。只编译生成的源码，不在编译器里执行模块。
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using System.Text;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Text;
+
+internal sealed class Host
+{
+    private static readonly Encoding Utf8 = new UTF8Encoding(false);
+    private static readonly EmitOptions Embedded = new EmitOptions(debugInformationFormat: DebugInformationFormat.Embedded);
+    private static readonly CSharpCompilationOptions Options = new CSharpCompilationOptions(
+        OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release, deterministic: true);
+    private CSharpCompilation compilation;
+    private SyntaxTree tree;
+    private string source;
+
+    private SyntaxTree Change(string next)
+    {
+        int start = 0, end = 0;
+        int limit = Math.Min(source.Length, next.Length);
+        while (start < limit && source[start] == next[start]) start++;
+        while (end < limit - start && source[source.Length - end - 1] == next[next.Length - end - 1]) end++;
+        var change = new TextChange(TextSpan.FromBounds(start, source.Length - end),
+            next.Substring(start, next.Length - end - start));
+        return tree.WithChangedText(tree.GetText().WithChanges(change));
+    }
+
+    private string Compile(JsonElement request, bool unity)
+    {
+        var text = request.GetProperty("source").GetString();
+        if (request.TryGetProperty("references", out var references))
+        {
+            var settings = new CSharpParseOptions(LanguageVersion.CSharp8,
+                preprocessorSymbols: unity ? new[] { "UNITY_7000_0_OR_NEWER" } : null);
+            var syntax = CSharpSyntaxTree.ParseText(text, settings, "/_/Csay/Module.cs", Utf8);
+            var metadata = references.EnumerateArray().Select(path => MetadataReference.CreateFromFile(path.GetString()));
+            compilation = CSharpCompilation.Create("CsayHotLogic", new[] { syntax }, metadata, Options);
+            tree = syntax;
+        }
+        else
+        {
+            var syntax = Change(text);
+            compilation = compilation.ReplaceSyntaxTree(tree, syntax);
+            tree = syntax;
+        }
+        source = text;
+        using var stream = new MemoryStream();
+        var result = compilation.Emit(stream, options: Embedded);
+        if (!result.Success)
+            throw new InvalidOperationException(string.Join(Environment.NewLine, result.Diagnostics
+                .Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => d.ToString())));
+        if (stream.Length > 16 * 1024 * 1024) throw new InvalidOperationException("热重载 DLL 超过 16 MiB，请拆分模块。");
+        return Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
+    }
+
+    public static void Main(string[] args)
+    {
+        Console.InputEncoding = Console.OutputEncoding = Utf8;
+        // 构建时读取实际 Player 的引用版本，不加载或执行 Unity 程序集。
+        if (args.Length == 2 && args[0] == "--framework")
+        {
+            using var file = File.OpenRead(args[1]);
+            using var pe = new PEReader(file);
+            var metadata = pe.GetMetadataReader();
+            foreach (var handle in metadata.AssemblyReferences)
+            {
+                var reference = metadata.GetAssemblyReference(handle);
+                if (metadata.GetString(reference.Name) != "System.Runtime") continue;
+                if (reference.Version.Major >= 8)
+                {
+                    Console.WriteLine("net" + reference.Version.Major + ".0");
+                    return;
+                }
+            }
+            Console.WriteLine("netstandard2.1");
+            return;
+        }
+        // 规则和 Unity 组件交替修改时，各自沿用上一次的元数据和语法树。
+        var rules = new Host();
+        var components = new Host();
+        string line;
+        while ((line = Console.ReadLine()) != null)
+        {
+            try
+            {
+                using var request = JsonDocument.Parse(line);
+                var unity = request.RootElement.GetProperty("unity").GetBoolean();
+                Console.WriteLine("ok\t" + (unity ? components : rules).Compile(request.RootElement, unity));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("error\t" + Convert.ToBase64String(Utf8.GetBytes(ex.Message)));
+            }
+        }
+    }
+}

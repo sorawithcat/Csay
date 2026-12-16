@@ -37,14 +37,19 @@ static void csay_dec_set_u64(CsayDec* a, uint64_t x) {
 
 static CsayDec csay_dec_from_text(CsayStr s);
 
-static CsayDec csay_dec_from_long(CsayInt x) {
+static CsayDec csay_dec_from_uint(uint64_t u) {
     CsayDec a = csay_dec_zero();
     CsayDec t;
-    uint64_t u = x < 0 ? (uint64_t)(-(x + 1)) + 1u : (uint64_t)x;
     int i;
     csay_dec_set_u64(&t, u);
     for (i = 0; i < 4; i++) a.v[i + 1] = t.v[i];
-    a.neg = x < 0 ? -1 : (u == 0 ? 0 : 1);
+    a.neg = u == 0 ? 0 : 1;
+    return a;
+}
+
+static CsayDec csay_dec_from_long(CsayInt x) {
+    CsayDec a = csay_dec_from_uint(x < 0 ? 0 - (uint64_t)x : (uint64_t)x);
+    if (x < 0) a.neg = -1;
     return a;
 }
 
@@ -330,14 +335,24 @@ static CsayStr csay_dec_to_text(CsayDec a) {
     }
 }
 
-static CsayInt csay_dec_to_long(CsayDec a) {
+static uint64_t csay_dec_magnitude(CsayDec a) {
     uint64_t acc = 0;
     int i;
     for (i = 4; i >= 1; i--) {
         if (acc > (UINT64_MAX - (uint64_t)a.v[i]) / CSAY_DEC_BASE) { acc = UINT64_MAX; break; }
         acc = acc * CSAY_DEC_BASE + a.v[i];
     }
-    if (acc > (uint64_t)INT64_MAX) acc = (uint64_t)INT64_MAX;
+    return acc;
+}
+
+static CsayInt csay_dec_to_uint(CsayDec a) {
+    uint64_t acc = csay_dec_magnitude(a);
+    return (CsayInt)(a.neg < 0 ? 0 - acc : acc);
+}
+
+static CsayInt csay_dec_to_long(CsayDec a) {
+    uint64_t acc = csay_dec_magnitude(a);
+    if (acc > (uint64_t)INT64_MAX) return a.neg < 0 ? INT64_MIN : INT64_MAX;
     return a.neg < 0 ? -(CsayInt)acc : (CsayInt)acc;
 }
 
@@ -381,6 +396,6 @@ static CsayDec csay_dec_round(CsayDec a) {
 }
 
 static CsayAny csay_any_decimal(CsayDec v) {
-    return csay_any_text(csay_dec_to_text(v));
+    CsayAny a; a.tag = 8; a.u.s = csay_dec_to_text(v); return a;
 }
 `

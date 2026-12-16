@@ -143,10 +143,14 @@ function loadTree(dir, picked) {
   treeAbort?.abort();
   var controller = treeAbort = new AbortController();
   return fetch('/api/tree?dir=' + encodeURIComponent(dir) + (picked ? '&picked=1' : ''), { signal: controller.signal })
-    .then(function (r) { return r.json(); })
-    .then(function (d) {
+    .then(async function (r) {
+      var d = await r.json();
       if (request !== treeRequest) return;
-      if (d.error) { setStatus(d.error, 'err'); return; }
+      if (d.error) {
+        setStatus(d.error, 'err');
+        if (r.status === 404) return { error: d.error, missing: request };
+        return;
+      }
       TREE = d;
       TREE_ROOT = d.dir;
       WORKSPACE = d.dir;
@@ -154,7 +158,7 @@ function loadTree(dir, picked) {
       SELECTED = null;
       renderTree();
       selectTreePath(FILE);
-      loadProject();
+      renderProject();
       connectEditorEvents();
       saveSession();
       setStatus('已打开 ' + d.name);
@@ -165,8 +169,8 @@ function loadTree(dir, picked) {
     .finally(function () { if (treeAbort === controller) treeAbort = null; });
 }
 
-function relPath(p) {
-  var root = String(TREE_ROOT || WORKSPACE || '').replace(/\\/g, '/').replace(/\/$/, '');
+function relPath(p, dir) {
+  var root = String(dir || TREE_ROOT || WORKSPACE || '').replace(/\\/g, '/').replace(/\/$/, '');
   var full = String(p || '').replace(/\\/g, '/');
   if (full === root) return '';
   return full.indexOf(root + '/') === 0 ? full.slice(root.length + 1) : full;

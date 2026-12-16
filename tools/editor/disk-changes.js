@@ -1,11 +1,29 @@
 var diskChanges = document.getElementById('diskChanges');
 
 function collectEditorDiskFiles() {
-  return TABS.filter(function (t) {
-    return t.diskStamp !== undefined && !t.pendingSave && !t.diskReading && !t.diskReloading;
-  }).map(function (t) {
-    return { tab: t, file: t.path, diskStamp: t.diskStamp };
-  });
+  var watched = new Map();
+  function watch(file, stamp) {
+    var key = editorPathKey(file);
+    var item = watched.get(key);
+    if (!item) {
+      item = { file: file, diskStamp: stamp, inputs: [] };
+      watched.set(key, item);
+    } else if (item.diskStamp !== stamp) {
+      // 同一文件可能有多个检查版本，要求服务端返回当前版本供各自比较。
+      item.diskStamp = undefined;
+    }
+    return item;
+  }
+  for (var t of TABS) {
+    if (t.diskStamp !== undefined && !t.pendingSave && !t.diskReading && !t.diskReloading) {
+      watch(t.path, t.diskStamp).open = { tab: t, file: t.path, diskStamp: t.diskStamp };
+    }
+    if (t.preview || t.problems?.state === 'pending') continue;
+    for (var [file, stamp] of t.diskInputs || []) {
+      watch(file, stamp).inputs.push({ tab: t, stamp: stamp, revision: t.checkRevision });
+    }
+  }
+  return Array.from(watched.values());
 }
 
 function diskWatchIsCurrent(watch) {
@@ -44,10 +62,19 @@ async function checkEditorDiskFile(watch, stamp) {
 function checkEditorDiskChanges(watched, changes) {
   if (!changes?.length) return;
   var byPath = new Map(watched.map(function (watch) { return [watch.file, watch]; }));
+  var recheck = new Set();
   for (var change of changes) {
-    var watch = byPath.get(change.file);
-    if (watch && diskWatchIsCurrent(watch) && !watch.tab.diskReading) checkEditorDiskFile(watch, change.diskStamp);
+    var item = byPath.get(change.file);
+    if (!item) continue;
+    var watch = item.open;
+    if (watch && watch.diskStamp !== change.diskStamp && diskWatchIsCurrent(watch) && !watch.tab.diskReading) {
+      checkEditorDiskFile(watch, change.diskStamp);
+    }
+    for (var input of item.inputs) {
+      if (input.stamp !== change.diskStamp && input.revision === input.tab.checkRevision) recheck.add(input.tab);
+    }
   }
+  for (var tab of recheck) if (TABS.includes(tab)) scheduleCheck(tab);
 }
 
 async function reloadChangedEditorFile(t) {

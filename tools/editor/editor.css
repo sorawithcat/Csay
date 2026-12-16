@@ -92,6 +92,8 @@
   .cm-s-csay .cm-atom { color: #569cd6; }
   .cm-s-csay .cm-variable { color: #9cdcfe; }
   .cm-s-csay .cm-function { color: #dcdcaa; }
+  .cm-s-csay .csay-symbol-read { background-color: rgba(91, 179, 255, .21); }
+  .cm-s-csay .csay-symbol-write { background-color: rgba(71, 206, 165, .22); box-shadow: inset 0 -1px #47cea5; }
   .rainbow-brackets .cm-s-csay .cm-rainbow-bracket-0, .rainbow-quotes .cm-s-csay .cm-rainbow-quote-0 { color: #ffd166; }
   .rainbow-brackets .cm-s-csay .cm-rainbow-bracket-1, .rainbow-quotes .cm-s-csay .cm-rainbow-quote-1 { color: #c792ea; }
   .rainbow-brackets .cm-s-csay .cm-rainbow-bracket-2, .rainbow-quotes .cm-s-csay .cm-rainbow-quote-2 { color: #67d8ef; }
@@ -111,6 +113,9 @@
   li.CodeMirror-hint-active { background: #094771; color: #fff; }
   li.CodeMirror-hint-active .hint-sig, li.CodeMirror-hint-active .hint-desc { color: #cfe3f3; }
   .hint-tip { position: fixed; z-index: 40; display: none; max-width: 380px; padding: 8px 10px; border: 1px solid #555; border-radius: 5px; background: #1f1f1f; color: #d4d4d4; box-shadow: 0 8px 28px rgba(0,0,0,.65); font-family: "Cascadia Code", Consolas, "Microsoft YaHei", monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; pointer-events: none; }
+  .csay-signature-help { max-width: min(620px, calc(100vw - 16px)); max-height: 35vh; overflow: hidden; overflow-wrap: anywhere; }
+  .csay-signature-help strong { color: #fff; background: #094771; border-radius: 2px; padding: 1px 2px; }
+  .csay-signature-help small { display: block; color: #a7b5c3; margin-top: 3px; font-size: inherit; }
   .hint-tip-title { color: #dcdcaa; font-weight: 600; }
   .hint-tip-sig { color: #9cdcfe; }
   .hint-tip-desc { color: #b8b8b8; margin-top: 3px; }
@@ -145,6 +150,8 @@
   .debug-actions button, .debug-inspect button { border: 1px solid #454545; background: #292929; color: #ddd; padding: 3px 6px; cursor: pointer; }
   .debug-actions button:disabled { opacity: .45; cursor: default; }
   #debugStatus { margin-left: 6px; color: #9cdcfe; }
+  #debugStack button { display: block; width: 100%; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #debugStack button[aria-current=true] { background: #094771; color: #fff; border-color: #3794ff; }
   .debug-input:not([hidden]) { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
   .debug-input input, .debug-input button { padding: 3px 6px; border: 1px solid #454545; background: #292929; color: #ddd; font: inherit; }
   .debug-input input { min-width: 0; flex: 1; }
@@ -152,8 +159,22 @@
   .debug-inspect { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 7px; }
   .debug-inspect section { min-width: 0; max-height: 145px; overflow: auto; }
   .debug-inspect h3 { margin-bottom: 3px; font-size: 12px; color: #a2a2a2; }
+  .debug-inspect button:hover { background: #383838; border-color: #787878; }
+  .debug-inspect button.configured { color: #9cdcfe; border-color: #3275a0; }
+  .debug-inspect #debugAddWatch { padding: 0 4px; line-height: 1.2; }
+  #debugWatches .debug-row > :first-child { white-space: pre-wrap; overflow-wrap: anywhere; }
   .debug-inspect dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 3px 6px; }
   .debug-inspect dt, .debug-inspect dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+  .debug-inspect .debug-expand { padding: 0; color: #9cdcfe; background: transparent; border: 0; font: inherit; text-align: left; }
+  .debug-expand::before { content: '▸ '; }
+  .debug-expand[aria-expanded=true]::before { content: '▾ '; }
+  #debugWatches .debug-expand { min-width: 22px; text-align: center; }
+  .debug-children { grid-column: 1 / -1; padding-left: 8px; border-left: 1px solid #454545; }
+  .debug-pages { position: sticky; top: 0; display: flex; gap: 4px; align-items: center; padding: 2px 0; background: #1e1e1e; }
+  .debug-pages input { min-width: 0; width: 7em; background: #292929; border: 1px solid #454545; color: inherit; font: inherit; }
+  .debug-pages button:disabled { opacity: .45; cursor: default; }
+  .debug-page-warning { color: #f48771; }
+  .debug-pages input[aria-invalid=true] { border-color: #f48771; }
   .debug-row { display: flex; align-items: center; gap: 4px; }
   .debug-row > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; white-space: nowrap; }
   #debugOutputBox { margin-top: 7px; }
