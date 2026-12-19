@@ -18,8 +18,7 @@ internal static class CsayUpmUpdate
     private const string Repository = "https://github.com/sorawithcat/Csay.git";
     private const string StableUrl = Repository + "#upm";
     private const string TagPrefix = "Csay-UPM-";
-    private const string TagRef = "refs/tags/" + TagPrefix;
-    private const string TagsUrl = "https://api.github.com/repos/sorawithcat/Csay/git/matching-refs/tags/" + TagPrefix;
+    private const string PackageUrl = "https://raw.githubusercontent.com/sorawithcat/Csay/upm/package.json";
     private const string Menu = "Csay/Package Manager/";
     private const string LatestKey = "Csay.Unity.Update.Latest";
     private const string AttemptedKey = "Csay.Unity.Update.Attempted";
@@ -41,15 +40,10 @@ internal static class CsayUpmUpdate
     }
 
     [Serializable]
-    private sealed class TagList
+    private sealed class PublishedPackage
     {
-        public Tag[] refs = Array.Empty<Tag>();
-    }
-
-    [Serializable]
-    private sealed class Tag
-    {
-        public string @ref = "";
+        public string name = "";
+        public string version = "";
     }
 
     private static string CheckPreference => "Csay.Unity.CheckUpdates." + CsayEditor.ProjectRoot;
@@ -62,7 +56,6 @@ internal static class CsayUpmUpdate
     {
         if (Application.isBatchMode || Application.platform != RuntimePlatform.WindowsEditor) return;
         Http.DefaultRequestHeaders.UserAgent.ParseAdd("Csay-Unity");
-        Http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         EditorApplication.delayCall += () =>
         {
             if (!CheckOnStartup) return;
@@ -155,10 +148,10 @@ internal static class CsayUpmUpdate
         status = "正在检查 Csay 更新…";
         try
         {
-            check = Http.GetStringAsync(TagsUrl);
+            check = Http.GetStringAsync(PackageUrl);
             StartPolling();
         }
-        catch (Exception error) { ReportFailure("检查 Csay 更新失败", error.Message); }
+        catch (Exception error) { ReportCheckFailure(error); }
     }
 
     [MenuItem(Menu + "安装可用更新", true)]
@@ -238,25 +231,24 @@ internal static class CsayUpmUpdate
         SessionState.SetBool(StartedKey, true);
         try
         {
-            var body = response.GetAwaiter().GetResult().Trim();
-            if (!body.StartsWith("[", StringComparison.Ordinal)) throw new FormatException("版本列表格式无效。");
-            var tags = JsonUtility.FromJson<TagList>("{\"refs\":" + body + "}").refs;
-            Version newest = null;
-            foreach (var tag in tags)
-            {
-                var name = tag?.@ref;
-                if (name != null && name.StartsWith(TagRef, StringComparison.Ordinal) &&
-                    TryVersion(name.Substring(TagRef.Length), out var version) && (newest == null || version > newest)) newest = version;
-            }
-            SessionState.SetString(LatestKey, newest?.ToString() ?? "");
+            var published = JsonUtility.FromJson<PublishedPackage>(response.GetAwaiter().GetResult());
+            if (published?.name != PackageName || !TryVersion(published.version, out _))
+                throw new FormatException("官方 Unity 包清单中的包名或版本号无效。");
+            SessionState.SetString(LatestKey, published.version);
             var available = AvailableVersion();
             status = available == null ? "当前已是最新版本。" : "可更新到 " + available;
             if (available != null) Debug.Log("Csay " + status + "。在「Csay → Package Manager → 安装可用更新」安装。");
             else if (announceCheckResult) Debug.Log("Csay " + CsayUpm.Package.version + " 已是最新版本。");
             QueueAutomaticInstall();
         }
-        catch (Exception error) { ReportFailure("检查 Csay 更新失败", error.Message); }
+        catch (Exception error) { ReportCheckFailure(error); }
         if (preferencesWindow != null) preferencesWindow.Repaint();
+    }
+
+    private static void ReportCheckFailure(Exception error)
+    {
+        status = "暂时无法检查 Csay 更新，可稍后重试。原因：" + error.Message;
+        if (announceCheckResult) Debug.LogWarning(status);
     }
 
     private static void ReportFailure(string message, string detail)
